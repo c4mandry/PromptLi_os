@@ -1880,7 +1880,7 @@ fi
 if [ "$EDITION" = 2 ]; then
     systemctl enable --quiet ssh.service 2>/dev/null || true
     for u in ssh-keygen.service sshd-keygen.service; do
-        [ -f /usr/lib/systemd/system/$u ] && systemctl enable --quiet $u 2>/dev/null || true
+        [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
     # dash is the user shell — make sure chsh accepts it.
     grep -qx /bin/dash /etc/shells || echo /bin/dash >> /etc/shells
