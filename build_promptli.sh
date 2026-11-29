@@ -1942,7 +1942,7 @@ UPDATE_PATHS="opt/promptli etc/fastfetch etc/skel etc/zsh etc/promptli/autostart
   usr/local/bin/pacman usr/local/bin/promptli usr/local/bin/promptli-term \
   usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
   usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
-  usr/local/bin/locakhost usr/local/bin/mist usr/local/bin/starship \
+  usr/local/bin/locakhost usr/local/bin/mist usr/local/bin/starship usr/local/bin/pkx \
   usr/share/makedeb/makedeb-rs usr/share/oh-my-zsh"
 # Kernel paths only ship in the payload when the bundled kernel ACTUALLY
 # changed vs the last published release (compared via the served manifest's
