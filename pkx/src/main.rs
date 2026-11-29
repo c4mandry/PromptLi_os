@@ -195,7 +195,9 @@ fn json_fields(json: &str, names: &[&str]) -> Vec<Vec<String>> {
                 if bytes[v] == b'"' {
                     let mut m = v + 1;
                     while m < bytes.len() && bytes[m] != b'"' {
-                        if bytes[m] == b'\\' {
+                        if bytes[m] == b'\\' && m + 1 < bytes.len() {
+                            // Escaped char: \" -> ", \\ -> \, \/ -> /
+                            val.push(bytes[m + 1] as char);
                             m += 2;
                             continue;
                         }
@@ -203,6 +205,12 @@ fn json_fields(json: &str, names: &[&str]) -> Vec<Vec<String>> {
                         m += 1;
                     }
                     end = m + 1;
+                } else if bytes[v] == b'[' || bytes[v] == b'{' {
+                    // Compound value (array/object): let the main loop keep
+                    // scanning inside it for the next "key" instead of
+                    // swallowing the whole structure as one token.
+                    i = v;
+                    continue;
                 } else {
                     let mut m = v;
                     while m < bytes.len() && bytes[m] != b',' && bytes[m] != b'}' && bytes[m] != b']' {
@@ -478,4 +486,43 @@ fn main() {
 #[allow(dead_code)]
 fn _flush() {
     let _ = std::io::stdout().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urlenc_basic() {
+        assert_eq!(urlenc("neofetch"), "neofetch");
+        assert_eq!(urlenc("a b+c"), "a%20b%2Bc");
+        assert_eq!(urlenc("vim-lua"), "vim-lua");
+    }
+
+    #[test]
+    fn json_fields_strings_and_numbers() {
+        let json = r#"{"resultcount":2,"results":[
+            {"Name":"pkg-a","Version":"1.2.3-1","Description":"hello world","NumVotes":42,"OutOfDate":null},
+            {"Name":"pkg-b","Version":"2.0","Description":"has \"quotes\" and, commas","NumVotes":7,"URL":"https://x.example/a?b=c"}
+        ]}"#;
+        let f = json_fields(json, &["Name", "Version", "Description", "NumVotes"]);
+        assert_eq!(f[0], vec!["pkg-a", "pkg-b"]);
+        assert_eq!(f[1], vec!["1.2.3-1", "2.0"]);
+        assert_eq!(f[2], vec!["hello world", "has \"quotes\" and, commas"]);
+        assert_eq!(f[3], vec!["42", "7"]);
+    }
+
+    #[test]
+    fn json_fields_missing_keys() {
+        let json = r#"{"results":[{"Name":"x"}]}"#;
+        let f = json_fields(json, &["Name", "Version"]);
+        assert_eq!(f[0], vec!["x"]);
+        assert!(f[1].is_empty());
+    }
+
+    #[test]
+    fn json_fields_garbage() {
+        assert!(json_fields("not json at all", &["Name"])[0].is_empty());
+        assert!(json_fields("", &["Name"])[0].is_empty());
+    }
 }
