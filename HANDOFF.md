@@ -1,7 +1,7 @@
 # promptLi OS — Complete Project Handoff
 
 > **Audience:** the next AI (or developer) taking over this project.
-> **Last updated:** 2026-11-19, at release **1.33.1** (in progress).
+> **Last updated:** 2026-11-29, at release **1.34.0** (in build).
 > **Read this whole document before touching anything.** It explains what the
 > project is, how every moving part works, where things live, how to build,
 > test and ship, and the traps that have already cost previous sessions hours.
@@ -33,12 +33,26 @@
   docs, receives enrollment callbacks from the installer, and serves the
   update manifest that installed machines poll.
 
-The current release is **1.33.0**; **1.33.1** adds the keyboard-in-initramfs fix. Published as:
+The current release is **1.34.0** (edition 1). The version number now ENCODES the
+edition — see the new §2.1. Published as:
 
 - `https://webnotes.work/os` (download page),
   `https://webnotes.work/api/os/iso` (the ISO binary, public, no login), and
   `https://webnotes.work/api/os/update` (the small update payload).
-- GitHub release `c4mandry/PromptLi_os` tag `v1.33.0` (ISO + kernel `.deb`s).
+- GitHub release `c4mandry/PromptLi_os` tag `v1.34.0` (ISO + kernel `.deb`s).
+
+**Editions** (1.34.0): the major version number IS the edition —
+**1.x Fun** (zsh, beta 7.x kernel, full drivers — what exists today),
+**2.x Server** (dash, sshd enabled by default, no wifi/audio/bluetooth, no
+python; installer `--ssh`), **3.x Stable** (stable kernel, full drivers +
+libwacom), **4.x TikTok** (fish, fast-boot systemd profile; dinit is a
+future upgrade — see §17). All editions ship **pkx** (§9.1), the pacman
+wrapper (§9) and the installer (§7). Build with `VERSION=2.x.y ./build_promptli.sh`.
+
+**pkx** (new in 1.34.0): the one fast package installer, a 400 KB std-only
+Rust binary at `/usr/local/bin/pkx` — `pkx search` (apt + AUR in parallel),
+`pkx install` (apt first, AUR via the pacman wrapper), `pkx remove/update/list/info`.
+Ships in every edition; survives promptli-fast.
 
 Release trail: 1.29.2 fixed the AUR layer end-to-end (makedepends install,
 trixie-built makedeb-rs/mist, vendored mist — §9). 1.29.3 rebased the kernel
@@ -62,6 +76,7 @@ default unless the installer sets a root password.
 > | What | Absolute path | Git remote |
 > |---|---|---|
 > | OS (build script, installer, kernel, docs) | `/home/ufi/promptlix/PromptLi_os` | `github.com/c4mandry/PromptLi_os` |
+> | duxdm (TUI display manager) | `/home/ufi/promptlix/duxdm` | `github.com/c4mandry/duxdm` |
 > | Website + distribution API | `/home/ufi/Documents/v3.1/cont/v3.1` | `github.com/c4mandry/insight-inweave` |
 >
 > Nothing else is source. Build artifacts (`output/`,
@@ -159,9 +174,11 @@ It is a **TanStack Start** (React + Nitro) app. Production runs as a
 
 ### 4.1 Versioning rule (set by the user — follow it exactly)
 
-`MAJOR.MINOR.PATCH`, encoded in `build_promptli.sh` line 11 (`VERSION=`):
+`MAJOR.MINOR.PATCH`, encoded in `build_promptli.sh` (`VERSION=`, now env-
+overridable):
 
-- **MAJOR** — set by the user by hand. Do not bump it yourself.
+- **MAJOR** — the **edition**: 1 = Fun, 2 = Server, 3 = Stable, 4 = TikTok.
+  Set by the user by hand. Do not bump it yourself.
 - **MINOR** — +1 for a new feature or a big/behavioural change.
 - **PATCH** — +1 for **every** bug fix, however small.
 
@@ -195,14 +212,20 @@ heredocs. Read it top to bottom once; the section headers make it navigable.
 
 ```sh
 cd /home/ufi/promptlix/PromptLi_os
-sudo -n env PROMPTLI_OUTPUT_DIR=/var/tmp/outputXXXX bash build_promptli.sh
+sudo -n env PROMPTLI_OUTPUT_DIR=/var/tmp/outputXXXX VERSION=1.34.0 bash build_promptli.sh
 ```
 
-- Runs as **root** (debootstrap/chroot need it). The host has passwordless
-  sudo for user `ufi`; the sudo password is `234`.
-- `PROMPTLI_OUTPUT_DIR` controls where the ISO + `latest.json` land.
+- Runs as **root** (debootstrap/chroot AND `lb build` need it — running the
+  script as a normal user fails at `lb build` with "E: Root privileges
+  needed!"). The host has passwordless sudo for user `ufi`; the sudo
+  password is `234`.
+- `PROMPTLI_OUTPUT_DIR` controls where the ISO + `latest.json` land (keep
+  it OUT of `PromptLi_os/output` until the build passes — the script wipes
+  it at start).
+- `VERSION` selects the edition via its major number (see §4.1).
 - Optional: `PROMPTLI_KERNEL_DEB=/path/linux-image-*.deb` bundles the custom
-  performance kernel instead of Debian's (see §12.6).
+  performance kernel instead of Debian's (see §12.6). Edition 1 builds pass
+  it; editions 2/3/4 build with the stock kernel.
 - **Build directory:** `/var/tmp/promptli-build-${VERSION}` (version-specific
   on purpose — see the pitfalls in §15).
 - **Duration:** roughly 15–25 minutes on 8 cores, dominated by apt downloads
@@ -609,6 +632,21 @@ Known good (verified in QEMU):
   handle".
 - AUR RPC (aur.archlinux.org) rate-limits per IP — overnight test runs can
   hit HTTP 429 for a while; yay retries internally.
+
+### 9.1 pkx — the one fast package installer (new in 1.34.0)
+
+- Source: `pkx/` (Cargo, std-only, no serde — a tiny hand-rolled JSON field
+  scanner for the AUR RPC). Ships as `/usr/local/bin/pkx` in EVERY edition
+  (bundled by `build_promptli.sh` from `pkx/target/release/pkx`, override
+  via `PROMPTLI_PKX_BIN`).
+- Commands: `search` (apt-cache + AUR RPC in parallel threads, `curl -sf`
+  with 3× backoff for 429s), `install` (apt when the package exists,
+  otherwise exec the pacman wrapper for the AUR path), `remove`, `update`
+  (apt update+upgrade + rebuild `/var/lib/promptli/aur-pkgs` entries),
+  `list [--aur]`, `info`, `--version`, `--help`.
+- The binary restores `SIGPIPE` to default at startup so `pkx list | head`
+  cannot panic on EPIPE.
+- Never add a JSON dependency to pkx — the point is a 400 KB instant binary.
 
 ---
 
