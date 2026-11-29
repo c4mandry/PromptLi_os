@@ -23,7 +23,8 @@ echo "  1. Install build dependencies (live-build etc.)"
 echo "  2. Build a custom, minimal Debian live ISO (server-focused, no WM/DE):"
 echo "     - promptLi AI Assistant (Claude API + system control)"
 echo "     - locakHost web server (terminal: just type 'locakhost')"
-echo "     - Rust TUI installer (promptli-install); updates via apt/pacman -Syu"
+echo "     - Rust TUI installer (promptli-install); updates via pkx update / pacman -Syu"
+echo "     - pkx: one package installer for apt + AUR (ships in every edition)"
 echo "  3. Output: promptli-os-${VERSION}-amd64.iso"
 echo ""
 
@@ -281,7 +282,7 @@ mkdir -p "$INCLUDES/usr/local/bin"
 cat > "$INCLUDES/usr/local/bin/promptli" << 'X'; chmod +x "$INCLUDES/usr/local/bin/promptli"
 #!/bin/sh
 # Quick pointer to the promptLi tooling.
-echo "promptLi OS — packages: pacman -S <pkg> (AUR included); updates: pacman -Syu"
+echo "promptLi OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
 X
 cat > "$INCLUDES/usr/local/bin/locakhost" << 'X'; chmod +x "$INCLUDES/usr/local/bin/locakhost"
 #!/bin/sh
@@ -312,6 +313,7 @@ fi
 echo "promptLi OS → FAST mode (removing zsh, python tools, docs ...)"
 
 # AUR support + installer must never be removed by the purge/autoremove.
+# (pkx lives in /usr/local/bin — a plain file, never touched by apt purge.)
 apt-mark manual pacman-package-manager makedeb makedeb-beta mist build-essential gnupg \
     fakeroot file gettext gawk libarchive-tools lsb-release zstd \
     squashfs-tools rsync curl 2>/dev/null || true
@@ -866,6 +868,17 @@ else
     echo "[!] Warning: installer binary not found at $INSTALLER_SRC (run cargo build --release first)"
 fi
 
+# ── pkx: one fast package installer (apt + AUR + more) ──────
+# Ships in EVERY edition as /usr/local/bin/pkx. Built from pkx/ (Cargo).
+PKX_SRC="${PROMPTLI_PKX_BIN:-$SCRIPT_DIR_REPO/pkx/target/release/pkx}"
+if [ -f "$PKX_SRC" ]; then
+    cp "$PKX_SRC" "$INCLUDES/usr/local/bin/pkx"
+    chmod +x "$INCLUDES/usr/local/bin/pkx"
+    echo "[✓] Bundled pkx package installer from $PKX_SRC"
+else
+    echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
+fi
+
 # ── Vendored packages (makedeb .deb for AUR support) ────
 if [ -d "$SCRIPT_DIR_REPO/vendor" ]; then
     mkdir -p "$INCLUDES/opt/promptli/vendor"
@@ -912,10 +925,10 @@ cat > "$INCLUDES/etc/motd" << X
 
   promptLi OS ${VERSION} (L1-433) - minimal server-focused Debian
 
-  Packages:   pacman -S pkg    AUR:          pacman -S <aur-pkg>
-  Update:     sudo apt upgrade OR sudo pacman -Syu
-  Installer:  promptli-install     Shell:    zsh
-  Terminal:   promptli-term    Docs:         https://webnotes.work/os
+  Packages:   pkx install pkg    (apt + AUR in one command)
+  Search:     pkx search pkg     Update:  pkx update
+  Installer:  promptli-install   Shell:   zsh
+  Terminal:   promptli-term     Docs:    https://webnotes.work/os
 
 X
 # Export the version for the Rust installer/updater (reads PROMPTLI_VERSION).

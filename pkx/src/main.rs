@@ -1,0 +1,481 @@
+//! pkx — the one fast package installer for promptLi OS.
+//!
+//! One command for everything: Debian packages (apt) and AUR packages
+//! (built with makedeb through the promptLi pacman wrapper, which is what
+//! makes `yay`/`paru` work natively too). Everything else delegates to the
+//! backend that owns it — pkx is the single fast entry point.
+//!
+//! Commands (all have short aliases):
+//!   pkx search <query>     apt + AUR in parallel
+//!   pkx install <pkg...>   apt first, AUR when the package isn't in Debian
+//!   pkx remove <pkg...>    remove packages
+//!   pkx update             apt update+upgrade, then refresh AUR packages
+//!   pkx list [--aur]       installed packages (* = built from AUR)
+//!   pkx info <pkg>         package details
+//!
+//! Only std — no async runtime, no config files, starts instantly.
+
+use std::env;
+use std::io::Write;
+use std::process::{exit, Command, Stdio};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const AUR_PKGS: &str = "/var/lib/promptli/aur-pkgs";
+
+fn usage() {
+    println!(
+        "pkx {VERSION} — one fast package installer for promptLi OS (apt + AUR)\n\
+\n\
+Usage: pkx <command> [args]\n\
+\n\
+Commands:\n\
+  search, s <query>      search Debian repos AND the AUR (in parallel)\n\
+  install, i <pkg...>    install: Debian package if it exists, else build\n\
+                         from the AUR (needs the promptLi pacman wrapper)\n\
+  remove, r <pkg...>     remove packages\n\
+  update, u              apt update + upgrade, then refresh AUR packages\n\
+  list, l [--aur]        list installed packages (* = AUR-built)\n\
+  info, show <pkg>       show package details\n\
+  -v, --version          print the version and exit\n\
+  -h, --help             this help\n\
+\n\
+Root is only used where required (install/remove/update); search/list/info\n\
+run unprivileged."
+    );
+}
+
+/// Print a command line exactly as it will be spawned (for --dry-run).
+fn cmd_str(argv: &[&str]) -> String {
+    argv.iter()
+        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.to_string() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn cmd_str_owned(argv: &[String]) -> String {
+    cmd_str(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Spawn a child inheriting stdio, prefixing `sudo` when not root.
+/// Returns the exit status, or -1 when the binary was not found.
+fn run(argv: &[&str], need_root: bool) -> i32 {
+    let argv: Vec<&str> = if need_root && unsafe { libc_geteuid() } != 0 {
+        let mut v = vec!["sudo", "-E"];
+        v.extend_from_slice(argv);
+        v
+    } else {
+        argv.to_vec()
+    };
+    match Command::new(argv[0]).args(&argv[1..]).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("pkx: failed to run {}: {e}", cmd_str(&argv));
+            -1
+        }
+    }
+}
+
+extern "C" {
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
+    #[link_name = "signal"]
+    fn libc_signal(sig: i32, handler: usize) -> usize;
+}
+
+const SIGPIPE: i32 = 13;
+const SIG_DFL: usize = 0;
+
+/// Run a command and capture stdout (UTF-8 lossy). (status, stdout)
+fn capture(argv: &[&str]) -> (i32, String) {
+    match Command::new(argv[0]).args(&argv[1..]).output() {
+        Ok(out) => (
+            out.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ),
+        Err(e) => {
+            eprintln!("pkx: failed to run {}: {e}", cmd_str(argv));
+            (-1, String::new())
+        }
+    }
+}
+
+fn have(bin: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn pkg_in_apt(pkg: &str) -> bool {
+    Command::new("apt-cache")
+        .args(["show", pkg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn pkg_installed(pkg: &str) -> bool {
+    Command::new("dpkg")
+        .args(["-s", pkg])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn aur_installed() -> Vec<String> {
+    std::fs::read_to_string(AUR_PKGS)
+        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// AUR RPC search with retry/backoff (the AUR rate-limits per IP with 429).
+/// Returns JSON text or "" on failure.
+fn aur_rpc(url: &str) -> String {
+    for (attempt, pause) in [(1, 3u64), (2, 8), (3, 15)] {
+        // -f makes curl fail (exit 22) on HTTP 429/5xx instead of
+        // returning the error body as "success".
+        let (st, out) = capture(&["curl", "-sf", "--max-time", "20", url]);
+        if st == 0 && !out.trim().is_empty() {
+            return out;
+        }
+        eprintln!("pkx: AUR request failed (attempt {attempt}/3), retrying in {pause}s…");
+        std::thread::sleep(std::time::Duration::from_secs(pause));
+    }
+    String::new()
+}
+
+/// Minimal JSON extraction: values of the named keys in the flat AUR
+/// results array (no serde dependency — keeps the binary small and fast).
+/// Scans for `"key": "value"` pairs; non-string values are skipped.
+fn json_fields(json: &str, names: &[&str]) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new(); names.len()];
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            // Read the key up to the closing quote (skipping escapes).
+            let mut ke = i + 1;
+            while ke < bytes.len() {
+                if bytes[ke] == b'\\' {
+                    ke += 2;
+                    continue;
+                }
+                if bytes[ke] == b'"' {
+                    break;
+                }
+                ke += 1;
+            }
+            if ke >= bytes.len() {
+                break;
+            }
+            let key = &json[i + 1..ke];
+            // Skip whitespace, expect ':'.
+            let mut k = ke + 1;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\n' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b':' {
+                // Skip whitespace, read the value: a quoted string or a
+                // bare token (number / null / boolean).
+                let mut v = k + 1;
+                while v < bytes.len() && (bytes[v] == b' ' || bytes[v] == b'\n') {
+                    v += 1;
+                }
+                if v >= bytes.len() {
+                    break;
+                }
+                let mut val = String::new();
+                let mut end = v;
+                if bytes[v] == b'"' {
+                    let mut m = v + 1;
+                    while m < bytes.len() && bytes[m] != b'"' {
+                        if bytes[m] == b'\\' {
+                            m += 2;
+                            continue;
+                        }
+                        val.push(bytes[m] as char);
+                        m += 1;
+                    }
+                    end = m + 1;
+                } else {
+                    let mut m = v;
+                    while m < bytes.len() && bytes[m] != b',' && bytes[m] != b'}' && bytes[m] != b']' {
+                        val.push(bytes[m] as char);
+                        m += 1;
+                    }
+                    end = m;
+                }
+                if let Some(idx) = names.iter().position(|n| *n == key) {
+                    out[idx].push(val.trim().to_string());
+                }
+                i = end;
+                continue;
+            }
+            i = ke + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn cmd_search(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: search needs a query");
+        exit(2);
+    }
+    let q = args.join(" ");
+    // apt and AUR in parallel — two threads, whichever finishes first prints first.
+    let q_apt = q.clone();
+    let apt_handle = std::thread::spawn(move || {
+        let (_, out) = capture(&["apt-cache", "search", "--names-only", &q_apt]);
+        out
+    });
+    let q_aur = q.clone();
+    let aur_handle = std::thread::spawn(move || {
+        let url = format!(
+            "https://aur.archlinux.org/rpc/v5/search/{}?by=name-desc",
+            urlenc(&q_aur)
+        );
+        let json = aur_rpc(&url);
+        if env::var_os("PKX_DEBUG_AUR").is_some() {
+            eprintln!("pkx[dbg] url={url}");
+            eprintln!("pkx[dbg] json={}", &json[..json.len().min(300)]);
+        }
+        if json.is_empty() {
+            return String::new();
+        }
+        let f = json_fields(&json, &["Name", "Version", "Description"]);
+        let mut out = String::new();
+        for i in 0..f[0].len() {
+            let ver = f[1].get(i).map(String::as_str).unwrap_or("");
+            let desc = f[2].get(i).map(String::as_str).unwrap_or("");
+            out.push_str(&format!("aur/{:<24} {:<12} {}\n", f[0][i], ver, desc));
+        }
+        out
+    });
+
+    let apt_out = apt_handle.join().unwrap_or_default();
+    if !apt_out.trim().is_empty() {
+        println!("[apt] {}", q);
+        for line in apt_out.lines() {
+            // apt-cache output: "pkg - description"
+            if let Some((name, desc)) = line.split_once(" - ") {
+                println!("{:<24} {}", name, desc);
+            } else {
+                println!("{line}");
+            }
+        }
+        println!();
+    }
+    let aur_out = aur_handle.join().unwrap_or_default();
+    if !aur_out.trim().is_empty() {
+        println!("[AUR] {}", q);
+        print!("{aur_out}");
+        println!();
+    }
+    if apt_out.trim().is_empty() && aur_out.trim().is_empty() {
+        eprintln!("pkx: nothing found for '{q}'");
+        exit(1);
+    }
+}
+
+fn cmd_install(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: install needs at least one package name");
+        exit(2);
+    }
+    let mut failed = false;
+    for pkg in args {
+        if pkg_installed(pkg) {
+            println!("[ok] {pkg} is already installed");
+            continue;
+        }
+        if pkg_in_apt(pkg) {
+            println!("[apt] installing {pkg}…");
+            if run(&["apt-get", "install", "-y", pkg], true) != 0 {
+                eprintln!("pkx: apt failed to install {pkg}");
+                failed = true;
+            }
+        } else if have("pacman") {
+            // Not in Debian: build from the AUR through the promptLi pacman
+            // wrapper (makedeb). It already handles retries, dep mapping,
+            // non-root builds and the install verification.
+            println!("[AUR] {pkg} is not in the Debian repos — building via pacman/makedeb…");
+            if run(&["pacman", "-S", "--noconfirm", pkg], true) != 0 {
+                eprintln!("pkx: AUR build failed for {pkg}");
+                failed = true;
+            }
+        } else {
+            eprintln!(
+                "pkx: '{pkg}' not found in Debian and no AUR backend \
+(promptLi pacman wrapper) is installed"
+            );
+            failed = true;
+        }
+    }
+    if failed {
+        exit(1);
+    }
+}
+
+fn cmd_remove(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: remove needs at least one package name");
+        exit(2);
+    }
+    let mut argv: Vec<&str> = vec!["apt-get", "remove", "-y"];
+    argv.extend(args.iter().map(String::as_str));
+    exit(run(&argv, true));
+}
+
+fn cmd_update(_args: &[String]) {
+    if run(&["apt-get", "update"], true) != 0 {
+        eprintln!("pkx: apt update failed");
+        exit(1);
+    }
+    if run(&["apt-get", "upgrade", "-y"], true) != 0 {
+        eprintln!("pkx: apt upgrade failed");
+        exit(1);
+    }
+    // Refresh AUR-built packages (rebuild so they track upstream).
+    let pkgs = aur_installed();
+    if pkgs.is_empty() {
+        println!("[ok] system is up to date (no AUR packages installed)");
+        return;
+    }
+    println!("[AUR] refreshing {} package(s)…", pkgs.len());
+    for pkg in &pkgs {
+        if have("pacman") {
+            println!("[AUR] rebuilding {pkg}…");
+            let _ = run(&["pacman", "-S", "--noconfirm", pkg], true);
+        }
+    }
+    println!("[ok] update complete");
+}
+
+fn cmd_list(args: &[String]) {
+    let only_aur = args.iter().any(|a| a == "--aur" || a == "-a");
+    let aur = aur_installed();
+    let (st, out) = capture(&[
+        "dpkg-query",
+        "-W",
+        "-f=${db:Status-Abbrev}\t${Package}\t${Version}\n",
+    ]);
+    if st != 0 {
+        eprintln!("pkx: dpkg-query failed");
+        exit(1);
+    }
+    for line in out.lines() {
+        let mut parts = line.split('\t');
+        let status = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        let ver = parts.next().unwrap_or("");
+        let is_aur = aur.iter().any(|a| a == name);
+        if only_aur && !is_aur {
+            continue;
+        }
+        if !status.contains("ii") {
+            continue;
+        }
+        println!("{:<28} {:<16} {}", name, ver, if is_aur { "*" } else { "" });
+    }
+    if only_aur && !aur.is_empty() {
+        println!("\n* = installed from the AUR ({} total)", aur.len());
+    }
+}
+
+fn cmd_info(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: info needs a package name");
+        exit(2);
+    }
+    let pkg = &args[0];
+    let (st, out) = capture(&["apt-cache", "show", pkg]);
+    if st == 0 && !out.is_empty() {
+        print!("{out}");
+        return;
+    }
+    // Not in Debian — ask the AUR.
+    let json = aur_rpc(&format!(
+        "https://aur.archlinux.org/rpc/v5/info/{}",
+        urlenc(pkg)
+    ));
+    if json.is_empty() {
+        eprintln!("pkx: no info for '{pkg}' in Debian or the AUR");
+        exit(1);
+    }
+    let f = json_fields(&json, &["Name", "Version", "Description", "URL", "NumVotes", "Maintainer"]);
+    if f[0].is_empty() {
+        eprintln!("pkx: no info for '{pkg}' in Debian or the AUR");
+        exit(1);
+    }
+    println!("Repository: aur");
+    for i in 0..f[0].len() {
+        let g = |k: usize| f[k].get(i).map(String::as_str).unwrap_or("");
+        println!("Name        : {}", g(0));
+        println!("Version     : {}", g(1));
+        println!("Description : {}", g(2));
+        println!("URL         : {}", g(3));
+        println!("Votes       : {}", g(4));
+        println!("Maintainer  : {}", g(5));
+        println!();
+    }
+}
+
+/// Percent-encode a query for a URL path segment.
+fn urlenc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn main() {
+    // Unix convention: die silently with SIGPIPE when the output pipe
+    // closes (e.g. `pkx list | head`). Rust ignores SIGPIPE by default and
+    // would panic on the broken pipe instead.
+    unsafe {
+        libc_signal(SIGPIPE, SIG_DFL);
+    }
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        usage();
+        return;
+    }
+    let (cmd, rest) = (args[0].as_str(), &args[1..]);
+    match cmd {
+        "search" | "s" | "-Ss" | "find" => cmd_search(rest),
+        "install" | "i" | "-S" | "add" => cmd_install(rest),
+        "remove" | "r" | "rm" | "-R" | "del" => cmd_remove(rest),
+        "update" | "u" | "up" | "-Syu" | "upgrade" => cmd_update(rest),
+        "list" | "l" | "ls" | "-Q" => cmd_list(rest),
+        "info" | "show" | "in" | "-Si" => cmd_info(rest),
+        "-v" | "--version" | "version" => println!("pkx {VERSION}"),
+        "-h" | "--help" | "help" => usage(),
+        other => {
+            eprintln!("pkx: unknown command '{other}'");
+            usage();
+            exit(2);
+        }
+    }
+}
+
+/// Keep stdout flushing for line-buffered piping (fastfetch-style UX).
+#[allow(dead_code)]
+fn _flush() {
+    let _ = std::io::stdout().flush();
+}
