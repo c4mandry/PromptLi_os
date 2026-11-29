@@ -1849,6 +1849,13 @@ HOOK
 # ── Edition-specific chroot config (appended with expansion) ──
 cat >> config/hooks/normal/9999-promptli-customize.hook.chroot << EOF
 
+# The quoted part of this hook cannot see \$DEFAULT_SHELL — set the user/root
+# shell here from the expanded value (per edition).
+DEFAULT_SHELL="$DEFAULT_SHELL"
+grep -qx "\$DEFAULT_SHELL" /etc/shells || echo "\$DEFAULT_SHELL" >> /etc/shells
+usermod -s "\$DEFAULT_SHELL" promptli 2>/dev/null || true
+chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
+
 # Edition 4 (TikTok): fast boot profile — short systemd timeouts and
 # trimmed boot-time services. fish stays the shell; promptli-fast is NOT
 # pre-applied (it would replace fish with bash).
@@ -1936,14 +1943,25 @@ UPDATE_NAME="promptli-update-${VERSION}-amd64.tar.zst"
 UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
-UPDATE_PATHS="opt/promptli etc/fastfetch etc/skel etc/zsh etc/promptli/autostart.d \
+# Payload paths are edition-aware: tar fails on paths that don't exist in
+# the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
+UPDATE_PATHS="opt/promptli etc/promptli/autostart.d \
   etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh etc/os-release \
   etc/issue etc/motd \
   usr/local/bin/pacman usr/local/bin/promptli usr/local/bin/promptli-term \
   usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
   usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
-  usr/local/bin/locakhost usr/local/bin/mist usr/local/bin/starship usr/local/bin/pkx \
-  usr/share/makedeb/makedeb-rs usr/share/oh-my-zsh"
+  usr/local/bin/mist usr/local/bin/pkx \
+  usr/share/makedeb/makedeb-rs"
+case "$EDITION" in
+    1|3)
+        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/zsh \
+          usr/local/bin/locakhost usr/local/bin/starship usr/share/oh-my-zsh"
+        ;;
+    4)
+        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/fish"
+        ;;
+esac
 # Kernel paths only ship in the payload when the bundled kernel ACTUALLY
 # changed vs the last published release (compared via the served manifest's
 # kernel_release). Unchanged kernels keep the payload tiny — a release that

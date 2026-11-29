@@ -440,15 +440,35 @@ fn blkid_uuid(dev: &str) -> io::Result<String> {
     Ok(uuid)
 }
 
+/// The shell new user accounts get, per edition (the live system knows its
+/// edition from os-release): 2 -> dash, 4 -> fish, 1/3 -> zsh. Falls back to
+/// zsh when the edition is unknown.
+fn edition_shell() -> &'static str {
+    let ok = std::fs::read_to_string("/etc/os-release")
+        .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-2"))
+        .unwrap_or(false);
+    if ok {
+        return "/bin/dash";
+    }
+    let ok4 = std::fs::read_to_string("/etc/os-release")
+        .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-4"))
+        .unwrap_or(false);
+    if ok4 {
+        return "/usr/bin/fish";
+    }
+    "/usr/bin/zsh"
+}
+
 fn create_user(
     root: &Path,
     username: &str,
     password: &str,
     root_password: &str,
 ) -> io::Result<()> {
-    // Use chroot + useradd + chpasswd. zsh is the promptLi default shell.
+    // Use chroot + useradd + chpasswd. The shell follows the edition.
+    let shell = edition_shell();
     let mut script = format!(
-        "useradd -m -s /usr/bin/zsh -G sudo,netdev,video {u} 2>/dev/null || true; \
+        "useradd -m -s {shell} -G sudo,netdev,video {u} 2>/dev/null || true; \
          echo '{u}:{p}' | chpasswd",
         u = username,
         p = password
