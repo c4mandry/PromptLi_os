@@ -1252,11 +1252,12 @@ alias la='ls -la'
 alias reload='exec fish'
 X
 # Fastfetch with the promptLi logo (monochrome, terminal default color).
+# The SAME canonical art as the zsh config — never alter the logo.
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 {
     "logo": {
         "type": "data",
-        "source": "⠀⢀⣠⣤⣶⣶⣿⣿⣿⣶⣶⣤⡀\n⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦\n⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧\n⣿⣿⣿⣿⣿⣿⡏⢸⣿⣿⣿⣿⣿⣿⣿⣿\n⣿⣿⣟⡿⢿⣷⢸⠞⠛⢽⣾⣛⡟⣿⣿⣿\n⠻⣿⡟⢶⡿⡿⠀⠹⠯⠏⢸⣿⣿\n⠛⣾⡀⢀⣿⣿⣿⣿⣿⣧\n⣿⣿⣄⠈⠍⢀⣼⣿⣿⣿\n⠈⠘⢉⠖⠠⠤⠤⠈⡌⣿⡏\n⢀⡠⠔⠊⠈⣿⡀\n⡠⠂⠉⣿⠈⠁⠂⢄\n⢰⠘⣆⠈",
+        "source": "⠀⠀⠀⠀⠀⢀⣠⣤⣶⣶⣿⣿⣿⣶⣶⣤⡀⠀⠀⠀⠀\n⠀⠀⠀⠀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀⠀⠀\n⠀⠀⠀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀\n⠀⠀⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡄⠀\n⠀⠀⢸⣿⣿⣿⣿⣿⡏⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀\n⠀⠀⠘⣿⣿⣟⡿⢿⣷⢸⠞⠛⢽⣾⣛⡟⣿⣿⣿⠁⠀\n⠀⠀⠀⠻⣿⡟⢶⡿⡿⠀⠀⠀⠀⠹⠯⠏⢸⣿⣿⠀⠀\n⠀⠀⠀⠀⠛⣾⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣼⣿⡏⠀⠀\n⠀⠀⠀⠀⠀⣿⣿⣄⠀⠀⠈⠍⠀⠀⢀⣼⣿⣿⡇⠀⠀\n⠀⠀⠀⠀⠀⠈⠀⠘⢉⠖⠠⠤⠤⠀⠈⡌⣿⡏⠀⠀⠀\n⠀⠀⠀⠀⠀⢀⡠⠔⠊⠀⠀⠀⠀⠀⠀⠈⣿⡀⠀⠀⠀\n⠀⡠⠂⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠈⠁⠂⢄\n⢰⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣆⠀⠀⠈",
         "padding": { "left": 2 },
         "color": { "1": "default" }
     },
