@@ -120,11 +120,6 @@ log "applying promptLi kernel profile"
     --enable STRICT_KERNEL_RWX --enable STRICT_MODULE_RWX \
     --enable BPF_UNPRIV_DEFAULT_OFF --disable LEGACY_TIOCSTI --disable DEVKMEM \
     --enable SECURITY_YAMA --enable SECURITY_APPARMOR --enable SECURITY_LOCKDOWN_LSM \
-    --enable USB \
-    --enable USB_XHCI_HCD --enable USB_XHCI_PCI \
-    --enable USB_EHCI_HCD --enable USB_EHCI_PCI \
-    --enable HID --enable HID_GENERIC --enable USB_HID \
-    --enable INPUT_EVDEV \
     2>/dev/null || true
 
 if [ "$SURFACE" = "1" ]; then
@@ -140,9 +135,7 @@ make olddefconfig >/dev/null
 
 # Sanity check the headline options actually took.
 for opt in CONFIG_SCHED_BORE=y CONFIG_HZ=1000 CONFIG_PREEMPT=y CONFIG_DEFAULT_BBR=y \
-           CONFIG_LRU_GEN=y CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y CONFIG_ZERO_CALL_USED_REGS=y \
-           CONFIG_USB_XHCI_HCD=y CONFIG_USB_XHCI_PCI=y CONFIG_HID=y \
-           CONFIG_USB_HID=y CONFIG_INPUT_EVDEV=y; do
+           CONFIG_LRU_GEN=y CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y CONFIG_ZERO_CALL_USED_REGS=y; do
     grep -qx "$opt" .config || die "config option missing after olddefconfig: $opt"
 done
 log "config OK (BORE, PREEMPT, HZ=1000, BBR, hardening)"

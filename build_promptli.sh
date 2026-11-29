@@ -1395,36 +1395,6 @@ cat > config/hooks/normal/9999-promptli-customize.hook.chroot << 'HOOK'
 #!/bin/bash
 echo "⚡ Customizing promptLi OS..."
 
-# ── Initramfs: force-load the USB keyboard chain ──────────
-# When boot fails and the initramfs drops to its shell, the keyboard MUST
-# work. The kernel builds the USB controller/HID drivers as modules, and
-# initramfs-tools only loads them via udev timing — an early failure can
-# leave the shell with a dead keyboard. Listing them in
-# /etc/initramfs-tools/modules makes `load_modules` load them explicitly at
-# the very start of the init script (PS/2 is already built-in: i8042/atkbd
-# are =y in the kernel).
-echo "  [*] Initramfs: forcing USB keyboard modules into /conf/modules..."
-mkdir -p /etc/initramfs-tools
-cat > /etc/initramfs-tools/modules << 'IM'
-# USB keyboard chain — loaded explicitly at initramfs boot so the early
-# shell always has a working keyboard (USB + PS/2; PS/2 is built into the
-# kernel). usb-storage/uas keep USB boot disks usable in the same shell.
-usb-common
-usbcore
-xhci-hcd
-xhci-pci
-ehci-hcd
-ehci-pci
-ohci-hcd
-uhci-hcd
-hid
-usbhid
-hid-generic
-evdev
-usb-storage
-uas
-IM
-
 # ── Console keymap: make console-setup own it ─────────────
 # On Debian, the *console* keymap is derived from /etc/default/keyboard via
 # console-setup (setupcon/ckbcomp), NOT from /etc/vconsole.conf. Setting
@@ -1876,7 +1846,6 @@ UPDATE_SIZE=0
 UPDATE_PATHS="opt/promptli etc/fastfetch etc/skel etc/zsh etc/promptli/autostart.d \
   etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh etc/os-release \
   etc/issue etc/motd \
-  etc/initramfs-tools/modules \
   usr/local/bin/pacman usr/local/bin/promptli usr/local/bin/promptli-term \
   usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
   usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
