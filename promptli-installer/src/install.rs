@@ -372,9 +372,9 @@ fn write_timezone(root: &Path, tz: &str) -> io::Result<()> {
 /// unit by dropping a symlink into multi-user.target.wants — do that
 /// directly instead of running systemctl inside the chroot. The host-key
 /// generator is enabled alongside ssh.service (its unit name differs
-/// between Debian releases: ssh-keygen.service / sshd-keygen.service —
-/// enable whichever exists; without it sshd -t fails with "no hostkeys
-/// available" on first boot).
+/// between Debian releases: ssh-keygen.service / sshd-keygen.service) AND
+/// the keys are generated right here: the target already has a machine-id
+/// (enrollment), so the generator's ConditionFirstBoot would never fire.
 fn enable_sshd(root: &Path) {
     let wants = root.join("etc/systemd/system/multi-user.target.wants");
     let _ = std::fs::create_dir_all(&wants);
@@ -390,6 +390,12 @@ fn enable_sshd(root: &Path) {
             let _ = std::os::unix::fs::symlink(format!("/lib/systemd/system/{unit}"), &link);
         }
     }
+    // Generate the host keys now (first-boot conditions can't be relied
+    // on — the machine-id is already written for enrollment).
+    let _ = run(
+        "chroot",
+        &[root.to_str().unwrap_or(""), "/usr/bin/ssh-keygen", "-A"],
+    );
 }
 
 /// Enable the serial console on the installed system — promptLi OS is a
