@@ -254,8 +254,12 @@ rm -rf "$INCLUDES"
 mkdir -p "$INCLUDES"
 
 # /opt/promptli (no GUI assets — promptLi OS has no desktop environment)
-mkdir -p "$INCLUDES/opt/promptli"/tools
-cp "$PROJECT_DIR/tools/locakhost.py" "$INCLUDES/opt/promptli/tools/"
+if [ "$EDITION" != 2 ]; then
+    # locakhost needs python3, which the Server edition deliberately
+    # ships without — skip it there.
+    mkdir -p "$INCLUDES/opt/promptli"/tools
+    cp "$PROJECT_DIR/tools/locakhost.py" "$INCLUDES/opt/promptli/tools/"
+fi
 
 # CLI wrappers: type 'promptli' or 'locakhost' in terminal
 mkdir -p "$INCLUDES/usr/local/bin"
@@ -264,10 +268,12 @@ cat > "$INCLUDES/usr/local/bin/promptli" << 'X'; chmod +x "$INCLUDES/usr/local/b
 # Quick pointer to the promptLi tooling.
 echo "promptLi OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
 X
+if [ "$EDITION" != 2 ]; then
 cat > "$INCLUDES/usr/local/bin/locakhost" << 'X'; chmod +x "$INCLUDES/usr/local/bin/locakhost"
 #!/bin/sh
 exec python3 /opt/promptli/tools/locakhost.py "$@"
 X
+fi
 
 # ── promptli-fast / promptli-norm: bloat mode switch ──────
 # FAST mode strips almost everything non-essential (python tools, zsh,
