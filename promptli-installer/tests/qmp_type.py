@@ -72,9 +72,19 @@ def main():
     s.sendall(json.dumps({"execute": "qmp_capabilities"}).encode() + b"\n")
     s.recv(65536)
     for t in texts:
-        type_text(s, t, delay=0.008)
-        send_keys(s, ["ret"])
-        time.sleep(0.5)
+        if t.startswith("keys:"):
+            # raw QKeyCode combo, pressed together (e.g. keys:ctrl-alt-backspace)
+            payload = [{"type": "qcode", "data": k} for k in t[5:].split("-")]
+            s.sendall(
+                json.dumps({"execute": "send-key", "arguments": {"keys": payload}}).encode()
+                + b"\n"
+            )
+            s.recv(65536)
+            time.sleep(0.5)
+        else:
+            type_text(s, t, delay=0.008)
+            send_keys(s, ["ret"])
+            time.sleep(0.5)
     print("typed:", texts)
 
 

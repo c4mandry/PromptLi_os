@@ -57,6 +57,11 @@ fn run_update(args: &[String]) -> i32 {
 }
 
 fn run_installer(args: &[String]) -> i32 {
+    // --help/--version must work without root (friendly before the guard).
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return 0;
+    }
     // The installer parts disks and formats filesystems, so it MUST run as
     // root. Fail early with a clear message instead of a cryptic
     // "sfdisk: cannot open /dev/...: permission denied" from deep in a run.
@@ -144,6 +149,9 @@ fn run_installer(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
+            "--ssh" | "--enable-ssh" => {
+                cfg.ssh = true;
+            }
             "--version" => {
                 i += 1; // accepted for compatibility; version comes from env
             }
@@ -229,6 +237,7 @@ fn install_and_report(cfg: &Config) -> i32 {
         site_url: cfg.site_url.clone(),
         version: env_version(),
         drivers: cfg.drivers.clone(),
+        ssh: cfg.ssh,
     };
 
     println!();
@@ -280,7 +289,8 @@ OPTIONS:\n\
   --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
   --site <url>         Enrollment server (default: https://webnotes.work)\n\
   --swap | --no-swap   Create a swap partition (default: swap on)\n\
-  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n\
+  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)
+  --ssh                Enable sshd on the installed system (server-ready)
   --efi | --bios       Partition layout (default: efi)\n\
   --version <ver>      Version to record\n\
   -h, --help           Show this help\n"

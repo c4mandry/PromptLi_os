@@ -6,9 +6,25 @@
 # ================================================================
 set -euo pipefail
 
-# Versioning: major is set by hand. Minor counts features/big changes since
-# v1.0.0 (see git history); patch counts every bug fix, however small.
-VERSION="1.33.3"
+# Versioning: major is set by hand and is the EDITION — 1 = fun (zsh, beta
+# kernels), 2 = server (dash, sshd, nothing else), 3 = stable user (stable
+# kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
+# features/big changes; patch counts every bug fix, however small.
+VERSION="${VERSION:-1.34.0}"
+EDITION="${VERSION%%.*}"
+case "$EDITION" in
+    2) EDITION_NAME="Server" ;;
+    3) EDITION_NAME="Stable" ;;
+    4) EDITION_NAME="TikTok" ;;
+    *) EDITION_NAME="Fun" ;;
+esac
+# Default interactive shell per edition (2 wants the lightest reliable
+# shell, 4 wants fish; 1/3 keep the zsh setup).
+case "$EDITION" in
+    2) DEFAULT_SHELL=/bin/dash ;;
+    4) DEFAULT_SHELL=/usr/bin/fish ;;
+    *) DEFAULT_SHELL=/usr/bin/zsh ;;
+esac
 ISO_NAME="promptli-os-${VERSION}-amd64"
 # Set to 1 when PROMPTLI_KERNEL_DEB bundles a custom kernel — the update
 # payload then also ships /boot + /lib/modules so pacman -Syu upgrades it.
@@ -20,8 +36,7 @@ echo "================================================"
 echo ""
 echo "This script will:"
 echo "  1. Install build dependencies (live-build etc.)"
-echo "  2. Build a custom, minimal Debian live ISO (server-focused, no WM/DE):"
-echo "     - promptLi AI Assistant (Claude API + system control)"
+echo "  2. Build a custom, minimal Debian live ISO (edition ${EDITION}: ${EDITION_NAME}; no WM/DE):"
 echo "     - locakHost web server (terminal: just type 'locakhost')"
 echo "     - Rust TUI installer (promptli-install); updates via pkx update / pacman -Syu"
 echo "     - pkx: one package installer for apt + AUR (ships in every edition)"
@@ -130,97 +145,62 @@ set default=0
 set timeout=0
 X
 
-# ── Package list ─────────────────────────────────────────
-echo "[*] Setting package list..."
-cat > config/package-lists/promptli.list.chroot << 'PACKAGES'
-# promptLi OS — minimal, server-focused base.
-# No window manager, no desktop environment, no Xorg — boots to a console TTY.
+# ── Package list (per edition) ────────────────────────────
+echo "[*] Setting package list (edition $EDITION: $EDITION_NAME)..."
 
-# Base system & boot (no live-config: we configure users/hostname ourselves,
-# and dropping it removes the dbus daemon — less RAM, less attack surface)
-linux-image-amd64 live-boot live-tools
-systemd-sysv systemd-resolved systemd-timesyncd sudo adduser
-
-# Shell: zsh with autosuggestions + syntax highlighting
-zsh zsh-autosuggestions zsh-syntax-highlighting zsh-common
-
-# Modern terminal tools
-fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
-
-# Console utilities
-curl wget git vim htop unzip p7zip-full less
-rsync ca-certificates
-
-# ── Bare-minimum core (every install gets these, regardless of the
-# ── driver-group selection; the installer can never purge them) ──────────
-# initramfs toolkit + busybox: kernel updates and the self-updater's
-# initramfs rebuild depend on them — list them explicitly so no dependency
-# chain accident can ever remove them.
-initramfs-tools busybox
-# Kernel-module tooling and the filesystem repair tools.
-kmod e2fsprogs
-# Hardware diagnostics: lspci / lsusb.
-pciutils usbutils
-# kbd (loadkeys/setfont) + console-setup (console fonts): the plain console
-# keymap/font loading, so KEYMAP= and FONT= in /etc/vconsole.conf work.
-# gpm: mouse pointer + copy/paste on the plain console.
-kbd console-setup gpm
-
-# Networking: systemd-networkd + resolved (lean; no NetworkManager/dbus bloat)
-# wpa_supplicant + iw stay for WiFi
-wpasupplicant iw wireless-tools iproute2
-
-# ── Hardware driver groups ────────────────────────────────
-# All driver packages ship in the base image so the installer can keep or
-# purge them OFFLINE (dpkg in the chroot needs no network): the TUI/flags
-# let the user choose exactly which groups to install.
-#   wifi:      wpasupplicant iw wireless-tools (+ firmware, pulled below)
-#   bluetooth: bluez
-#   audio:     pipewire pipewire-pulse wireplumber alsa-utils
-bluez pipewire pipewire-pulse wireplumber alsa-utils
-
-# Firmware blobs: the common wifi/bluetooth/audio firmwares (non-free) so
-# driver groups work on real hardware, plus the free firmware set (Radeon
-# GPU microcode etc.) and CPU microcode updates (Intel + AMD) — bare
-# minimum on any physical x86 machine.
-firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
-firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed
-firmware-linux-free intel-microcode amd64-microcode
-
-# Modern framebuffer console packages are NOT shipped: fbterm's keyboard
-# input is broken on modern kernels. The plain console runs in UTF-8 mode
-# with a Unicode font (console-setup + kbd) — reliable and bloat-free.
-# fbterm fonts-noto-mono
-
-# Disk / provisioning (used by the Rust installer; sfdisk ships in util-linux)
-parted fdisk util-linux dosfstools
-squashfs-tools gdisk cryptsetup
-
-# Bootloader (installed to disk by the installer; grub-pc-bin avoids the
-# interactive device prompt that grub-pc's postinst would trigger in-chroot)
+# Core packages EVERY edition gets: base system, boot, initramfs, console,
+# disk tooling, bootloader, AUR support (pacman/makedeb toolchain — the one
+# thing promptLi never ships without), networking basics, and sshd (a
+# server-first distro must be reachable).
+PKG_BASE="linux-image-amd64 live-boot live-tools
+systemd-sysv systemd-resolved systemd-timesyncd sudo adduser openssh-server
+initramfs-tools busybox kmod e2fsprogs pciutils usbutils kbd console-setup
+iproute2 curl wget git ca-certificates less rsync vim htop unzip
+parted fdisk util-linux dosfstools squashfs-tools gdisk cryptsetup
 grub-pc-bin grub-efi-amd64 grub-efi-amd64-bin efibootmgr os-prober
-
-# Arch-style package tooling: pacman binary + (AUR via makedeb/mist, added
-# from the vendored .deb in a chroot hook; gnupg is needed for its keyring).
-# These are makedeb's runtime dependencies.
 pacman-package-manager gnupg
 build-essential binutils fakeroot file gettext gawk libarchive-tools lsb-release zstd
-# AUR build essentials: Rust crates link openssl-sys constantly (yay/paru),
-# and Arch's openssl package ships dev files while Debian splits them —
-# libssl-dev + pkgconf make AUR rust/crypto builds work out of the box.
-# libalpm-dev ships libalpm.pc + the unversioned libalpm.so symlink that
-# alpm-sys (yay/paru) needs at BUILD time; its .pc Requires chain needs
-# libarchive-dev, libcurl4-openssl-dev and libgpgme-dev.
 libssl-dev pkgconf libalpm-dev libarchive-dev libcurl4-openssl-dev libgpgme-dev
-# rustup: trixie's rustc (1.85) is too old for current paru/rust AUR
-# packages (>=1.88). `rustup default stable` installs a current toolchain.
-rustup
+rustup intel-microcode amd64-microcode firmware-linux-free"
 
-# Python (locakHost CLI tools + general scripting)
-python3 python3-pip python3-venv
+case "$EDITION" in
+    2)
+        # Server: the lightest reliable shell (dash), sshd, server
+        # essentials only. NO zsh, NO fastfetch/fzf/ripgrep stack, NO
+        # python, NO gpm, NO wifi/audio/bluetooth drivers or firmware.
+        PKG_EXTRA=""
+        ;;
+    4)
+        # TikTok: fish + the fun tools, lean drivers (keep firmware + wifi
+        # minimal), promptli-fast pre-applied for a 2-second boot.
+        PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
+p7zip-full
+wpasupplicant iw wireless-tools
+bluez pipewire pipewire-pulse wireplumber alsa-utils
+firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
+firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed"
+        ;;
+    *)
+        # 1 (fun) and 3 (stable user): zsh + the modern tool stack + the
+        # full driver groups + firmware; 3 also adds tablet helpers.
+        PKG_EXTRA="zsh zsh-autosuggestions zsh-syntax-highlighting zsh-common
+fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux gpm p7zip-full
+wpasupplicant iw wireless-tools
+bluez pipewire pipewire-pulse wireplumber alsa-utils
+firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
+firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed
+python3 python3-pip python3-venv"
+        if [ "$EDITION" = 3 ]; then
+            PKG_EXTRA="$PKG_EXTRA libwacom9"
+        fi
+        ;;
+esac
 
-# Rust runtime is NOT required — the installer ships as a static-ish binary.
-PACKAGES
+{
+    echo "# promptLi OS ${VERSION} (${EDITION_NAME} edition) — no WM, no DE, no Xorg."
+    echo "$PKG_BASE"
+    echo "$PKG_EXTRA"
+} > config/package-lists/promptli.list.chroot
 
 # ── Create project files ─────────────────────────────────
 echo "[*] Creating promptLi project files..."
@@ -904,13 +884,15 @@ fi
 # ── OS identity: promptLi OS, not "Debian" ────────────────
 mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib/os-release"
 cat > "$INCLUDES/etc/os-release" << X
-PRETTY_NAME="promptLi OS ${VERSION} (L1-433)"
+PRETTY_NAME="promptLi OS ${VERSION} (${EDITION_NAME})"
 NAME="promptLi OS"
 VERSION_ID="${VERSION}"
-VERSION="${VERSION} (L1-433)"
+VERSION="${VERSION} (${EDITION_NAME})"
 VERSION_CODENAME=l1-433
 ID=promptli
 ID_LIKE=debian
+VARIANT="${EDITION_NAME}"
+VARIANT_ID=edition-${EDITION}
 HOME_URL="https://webnotes.work/os"
 SUPPORT_URL="https://webnotes.work/os"
 BUG_REPORT_URL="https://github.com/c4mandry/PromptLi_os/issues"
@@ -920,14 +902,15 @@ X
 ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
 
 # ── Console login notice (MOTD + /etc/issue) ─────────────
+SHELL_NAME=$(basename "$DEFAULT_SHELL")
 mkdir -p "$INCLUDES/etc"
 cat > "$INCLUDES/etc/motd" << X
 
-  promptLi OS ${VERSION} (L1-433) - minimal server-focused Debian
+  promptLi OS ${VERSION} (${EDITION_NAME}) - minimal server-focused Debian
 
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx update
-  Installer:  promptli-install   Shell:   zsh
+  Installer:  promptli-install   Shell:   ${SHELL_NAME}
   Terminal:   promptli-term     Docs:    https://webnotes.work/os
 
 X
@@ -996,6 +979,9 @@ net.ipv4.tcp_syncookies = 1
 net.core.default_qdisc = fq
 vm.swappiness = 100
 X
+
+# ── Shells: zsh setup (editions 1/3), fish (edition 4), nothing (2) ──
+if [ "$EDITION" = 1 ] || [ "$EDITION" = 3 ]; then
 
 # ── fastfetch: custom promptLi logo + identity ───────────
 mkdir -p "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
@@ -1227,6 +1213,55 @@ if [ ! -f "$INCLUDES/usr/local/bin/starship" ]; then
     rm -f "$STARSHIP_TARBALL"
 fi
 
+elif [ "$EDITION" = 4 ]; then
+
+# Edition 4: fish config — plain, fast, with a console-friendly prompt.
+mkdir -p "$INCLUDES/etc/fish/conf.d" "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
+cat > "$INCLUDES/etc/fish/conf.d/promptli.fish" << 'X'
+# promptLi OS (TikTok edition) — fish config.
+# Plain prompt that renders everywhere (no powerline glyphs on tty1).
+function fish_prompt
+    set -l last_status $status
+    set_color green; echo -n (whoami)@(hostname -s)
+    set_color cyan; echo -n ' ' (prompt_pwd)
+    set_color normal
+    if test $last_status -ne 0
+        set_color red; echo -n ' ✗'; set_color normal
+    end
+    echo -n '> '
+end
+
+# promptLi autostart on login shells (fastfetch prints the system info).
+if status is-login; and not set -q PROMPTLI_AUTOSTART_RAN
+    set -gx PROMPTLI_AUTOSTART_RAN 1
+    for f in /etc/promptli/autostart.d/*.sh
+        test -x $f; and sh $f
+    end
+end
+
+# Useful aliases (keep the zsh muscle memory).
+alias ..='cd ..'
+alias ll='ls -l'
+alias la='ls -la'
+alias reload='exec fish'
+X
+# Fastfetch with the promptLi logo (monochrome, terminal default color).
+cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
+{
+    "logo": {
+        "type": "data",
+        "source": "⠀⢀⣠⣤⣶⣶⣿⣿⣿⣶⣶⣤⡀\n⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦\n⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧\n⣿⣿⣿⣿⣿⣿⡏⢸⣿⣿⣿⣿⣿⣿⣿⣿\n⣿⣿⣟⡿⢿⣷⢸⠞⠛⢽⣾⣛⡟⣿⣿⣿\n⠻⣿⡟⢶⡿⡿⠀⠹⠯⠏⢸⣿⣿\n⠛⣾⡀⢀⣿⣿⣿⣿⣿⣧\n⣿⣿⣄⠈⠍⢀⣼⣿⣿⣿\n⠈⠘⢉⠖⠠⠤⠤⠈⡌⣿⡏\n⢀⡠⠔⠊⠈⣿⡀\n⡠⠂⠉⣿⠈⠁⠂⢄\n⢰⠘⣆⠈",
+        "padding": { "left": 2 },
+        "color": { "1": "default" }
+    },
+    "display": { "separator": " ➜ ", "brightColor": false },
+    "modules": ["title", "separator", "os", "host", "kernel", "uptime", "packages", "shell", "cpu", "memory", "disk", "localip"]
+}
+X
+cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/config.jsonc"
+
+fi
+
 
 # ── promptli-term: plain-console enhancer ────────────────
 # fbterm is NOT used anywhere: its keyboard input is broken on modern
@@ -1290,11 +1325,13 @@ X
 # ── Autostart config system ──────────────────────────────
 mkdir -p "$INCLUDES/etc/promptli/autostart.d" "$INCLUDES/etc/skel/.config/promptli/autostart.d"
 cat > "$INCLUDES/etc/promptli/autostart.d/10-welcome.sh" << 'X'
-# promptLi autostart — runs in zsh login shells.
-# Add your own scripts here (system) or ~/.config/promptli/autostart.d/ (user).
-if [[ -o interactive && -o login ]]; then
-    command -v fastfetch >/dev/null 2>&1 && fastfetch
-fi
+# promptLi autostart — runs in interactive login shells (zsh/fish).
+# POSIX syntax so it works both sourced from zsh and run via sh from fish.
+case "$-" in
+    *i*) : ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+command -v fastfetch >/dev/null 2>&1 && fastfetch
 X
 chmod +x "$INCLUDES/etc/promptli/autostart.d/10-welcome.sh"
 
@@ -1302,12 +1339,14 @@ chmod +x "$INCLUDES/etc/promptli/autostart.d/10-welcome.sh"
 # if one was recorded by the installer at /etc/promptli/keymap. The login
 # console stays on US so the password prompt is always predictable.
 cat > "$INCLUDES/etc/promptli/autostart.d/15-keymap.sh" << 'X'
-if [[ -o interactive && -o login ]]; then
-    K=$(grep -m1 . /etc/promptli/keymap 2>/dev/null || true)
-    if [ -n "$K" ] && [ "$K" != us ]; then
-        tty | grep -q '^/dev/tty' && command -v promptli-kb >/dev/null 2>&1 \
-            && sudo -n promptli-kb "$K" >/dev/null 2>&1 || true
-    fi
+case "$-" in
+    *i*) : ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+K=$(grep -m1 . /etc/promptli/keymap 2>/dev/null || true)
+if [ -n "$K" ] && [ "$K" != us ]; then
+    tty | grep -q '^/dev/tty' && command -v promptli-kb >/dev/null 2>&1 \
+        && sudo -n promptli-kb "$K" >/dev/null 2>&1 || true
 fi
 X
 chmod +x "$INCLUDES/etc/promptli/autostart.d/15-keymap.sh"
@@ -1315,9 +1354,15 @@ chmod +x "$INCLUDES/etc/promptli/autostart.d/15-keymap.sh"
 # ── First-boot setup service ────────────────────────────────
 cat > "$INCLUDES/opt/promptli/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/promptli/setup.sh"
 #!/bin/sh
-# promptLi first-boot setup: user, zsh default, AUR tooling.
+# promptLi first-boot setup: user, default shell, AUR tooling.
+# Shell follows the edition: 2 -> dash, 4 -> fish, 1/3 -> zsh.
+SHELL_BIN=/usr/bin/zsh
+case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
+    edition-2) SHELL_BIN=/bin/dash ;;
+    edition-4) SHELL_BIN=/usr/bin/fish ;;
+esac
 if ! id promptli >/dev/null 2>&1; then
-    useradd -m -s /usr/bin/zsh -G sudo,netdev,video promptli
+    useradd -m -s "$SHELL_BIN" -G sudo,netdev,video promptli
     echo "promptli:promptli" | chpasswd
 fi
 # Always sync /etc/skel into the user + root homes (zshrc, ...)
@@ -1325,7 +1370,7 @@ fi
 cp -r /etc/skel/. /home/promptli/ 2>/dev/null || true
 chown -R promptli:promptli /home/promptli 2>/dev/null || true
 cp -f /etc/skel/.zshrc /root/.zshrc 2>/dev/null || true
-chsh -s /usr/bin/zsh root 2>/dev/null || true
+chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # A zsh history file with NUL bytes or megabyte-long lines (e.g. garbage
 # from a serial-console session) makes zsh print "corrupt history file" on
 # every shell start. Reset it defensively instead of leaving a broken state.
@@ -1743,12 +1788,12 @@ ln -sf /etc/systemd/system/promptli-cursor.service \
 # ── Default user: created at build time (not first boot) ──
 echo "  [*] Creating default user 'promptli'..."
 if ! id promptli >/dev/null 2>&1; then
-    useradd -m -s /usr/bin/zsh -G sudo,netdev,video promptli
+    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video promptli
     echo 'promptli:promptli' | chpasswd
     cp -r /etc/skel/. /home/promptli/ 2>/dev/null || true
     chown -R promptli:promptli /home/promptli
 fi
-chsh -s /usr/bin/zsh root 2>/dev/null || true
+chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
 # ── Optional custom kernel (opt-in via PROMPTLI_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
@@ -1794,6 +1839,33 @@ if [ -f /etc/grub.d/10_linux ]; then
 fi
 echo "✅ Done."
 HOOK
+
+# ── Edition-specific chroot config (appended with expansion) ──
+cat >> config/hooks/normal/9999-promptli-customize.hook.chroot << EOF
+
+# Edition 4 (TikTok): fast boot profile — short systemd timeouts and
+# trimmed boot-time services. fish stays the shell; promptli-fast is NOT
+# pre-applied (it would replace fish with bash).
+if [ "$EDITION" = 4 ]; then
+    mkdir -p /etc/systemd/system.conf.d
+    cat > /etc/systemd/system.conf.d/10-fastboot.conf << 'FB'
+[Manager]
+DefaultTimeoutStartSec=5s
+DefaultTimeoutStopSec=5s
+DefaultRestartSec=100ms
+DefaultStartLimitIntervalSec=10s
+FB
+    systemctl mask --quiet bluetooth.service 2>/dev/null || true
+    echo "[✓] Edition 4 fast boot profile applied"
+fi
+
+# Edition 2 (Server): sshd must be on out of the box (the installer also
+# offers --ssh, but a server image should be reachable immediately).
+if [ "$EDITION" = 2 ]; then
+    systemctl enable --quiet ssh.service 2>/dev/null || true
+    echo "[✓] Edition 2 sshd enabled"
+fi
+EOF
 chmod +x config/hooks/normal/9999-promptli-customize.hook.chroot
 
 # ── Fix GRUB kernel path for non-Debian kernel names ────────

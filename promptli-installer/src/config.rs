@@ -31,12 +31,19 @@ pub struct Config {
     /// (All groups ship in the base image; the installer purges the
     /// deselected ones — works fully offline.)
     pub drivers: Vec<String>,
+    /// Enable sshd on the installed system (server edition default).
+    pub ssh: bool,
     /// Set when the interactive TUI has run the install (success or not).
     pub installed: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        // Server edition (VARIANT_ID=edition-2): sshd on by default — a
+        // server image should be reachable immediately after install.
+        let server_edition = std::fs::read_to_string("/etc/os-release")
+            .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-2"))
+            .unwrap_or(false);
         Config {
             disk: String::new(),
             layout: PartitionScheme::Efi,
@@ -49,6 +56,7 @@ impl Default for Config {
             timezone: "UTC".to_string(),
             site_url: crate::common::DEFAULT_SITE_URL.to_string(),
             drivers: vec!["wifi".to_string()],
+            ssh: server_edition,
             installed: false,
         }
     }
@@ -84,6 +92,7 @@ pub fn summary_rows(c: &Config) -> Vec<(String, String)> {
                 c.drivers.join(", ")
             },
         ),
+        ("sshd".to_string(), if c.ssh { "enabled" } else { "off" }.to_string()),
         ("Update server".to_string(), c.site_url.clone()),
     ]
 }

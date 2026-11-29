@@ -23,6 +23,7 @@ pub struct InstallOptions {
     pub site_url: String,
     pub version: String,
     pub drivers: Vec<String>,
+    pub ssh: bool,
 }
 
 /// Hardware driver groups and the packages they own. All groups ship in the
@@ -189,6 +190,12 @@ pub fn run_install(
     // ── Hardware drivers (offline; purge deselected groups) ──
     progress("Applying driver selection");
     apply_drivers(target_dir, &opts.drivers);
+
+    // ── sshd (--ssh / server edition): reachable out of the box ──
+    if opts.ssh {
+        progress("Enabling sshd");
+        enable_sshd(target_dir);
+    }
 
     // ── Fresh installs are NORM mode (fastfetch shows it) ──
     progress("Marking NORM mode");
@@ -359,6 +366,20 @@ fn write_timezone(root: &Path, tz: &str) -> io::Result<()> {
     std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{tz}"), root.join("etc/localtime"))?;
     std::fs::write(root.join("etc/timezone"), format!("{tz}\n"))?;
     Ok(())
+}
+
+/// Enable sshd on the installed system, fully offline: systemd enables a
+/// unit by dropping a symlink into multi-user.target.wants — do that
+/// directly instead of running systemctl inside the chroot.
+fn enable_sshd(root: &Path) {
+    let wants = root.join("etc/systemd/system/multi-user.target.wants");
+    let _ = std::fs::create_dir_all(&wants);
+    let src = root.join("lib/systemd/system/ssh.service");
+    let link = wants.join("ssh.service");
+    if src.exists() && !link.exists() {
+        // Relative symlink target (../..): the standard systemctl layout.
+        let _ = std::os::unix::fs::symlink("/lib/systemd/system/ssh.service", &link);
+    }
 }
 
 /// Enable the serial console on the installed system — promptLi OS is a

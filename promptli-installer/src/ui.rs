@@ -448,6 +448,7 @@ fn start_install(terminal: &mut Term, cfg: &mut Config, lines: &mut Vec<String>)
         site_url: cfg.site_url.clone(),
         version: crate::common::distro_version(),
         drivers: cfg.drivers.clone(),
+        ssh: cfg.ssh,
     };
     let _ = terminal.draw(|f| draw_progress(f, lines));
     let result = crate::install::run_install(&opts, |step| {
