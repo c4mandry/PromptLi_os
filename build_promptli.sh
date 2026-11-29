@@ -1873,9 +1873,15 @@ FB
 fi
 
 # Edition 2 (Server): sshd must be on out of the box (the installer also
-# offers --ssh, but a server image should be reachable immediately).
+# offers --ssh, but a server image should be reachable immediately). The
+# host-key generator unit is enabled too — its name differs between Debian
+# releases (ssh-keygen.service / sshd-keygen.service), enable whichever
+# exists, otherwise sshd -t fails with "no hostkeys available" on first boot.
 if [ "$EDITION" = 2 ]; then
     systemctl enable --quiet ssh.service 2>/dev/null || true
+    for u in ssh-keygen.service sshd-keygen.service; do
+        [ -f /usr/lib/systemd/system/$u ] && systemctl enable --quiet $u 2>/dev/null || true
+    done
     # dash is the user shell — make sure chsh accepts it.
     grep -qx /bin/dash /etc/shells || echo /bin/dash >> /etc/shells
     echo "[✓] Edition 2 sshd enabled"

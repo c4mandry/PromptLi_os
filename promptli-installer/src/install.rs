@@ -370,14 +370,19 @@ fn write_timezone(root: &Path, tz: &str) -> io::Result<()> {
 
 /// Enable sshd on the installed system, fully offline: systemd enables a
 /// unit by dropping a symlink into multi-user.target.wants — do that
-/// directly instead of running systemctl inside the chroot. BOTH ssh.service
-/// and ssh-keygen.service are enabled: the keygen unit creates the host keys
-/// on first boot when they are missing (without it sshd -t fails with "no
-/// hostkeys available").
+/// directly instead of running systemctl inside the chroot. The host-key
+/// generator is enabled alongside ssh.service (its unit name differs
+/// between Debian releases: ssh-keygen.service / sshd-keygen.service —
+/// enable whichever exists; without it sshd -t fails with "no hostkeys
+/// available" on first boot).
 fn enable_sshd(root: &Path) {
     let wants = root.join("etc/systemd/system/multi-user.target.wants");
     let _ = std::fs::create_dir_all(&wants);
-    for unit in ["ssh.service", "ssh-keygen.service"] {
+    for unit in [
+        "ssh.service",
+        "ssh-keygen.service",
+        "sshd-keygen.service",
+    ] {
         let src = root.join("lib/systemd/system").join(unit);
         let link = wants.join(unit);
         if src.exists() && !link.exists() {
