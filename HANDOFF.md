@@ -1101,6 +1101,15 @@ and the trixie-built `mist` binary (see §AUR below); `output/` is untracked.
 
 ## 17. Roadmap / sensible next steps
 
+0. **Edition 4 completeness** (current state: fish + fast-boot systemd
+   profile shipped; still on systemd):
+   - the **1.5 s boot window** where holding `n` enters a fast self-check
+     while boot continues in the background — NOT yet implemented (the
+     keyboard-in-initramfs approach was reverted as unreliable; a
+     userspace `showkey`-based early unit is the safe path);
+   - **dinit** instead of systemd — NOT yet done (installer, updater,
+     promptli-fast/norm and login all assume systemd; needs a full
+     service translation before switching).
 1. **Clang + ThinLTO + CFI kernel variant** — the biggest remaining
    performance/security win; CachyOS builds this way. Needs `clang lld llvm`
    and a `CC=clang` path in `build_kernel.sh`.
@@ -1120,6 +1129,12 @@ and the trixie-built `mist` binary (see §AUR below); `output/` is untracked.
    from the website (`output/kernel/` already holds the `.deb`s).
 8. If AUR support needs to be more robust: test `mist` availability at build
    time, pin makepkg/makedeb versions, and add an AUR smoke test to CI.
+9. **duxdm** is a separate project (`/home/ufi/promptlix/duxdm`, apt repo at
+   `https://webnotes.work/duxdm-repo`) — NOT part of the ISO. VM-validated
+   Wayland + X11 (weston/xterm), q→getty, one-tty-only, 0.1.7.
+10. **Editions 2/3/4 builds**: run `VERSION=2.0.0/3.0.0/4.0.0` builds and
+    VM-verify each (server: sshd + dash + no drivers; stable: full drivers;
+    tiktok: fish + fast boot).
 
 ---
 
