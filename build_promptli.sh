@@ -1882,6 +1882,10 @@ if [ "$EDITION" = 2 ]; then
     for u in ssh-keygen.service sshd-keygen.service; do
         [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
+    # The image ships a machine-id, so the keygen unit's
+    # ConditionFirstBoot never fires (live OR installed) — generate the
+    # host keys NOW so sshd works on the live ISO out of the box.
+    ssh-keygen -A 2>/dev/null || true
     # dash is the user shell — make sure chsh accepts it.
     grep -qx /bin/dash /etc/shells || echo /bin/dash >> /etc/shells
     echo "[✓] Edition 2 sshd enabled"
