@@ -1863,6 +1863,8 @@ fi
 # offers --ssh, but a server image should be reachable immediately).
 if [ "$EDITION" = 2 ]; then
     systemctl enable --quiet ssh.service 2>/dev/null || true
+    # dash is the user shell — make sure chsh accepts it.
+    grep -qx /bin/dash /etc/shells || echo /bin/dash >> /etc/shells
     echo "[✓] Edition 2 sshd enabled"
 fi
 EOF
