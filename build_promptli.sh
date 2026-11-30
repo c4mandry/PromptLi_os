@@ -920,6 +920,49 @@ ANSI_COLOR="38;2;187;154;247"
 X
 ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
 
+# ── Branding guard: Debian's base-files rewrites /etc/os-release back to
+# "Debian GNU/Linux 13" on every apt upgrade. Keep a pristine promptLi copy
+# and restore it whenever the ID check fails (apt hook + boot-time oneshot).
+mkdir -p "$INCLUDES/etc/promptli" "$INCLUDES/etc/apt/apt.conf.d" \
+         "$INCLUDES/usr/lib/systemd/system" "$INCLUDES/etc/systemd/system/multi-user.target.wants"
+cp "$INCLUDES/etc/os-release" "$INCLUDES/etc/promptli/promptli-os-release"
+cat > "$INCLUDES/usr/local/bin/promptli-os-release-restore" << 'X'
+#!/bin/sh
+# Re-assert promptLi branding if something replaced /etc/os-release
+# (Debian's base-files package does exactly that on apt upgrades).
+# Keeps any fast/norm mode marker the user has set.
+if grep -q '^ID=promptli$' /etc/os-release 2>/dev/null; then
+    exit 0
+fi
+mode=""
+[ -e /etc/promptli/fast ] && mode=" fast"
+[ -e /etc/promptli/norm ] && mode=" norm"
+cp /etc/promptli/promptli-os-release /etc/os-release
+if [ -n "$mode" ]; then
+    sed -i -E "s/^(PRETTY_NAME|VERSION)=\"([^\"]*)\"/\1=\"\2${mode}\"/" /etc/os-release
+fi
+X
+chmod +x "$INCLUDES/usr/local/bin/promptli-os-release-restore"
+cat > "$INCLUDES/etc/apt/apt.conf.d/99promptli-os-release" << 'X'
+DPkg::Post-Invoke {"/usr/local/bin/promptli-os-release-restore || true";};
+X
+cat > "$INCLUDES/usr/lib/systemd/system/promptli-os-release.service" << 'X'
+[Unit]
+Description=Restore promptLi OS branding in /etc/os-release
+After=local-fs.target
+Before=systemd-user-sessions.service getty.target
+ConditionPathExists=/etc/promptli/promptli-os-release
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/promptli-os-release-restore
+
+[Install]
+WantedBy=multi-user.target
+X
+ln -sf /usr/lib/systemd/system/promptli-os-release.service \
+       "$INCLUDES/etc/systemd/system/multi-user.target.wants/promptli-os-release.service"
+
 # ── Console login notice (MOTD + /etc/issue) ─────────────
 SHELL_NAME=$(basename "$DEFAULT_SHELL")
 mkdir -p "$INCLUDES/etc"
@@ -949,6 +992,34 @@ cat > "$INCLUDES/etc/issue" << 'X'
 \S{PRETTY_NAME} \n \l
 
 X
+
+# ── promptli-v: every promptLi component and its version, one command ──
+cat > "$INCLUDES/usr/local/bin/promptli-v" << 'X'
+#!/bin/sh
+# promptli-v — show every promptLi OS component and its version.
+. /etc/os-release 2>/dev/null
+
+printf 'promptLi OS %s\n' "${PRETTY_NAME:-unknown}"
+printf '  OS       : %s (%s)\n' "${VERSION_ID:-unknown}" "${VARIANT:-unknown}"
+printf '  Codename : %s\n' "${VERSION_CODENAME:-unknown}"
+printf '  Kernel   : %s\n' "$(uname -r)"
+printf '  pkx      : %s\n' "$(pkx --version 2>/dev/null || echo 'not installed')"
+printf '  pacman   : %s\n' "$(pacman -V 2>/dev/null | head -1 || echo 'not installed')"
+printf '  installer: promptli-install %s\n' "${VERSION_ID:-unknown}"
+if command -v duxdm >/dev/null 2>&1; then
+    printf '  duxdm    : %s\n' "$(duxdm --version 2>/dev/null | head -1)"
+else
+    printf '  duxdm    : not installed\n'
+fi
+if command -v zsh >/dev/null 2>&1; then
+    printf '  shell    : %s\n' "$(zsh --version 2>/dev/null)"
+elif command -v fish >/dev/null 2>&1; then
+    printf '  shell    : %s\n' "$(fish --version 2>/dev/null)"
+else
+    printf '  shell    : dash\n'
+fi
+X
+chmod +x "$INCLUDES/usr/local/bin/promptli-v"
 
 # ── Bootloader identity on installed systems ─────────────
 # A literal GRUB_DISTRIBUTOR (not Debian's os-release subshell) so
@@ -1972,10 +2043,14 @@ UPDATE_SIZE=0
 # the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
 UPDATE_PATHS="opt/promptli etc/promptli/autostart.d \
   etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh etc/os-release \
+  etc/promptli/promptli-os-release etc/apt/apt.conf.d/99promptli-os-release \
   etc/issue etc/motd \
   usr/local/bin/pacman usr/local/bin/promptli usr/local/bin/promptli-term \
   usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
   usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
+  usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
+  usr/lib/systemd/system/promptli-os-release.service \
+  etc/systemd/system/multi-user.target.wants/promptli-os-release.service \
   usr/local/bin/mist usr/local/bin/pkx \
   usr/share/makedeb/makedeb-rs"
 case "$EDITION" in

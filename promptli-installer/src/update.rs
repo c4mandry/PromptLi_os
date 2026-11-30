@@ -267,12 +267,26 @@ fn apply_update_payload(
 fn finish_release_layer() {
     proc::run_capture_combined(
         "sh",
-        &["-c", "chmod +x /usr/local/bin/pacman /usr/local/bin/promptli* /usr/local/bin/locakhost 2>/dev/null || true; \
+        &["-c", "chmod +x /usr/local/bin/pacman /usr/local/bin/pkx /usr/local/bin/promptli* /usr/local/bin/locakhost 2>/dev/null || true; \
                    ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1); \
                    if [ -n \"$ALPM\" ] && [ ! -e \"${ALPM%.so.*}.so\" ] && [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then \
                        ln -sf \"$ALPM\" /usr/lib/x86_64-linux-gnu/libalpm.so; \
                    fi; \
                    mkdir -p /var/lib/pacman/local /var/lib/pacman/sync"],
+    );
+
+    // Forced core tools: pkx and promptli-v must exist after EVERY update.
+    // If the payload lacked them (old machine, partial download), warn
+    // loudly instead of silently leaving the user without a package manager.
+    proc::run_capture_combined(
+        "sh",
+        &[
+            "-c",
+            "for t in /usr/local/bin/pkx /usr/local/bin/promptli-v; do \
+                 [ -x \"$t\" ] || echo \"WARNING: $t missing after update\"; \
+             done; \
+             [ -x /usr/local/bin/promptli-os-release-restore ] && /usr/local/bin/promptli-os-release-restore || true",
+        ],
     );
 
     // Kernel updates: when the release layer ships a NEWER kernel than the
@@ -347,12 +361,16 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
     let paths = "opt/promptli etc/fastfetch etc/skel etc/zsh \
                  etc/promptli/autostart.d \
                  etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh \
+                 etc/promptli/promptli-os-release etc/apt/apt.conf.d/99promptli-os-release \
+                 usr/lib/systemd/system/promptli-os-release.service \
+                 etc/systemd/system/multi-user.target.wants/promptli-os-release.service \
                  usr/local/bin/pacman \
                  usr/local/bin/promptli usr/local/bin/promptli-term usr/local/bin/promptli-kb \
                  usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
+                 usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
                  usr/local/bin/promptli-install usr/local/bin/promptli-update \
                  usr/local/bin/promptli-getty usr/local/bin/locakhost \
-                 usr/local/bin/mist usr/share/makedeb/makedeb-rs \
+                 usr/local/bin/pkx usr/local/bin/mist usr/share/makedeb/makedeb-rs \
                  boot lib/modules \
                  usr/local/bin/starship usr/share/oh-my-zsh";
     let out = proc::run_capture_combined(
