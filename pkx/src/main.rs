@@ -34,7 +34,8 @@ Commands:\n\
   install, i <pkg...>    install: Debian package if it exists, else build\n\
                          from the AUR (needs the promptLi pacman wrapper)\n\
   remove, r <pkg...>     remove packages\n\
-  update, u              apt update + upgrade, then refresh AUR packages\n\
+  update, u              apt update + upgrade, then refresh AUR packages
+  clean                 remove unneeded packages + cached archives\n\
   list, l [--aur]        list installed packages (* = AUR-built)\n\
   info, show <pkg>       show package details\n\
   -v, --version          print the version and exit\n\
@@ -51,10 +52,6 @@ fn cmd_str(argv: &[&str]) -> String {
         .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.to_string() })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn cmd_str_owned(argv: &[String]) -> String {
-    cmd_str(&argv.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Spawn a child inheriting stdio, prefixing `sudo` when not root.
@@ -100,12 +97,22 @@ fn capture(argv: &[&str]) -> (i32, String) {
     }
 }
 
-fn have(bin: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// Is the AUR backend available? Only the promptLi pacman wrapper counts —
+/// a real Arch pacman on a Debian base would fail with empty repositories
+/// (its -V banner names the promptLi OS wrapper; the wrapper also lives at
+/// /usr/local/bin, ahead of the real /usr/bin/pacman on PATH).
+fn aur_backend() -> Option<String> {
+    let candidates = ["/usr/local/bin/pacman", "pacman"];
+    for c in candidates {
+        let Ok(out) = Command::new(c).arg("-V").output() else {
+            continue;
+        };
+        let banner = String::from_utf8_lossy(&out.stdout);
+        if banner.contains("promptLi OS wrapper") {
+            return Some(c.to_string());
+        }
+    }
+    None
 }
 
 fn pkg_in_apt(pkg: &str) -> bool {
@@ -191,7 +198,6 @@ fn json_fields(json: &str, names: &[&str]) -> Vec<Vec<String>> {
                     break;
                 }
                 let mut val = String::new();
-                let mut end = v;
                 if bytes[v] == b'"' {
                     let mut m = v + 1;
                     while m < bytes.len() && bytes[m] != b'"' {
@@ -204,25 +210,28 @@ fn json_fields(json: &str, names: &[&str]) -> Vec<Vec<String>> {
                         val.push(bytes[m] as char);
                         m += 1;
                     }
-                    end = m + 1;
-                } else if bytes[v] == b'[' || bytes[v] == b'{' {
+                    if let Some(idx) = names.iter().position(|n| *n == key) {
+                        out[idx].push(val.trim().to_string());
+                    }
+                    i = m + 1;
+                    continue;
+                }
+                if bytes[v] == b'[' || bytes[v] == b'{' {
                     // Compound value (array/object): let the main loop keep
                     // scanning inside it for the next "key" instead of
                     // swallowing the whole structure as one token.
                     i = v;
                     continue;
-                } else {
-                    let mut m = v;
-                    while m < bytes.len() && bytes[m] != b',' && bytes[m] != b'}' && bytes[m] != b']' {
-                        val.push(bytes[m] as char);
-                        m += 1;
-                    }
-                    end = m;
+                }
+                let mut m = v;
+                while m < bytes.len() && bytes[m] != b',' && bytes[m] != b'}' && bytes[m] != b']' {
+                    val.push(bytes[m] as char);
+                    m += 1;
                 }
                 if let Some(idx) = names.iter().position(|n| *n == key) {
                     out[idx].push(val.trim().to_string());
                 }
-                i = end;
+                i = m;
                 continue;
             }
             i = ke + 1;
@@ -311,12 +320,12 @@ fn cmd_install(args: &[String]) {
                 eprintln!("pkx: apt failed to install {pkg}");
                 failed = true;
             }
-        } else if have("pacman") {
+        } else if let Some(pacman_bin) = aur_backend() {
             // Not in Debian: build from the AUR through the promptLi pacman
             // wrapper (makedeb). It already handles retries, dep mapping,
             // non-root builds and the install verification.
             println!("[AUR] {pkg} is not in the Debian repos — building via pacman/makedeb…");
-            if run(&["pacman", "-S", "--noconfirm", pkg], true) != 0 {
+            if run(&[&pacman_bin, "-S", "--noconfirm", pkg], true) != 0 {
                 eprintln!("pkx: AUR build failed for {pkg}");
                 failed = true;
             }
@@ -359,13 +368,26 @@ fn cmd_update(_args: &[String]) {
         return;
     }
     println!("[AUR] refreshing {} package(s)…", pkgs.len());
-    for pkg in &pkgs {
-        if have("pacman") {
+    if let Some(pacman_bin) = aur_backend() {
+        for pkg in &pkgs {
             println!("[AUR] rebuilding {pkg}…");
-            let _ = run(&["pacman", "-S", "--noconfirm", pkg], true);
+            let _ = run(&[&pacman_bin, "-S", "--noconfirm", pkg], true);
         }
     }
     println!("[ok] update complete");
+}
+
+fn cmd_clean(_args: &[String]) {
+    println!("Removing unneeded packages and cached archives…");
+    if run(&["apt-get", "autoremove", "-y"], true) != 0 {
+        eprintln!("pkx: autoremove failed");
+        exit(1);
+    }
+    if run(&["apt-get", "clean"], true) != 0 {
+        eprintln!("pkx: apt clean failed");
+        exit(1);
+    }
+    println!("[ok] cleaned");
 }
 
 fn cmd_list(args: &[String]) {
@@ -470,6 +492,7 @@ fn main() {
         "install" | "i" | "-S" | "add" => cmd_install(rest),
         "remove" | "r" | "rm" | "-R" | "del" => cmd_remove(rest),
         "update" | "u" | "up" | "-Syu" | "upgrade" => cmd_update(rest),
+        "clean" | "autoremove" => cmd_clean(rest),
         "list" | "l" | "ls" | "-Q" => cmd_list(rest),
         "info" | "show" | "in" | "-Si" => cmd_info(rest),
         "-v" | "--version" | "version" => println!("pkx {VERSION}"),
