@@ -49,6 +49,19 @@ echo ""
 BUILD_DIR="/var/tmp/promptli-build-${VERSION}"
 OUTPUT_DIR="${PROMPTLI_OUTPUT_DIR:-$HOME/promptli-os-output}"
 
+# Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
+# when OUTPUT_DIR points at the directory the live website serves (its
+# latest.json + ISOs would be wiped mid-serve). Builds stage elsewhere and
+# are copied in by hand when they pass.
+case "$OUTPUT_DIR" in
+    */PromptLi_os/output|*/PromptLi_os/output/)
+        echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR is the live-served directory." >&2
+        echo "       The build wipes its output dir — use a staging dir" >&2
+        echo "       (e.g. PROMPTLI_OUTPUT_DIR=/var/tmp/outputXXXX)." >&2
+        exit 1
+        ;;
+esac
+
 # Absolute path of this repo — captured BEFORE any `cd` so the build can
 # find sibling sources (the Rust installer binary) from anywhere.
 SCRIPT_DIR_REPO="$(cd "$(dirname "$0")" && pwd)"
@@ -1857,9 +1870,10 @@ grep -qx "\$DEFAULT_SHELL" /etc/shells || echo "\$DEFAULT_SHELL" >> /etc/shells
 usermod -s "\$DEFAULT_SHELL" promptli 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
-# Edition 4 (TikTok): fast boot profile — short systemd timeouts and
-# trimmed boot-time services. fish stays the shell; promptli-fast is NOT
-# pre-applied (it would replace fish with bash).
+# Edition 4 (TikTok): fast boot profile — short systemd timeouts.
+# fish stays the shell; promptli-fast is NOT pre-applied (it would replace
+# fish with bash). Nothing is masked: bluez ships in this edition and only
+# starts on demand anyway, so masking would break bluetooth for no boot gain.
 if [ "$EDITION" = 4 ]; then
     mkdir -p /etc/systemd/system.conf.d
     cat > /etc/systemd/system.conf.d/10-fastboot.conf << 'FB'
@@ -1869,7 +1883,6 @@ DefaultTimeoutStopSec=5s
 DefaultRestartSec=100ms
 DefaultStartLimitIntervalSec=10s
 FB
-    systemctl mask --quiet bluetooth.service 2>/dev/null || true
     echo "[✓] Edition 4 fast boot profile applied"
 fi
 
