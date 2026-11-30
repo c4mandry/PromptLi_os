@@ -88,13 +88,10 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
     }
 
     // Report a newer promptLi release, best-effort (offline → silent).
-    match newer_release_available(state.as_ref()) {
-        Some((latest, current)) => {
-            println!();
-            println!("A newer promptLi OS release is available: {latest} (installed {current}).");
-            println!("Run `sudo promptli-update --apply` to upgrade.");
-        }
-        None => {}
+    if let Some((latest, current)) = newer_release_available(state.as_ref()) {
+        println!();
+        println!("A newer promptLi OS release is available: {latest} (installed {current}).");
+        println!("Run `sudo promptli-update --apply` to upgrade.");
     }
     Ok(0)
 }

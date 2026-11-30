@@ -180,7 +180,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
 
         let polled = event::poll(std::time::Duration::from_millis(60))?;
         if !polled {
-            if frames % 64 == 0 {
+            if frames.is_multiple_of(64) {
                 tui_debug(&format!("heartbeat frame={frames} poll=false"));
             }
             continue;
@@ -353,7 +353,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
                     KeyCode::Up | KeyCode::Char('k') => picker_sel = picker_sel.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if picker_sel + 1 <= KEYMAP_PRESETS.len() {
+                        if picker_sel < KEYMAP_PRESETS.len() {
                             picker_sel += 1;
                         }
                     }
@@ -381,7 +381,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
                     KeyCode::Up | KeyCode::Char('k') => picker_sel = picker_sel.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if picker_sel + 1 <= TIMEZONE_PRESETS.len() {
+                        if picker_sel < TIMEZONE_PRESETS.len() {
                             picker_sel += 1;
                         }
                     }
@@ -812,7 +812,7 @@ fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Confi
             (v, false)
         }
     };
-    let masked = matches!(screen_label_mask(label), true) && !buf.is_empty();
+    let masked = screen_label_mask(label) && !buf.is_empty();
     let shown = if masked { "*".repeat(buf.chars().count()) } else { buf };
     let mut text = vec![
         Line::from(Span::styled(format!(" {label}"), Style::default().fg(AMBER).add_modifier(Modifier::BOLD))),

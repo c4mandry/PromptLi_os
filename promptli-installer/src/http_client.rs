@@ -18,19 +18,18 @@ pub fn enroll(site_url: &str, version: &str, hostname: &str, machine_id: &str) -
     let resp = ureq::post(&format!("{}/api/os/install", trim_slash(site_url)))
         .set("Content-Type", "application/json")
         .send_json(body)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     let code = resp.status();
     if !(200..300).contains(&code) {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             format!("enrollment HTTP {code}"),
         ));
     }
 
     let parsed: serde_json::Value = resp
         .into_json()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
     Ok(parsed["token"].as_str().unwrap_or("").to_string())
 }
 

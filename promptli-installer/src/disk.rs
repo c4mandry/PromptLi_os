@@ -202,8 +202,7 @@ fn write_stdin(cmd: &str, args: &[&str], input: &str) -> io::Result<()> {
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             format!(
                 "`{} {}` failed: {}",
                 cmd,

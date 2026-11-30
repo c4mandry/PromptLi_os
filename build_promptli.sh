@@ -1596,7 +1596,8 @@ printf '[Manager]\nDefaultTimeoutStartSec=45s\nDefaultTimeoutStopSec=20s\n' > /e
 mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/promptli.conf
 
-# Fewer virtual terminals: 2 gettys instead of 6 (each ~3MB).
+# Keep all six virtual terminals (getty is ~3MB each, but users expect
+# Ctrl+Alt+F1..F6 to work — an earlier 2-getty experiment was reverted).
 mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/promptli.conf
 

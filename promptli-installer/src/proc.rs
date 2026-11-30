@@ -32,8 +32,7 @@ pub fn run(cmd: &str, args: &[&str]) -> io::Result<Output> {
         Ok(out)
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(io::Error::new(
-            io::ErrorKind::Other,
+        Err(io::Error::other(
             format!("`{} {}` failed: {}", cmd, args.join(" "), stderr.trim()),
         ))
     }
@@ -49,7 +48,7 @@ pub fn run_streaming(cmd: &str, args: &[&str]) -> io::Result<i32> {
         .stderr(Stdio::inherit())
         .status()?;
     status.code().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::Other, format!("`{}` terminated by signal", cmd))
+        io::Error::other(format!("`{}` terminated by signal", cmd))
     })
 }
 

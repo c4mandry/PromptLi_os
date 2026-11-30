@@ -90,7 +90,7 @@ fn mark_norm_mode(root: &Path) {
             .iter()
             .find(|k| line.starts_with(&format!("{k}=")))
         {
-            let mut val = line.splitn(2, '=').nth(1).unwrap_or("").trim().to_string();
+            let mut val = line.split_once('=').map(|x| x.1).unwrap_or("").trim().to_string();
             val = val.trim_matches('"').to_string();
             for suffix in [" fast", " norm"] {
                 val = val.strip_suffix(suffix).map(|s| s.to_string()).unwrap_or(val);
@@ -308,9 +308,7 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
         root.join("etc/promptli/keymap"),
         format!("{keymap}\n"),
     )?;
-    let keyboard = format!(
-        "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"us\"\nXKBVARIANT=\"\"\nXKBOPTIONS=\"\"\n"
-    );
+    let keyboard = "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"us\"\nXKBVARIANT=\"\"\nXKBOPTIONS=\"\"\n".to_string();
     std::fs::write(root.join("etc/default/keyboard"), keyboard)?;
     // Regenerate console-setup's cached keymap so keyboard-setup.service
     // loads the US layout at boot (consistent with the login console above).
@@ -330,16 +328,14 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     std::fs::create_dir_all(root.join("etc/tmpfiles.d"))?;
     std::fs::write(
         root.join("etc/tmpfiles.d/debian.conf"),
-        format!(
-            "# promptLi: shadows Debian's debian.conf — keeps the console keymap\n\
+        "# promptLi: shadows Debian's debian.conf — keeps the console keymap\n\
              # instead of re-symlinking /etc/vconsole.conf to default/keyboard.\n\
              L /run/shm - - - - /dev/shm\n\
              d /run/sendsigs.omit.d 0755 root root -\n\
              d /run/lock 1777 root root -\n\
              L+ /etc/mtab - - - - ../proc/self/mounts\n\
              L+ /etc/default/locale - - - - ../locale.conf\n\
-             f /etc/vconsole.conf 0644 root root - KEYMAP=us\nFONT=Uni2-Terminus16\n\n"
-        ),
+             f /etc/vconsole.conf 0644 root root - KEYMAP=us\nFONT=Uni2-Terminus16\n\n".to_string(),
     )?;
     Ok(())
 }
