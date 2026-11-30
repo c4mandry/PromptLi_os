@@ -29,20 +29,32 @@ fn usage() {
 \n\
 Usage: pkx <command> [args]\n\
 \n\
-Commands:\n\
-  search, s <query>      search Debian repos AND the AUR (in parallel)\n\
-  install, i <pkg...>    install: Debian package if it exists, else build\n\
-                         from the AUR (needs the promptLi pacman wrapper)\n\
-  remove, r <pkg...>     remove packages\n\
-  update, u              apt update + upgrade, then refresh AUR packages
-  clean                 remove unneeded packages + cached archives\n\
-  list, l [--aur]        list installed packages (* = AUR-built)\n\
-  info, show <pkg>       show package details\n\
-  -v, --version          print the version and exit\n\
+Pacman-style flags (single dash, combinable):\n\
+  -S, -i <pkg...>        install: Debian package if it exists, else build\n\
+                         from the AUR (promptLi pacman wrapper)\n\
+  -Sy, -iy <pkg...>      refresh the package lists, then install\n\
+  -Syu, -iyu, -yu        full update: refresh lists, upgrade packages,\n\
+                         then rebuild AUR packages (+ install <pkg...> if given)\n\
+  -y                     refresh the package lists only\n\
+  -u, -Su                upgrade installed packages (no list refresh)\n\
+  -Ss, -s <query>        search Debian repos AND the AUR (in parallel)\n\
+  -Qs, -ls <query>       search installed packages\n\
+  -Si <pkg>              package details (repos, then AUR)\n\
+  -Qi, -li <pkg>         details of an installed package\n\
+  -R, -r <pkg...>        remove packages\n\
+  -Rns, -rns <pkg...>    remove + purge config + autoremove leftovers\n\
+  -Q, -l                 list installed packages (* = AUR-built)\n\
+  -Qm, -lm               list AUR-built packages only\n\
+  -U <file>              install a local .deb (or .pkg.tar.zst via pacman)\n\
+  -V, -v                 print the pkx version\n\
   -h, --help             this help\n\
 \n\
-Root is only used where required (install/remove/update); search/list/info\n\
-run unprivileged."
+Long commands (same things):\n\
+  install | search | remove | purge | update | upgrade | refresh | list\n\
+  info | clean\n\
+\n\
+Root is used automatically where required (install/remove/update);\n\
+search/list/info run unprivileged."
     );
 }
 
@@ -304,9 +316,18 @@ fn cmd_search(args: &[String]) {
 }
 
 fn cmd_install(args: &[String]) {
+    cmd_install_flags(args, false);
+}
+
+/// Install, optionally refreshing the package lists first (`pkx -Sy pkg`).
+fn cmd_install_flags(args: &[String], refresh: bool) {
     if args.is_empty() {
         eprintln!("pkx: install needs at least one package name");
         exit(2);
+    }
+    if refresh && run(&["apt-get", "update"], true) != 0 {
+        eprintln!("pkx: apt update failed");
+        exit(1);
     }
     let mut failed = false;
     for pkg in args {
@@ -352,7 +373,27 @@ fn cmd_remove(args: &[String]) {
     exit(run(&argv, true));
 }
 
-fn cmd_update(_args: &[String]) {
+/// `pkx -y` — refresh the package lists only.
+fn cmd_refresh(_args: &[String]) {
+    if run(&["apt-get", "update"], true) != 0 {
+        eprintln!("pkx: apt update failed");
+        exit(1);
+    }
+    println!("[ok] package lists refreshed");
+}
+
+/// `pkx -u` — upgrade installed packages (no list refresh).
+fn cmd_upgrade(_args: &[String]) {
+    if run(&["apt-get", "upgrade", "-y"], true) != 0 {
+        eprintln!("pkx: apt upgrade failed");
+        exit(1);
+    }
+    rebuild_aur();
+}
+
+/// `pkx -Syu [pkg...]` — refresh lists, upgrade everything, refresh AUR
+/// builds, then install any extra packages that were asked for.
+fn cmd_update(args: &[String]) {
     if run(&["apt-get", "update"], true) != 0 {
         eprintln!("pkx: apt update failed");
         exit(1);
@@ -361,7 +402,14 @@ fn cmd_update(_args: &[String]) {
         eprintln!("pkx: apt upgrade failed");
         exit(1);
     }
-    // Refresh AUR-built packages (rebuild so they track upstream).
+    if !args.is_empty() {
+        cmd_install(args);
+    }
+    rebuild_aur();
+}
+
+/// Rebuild AUR-installed packages so they track upstream versions.
+fn rebuild_aur() {
     let pkgs = aur_installed();
     if pkgs.is_empty() {
         println!("[ok] system is up to date (no AUR packages installed)");
@@ -459,6 +507,100 @@ fn cmd_info(args: &[String]) {
     }
 }
 
+/// `pkx -Qs <query>` — search installed packages (substring match).
+fn cmd_search_installed(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: search needs a query");
+        exit(2);
+    }
+    let q = args.join(" ").to_lowercase();
+    let (st, out) = capture(&[
+        "dpkg-query",
+        "-W",
+        "-f=${db:Status-Abbrev}\t${Package}\t${Version}\n",
+    ]);
+    if st != 0 {
+        eprintln!("pkx: dpkg-query failed");
+        exit(1);
+    }
+    let mut found = false;
+    for line in out.lines() {
+        if !line.contains("ii") || !line.to_lowercase().contains(&q) {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let _status = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        let ver = parts.next().unwrap_or("");
+        println!("{:<28} {}", name, ver);
+        found = true;
+    }
+    if !found {
+        eprintln!("pkx: no installed package matches '{q}'");
+        exit(1);
+    }
+}
+
+/// `pkx -Qi <pkg>` — details of an installed package.
+fn cmd_info_installed(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: info needs a package name");
+        exit(2);
+    }
+    let pkg = &args[0];
+    if run(&["dpkg", "-s", pkg], false) != 0 {
+        eprintln!("pkx: '{pkg}' is not installed");
+        exit(1);
+    }
+}
+
+/// `pkx -Rns <pkg...>` — remove + purge config + autoremove leftovers.
+fn cmd_remove_purge(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: remove needs at least one package name");
+        exit(2);
+    }
+    let mut argv: Vec<&str> = vec!["apt-get", "remove", "--purge", "-y"];
+    argv.extend(args.iter().map(String::as_str));
+    if run(&argv, true) != 0 {
+        eprintln!("pkx: remove failed");
+        exit(1);
+    }
+    let _ = run(&["apt-get", "autoremove", "-y"], true);
+}
+
+/// `pkx -U <file>` — install a local package file.
+fn cmd_local_install(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("pkx: -U needs a package file");
+        exit(2);
+    }
+    let file = &args[0];
+    if !std::path::Path::new(file).exists() {
+        eprintln!("pkx: no such file: {file}");
+        exit(2);
+    }
+    let st = if file.ends_with(".pkg.tar.zst") || file.ends_with(".pkg.tar.xz") {
+        match aur_backend() {
+            Some(pacman_bin) => run(&[&pacman_bin, "-U", "--noconfirm", file], true),
+            None => {
+                eprintln!("pkx: no pacman backend installed for AUR packages");
+                1
+            }
+        }
+    } else {
+        // .deb or anything apt understands.
+        run(&["apt-get", "install", "-y", file], true)
+    };
+    exit(st);
+}
+
+/// `pkx -Qm` — list AUR-built packages only.
+fn cmd_list_aur(_args: &[String]) {
+    let only = ["--aur".to_string()];
+    cmd_list(&only);
+}
+
 /// Percent-encode a query for a URL path segment.
 fn urlenc(s: &str) -> String {
     let mut out = String::new();
@@ -471,6 +613,30 @@ fn urlenc(s: &str) -> String {
         }
     }
     out
+}
+
+/// Map a command token to an operation (pure — unit-tested, used by main).
+fn classify(cmd: &str) -> &'static str {
+    match cmd {
+        "-S" | "-i" | "install" | "i" | "add" => "install",
+        "-Sy" | "-iy" => "install-refresh",
+        "-Syu" | "-iyu" | "-yu" | "update" | "upgrade" | "up" => "full-update",
+        "-y" | "refresh" => "refresh",
+        "-u" | "-Su" => "upgrade",
+        "-Ss" | "-s" | "search" | "find" => "search",
+        "-Qs" | "-ls" => "search-installed",
+        "-Si" | "info" | "show" | "in" => "info",
+        "-Qi" | "-li" => "info-installed",
+        "-R" | "-r" | "remove" | "rm" | "del" => "remove",
+        "-Rns" | "-rns" | "purge" => "purge",
+        "-Q" | "-l" | "list" | "ls" => "list",
+        "-Qm" | "-lm" => "list-aur",
+        "-U" => "local-install",
+        "-V" | "-v" | "--version" | "version" => "version",
+        "-h" | "--help" | "help" => "help",
+        "clean" | "autoremove" => "clean",
+        _ => "unknown",
+    }
 }
 
 fn main() {
@@ -487,18 +653,26 @@ fn main() {
         return;
     }
     let (cmd, rest) = (args[0].as_str(), &args[1..]);
-    match cmd {
-        "search" | "s" | "-Ss" | "find" => cmd_search(rest),
-        "install" | "i" | "-S" | "add" => cmd_install(rest),
-        "remove" | "r" | "rm" | "-R" | "del" => cmd_remove(rest),
-        "update" | "u" | "up" | "-Syu" | "upgrade" => cmd_update(rest),
-        "clean" | "autoremove" => cmd_clean(rest),
-        "list" | "l" | "ls" | "-Q" => cmd_list(rest),
-        "info" | "show" | "in" | "-Si" => cmd_info(rest),
-        "-v" | "--version" | "version" => println!("pkx {VERSION}"),
-        "-h" | "--help" | "help" => usage(),
-        other => {
-            eprintln!("pkx: unknown command '{other}'");
+    match classify(cmd) {
+        "install" => cmd_install(rest),
+        "install-refresh" => cmd_install_flags(rest, true),
+        "full-update" => cmd_update(rest),
+        "refresh" => cmd_refresh(rest),
+        "upgrade" => cmd_upgrade(rest),
+        "search" => cmd_search(rest),
+        "search-installed" => cmd_search_installed(rest),
+        "info" => cmd_info(rest),
+        "info-installed" => cmd_info_installed(rest),
+        "remove" => cmd_remove(rest),
+        "purge" => cmd_remove_purge(rest),
+        "list" => cmd_list(rest),
+        "list-aur" => cmd_list_aur(rest),
+        "local-install" => cmd_local_install(rest),
+        "version" => println!("pkx {VERSION}"),
+        "help" => usage(),
+        "clean" => cmd_clean(rest),
+        _ => {
+            eprintln!("pkx: unknown command '{cmd}'");
             usage();
             exit(2);
         }
@@ -547,5 +721,33 @@ mod tests {
     fn json_fields_garbage() {
         assert!(json_fields("not json at all", &["Name"])[0].is_empty());
         assert!(json_fields("", &["Name"])[0].is_empty());
+    }
+
+    #[test]
+    fn classify_pacman_shortcuts() {
+        assert_eq!(classify("-S"), "install");
+        assert_eq!(classify("-i"), "install");
+        assert_eq!(classify("install"), "install");
+        assert_eq!(classify("-Sy"), "install-refresh");
+        assert_eq!(classify("-iy"), "install-refresh");
+        assert_eq!(classify("-Syu"), "full-update");
+        assert_eq!(classify("-iyu"), "full-update");
+        assert_eq!(classify("-yu"), "full-update");
+        assert_eq!(classify("-y"), "refresh");
+        assert_eq!(classify("-u"), "upgrade");
+        assert_eq!(classify("-Su"), "upgrade");
+        assert_eq!(classify("-Ss"), "search");
+        assert_eq!(classify("-s"), "search");
+        assert_eq!(classify("-Qs"), "search-installed");
+        assert_eq!(classify("-Si"), "info");
+        assert_eq!(classify("-Qi"), "info-installed");
+        assert_eq!(classify("-R"), "remove");
+        assert_eq!(classify("-Rns"), "purge");
+        assert_eq!(classify("-Q"), "list");
+        assert_eq!(classify("-Qm"), "list-aur");
+        assert_eq!(classify("-U"), "local-install");
+        assert_eq!(classify("-V"), "version");
+        assert_eq!(classify("--help"), "help");
+        assert_eq!(classify("garbage"), "unknown");
     }
 }
