@@ -51,9 +51,7 @@ fn latest_promptli_version(state: Option<&InstallState>) -> Option<(String, Stri
 /// applied (it would replace the shell/config with another edition's).
 fn newer_release_available(state: Option<&InstallState>) -> Option<(String, String)> {
     let (latest, current) = latest_promptli_version(state)?;
-    let latest_major = latest.split('.').next().unwrap_or("");
-    let current_major = current.split('.').next().unwrap_or("");
-    if latest_major != current_major {
+    if !same_edition(&latest, &current) {
         return None; // different edition — never cross-update
     }
     if crate::common::compare_version(&latest, &current) == std::cmp::Ordering::Greater {
@@ -116,9 +114,7 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
         Some(latest) => {
             let current = crate::common::distro_version();
             // Edition guard: never apply a manifest from another major.
-            let same_major =
-                latest.split('.').next().unwrap_or("") == current.split('.').next().unwrap_or("");
-            if same_major
+            if same_edition(latest, &current)
                 && crate::common::compare_version(latest, &current)
                     == std::cmp::Ordering::Greater
             {
@@ -392,4 +388,37 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
     let _ = std::fs::remove_file(iso);
     let _ = std::fs::remove_dir(mnt);
     Ok(())
+}
+
+/// Do two version strings belong to the same edition? The major version IS
+/// the edition — releases must never cross this boundary.
+fn same_edition(a: &str, b: &str) -> bool {
+    a.split('.').next().unwrap_or("") == b.split('.').next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edition_guard() {
+        assert!(same_edition("1.34.1", "1.40.0"));
+        assert!(same_edition("2.0.4", "2.1.0"));
+        assert!(!same_edition("1.34.1", "2.0.4"));
+        assert!(!same_edition("3.0.0", "4.0.0"));
+        assert!(!same_edition("1.0.0", "10.0.0")); // leading digits differ
+    }
+
+    #[test]
+    fn compare_numeric_not_lexicographic() {
+        use crate::common::compare_version;
+        assert_eq!(
+            compare_version("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_version("1.2.3", "1.2.3"),
+            std::cmp::Ordering::Equal
+        );
+    }
 }
