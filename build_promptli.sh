@@ -2106,6 +2106,10 @@ JSON
     if [ "$EDITION" != 1 ]; then
         cp "$OUTPUT_DIR/latest.json" "$OUTPUT_DIR/latest-${EDITION}.json"
         cp "$OUTPUT_DIR/latest.json" "$OUTPUT_DIR/latest-${VERSION}.json"
+        # Only edition 1 owns the default latest.json (the site's /api/os/latest
+        # and the download page). Publishing a 2.x+ manifest there would make
+        # edition-1 machines (and the website) see a foreign edition.
+        rm -f "$OUTPUT_DIR/latest.json"
     fi
 fi
 
