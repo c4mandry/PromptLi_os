@@ -1067,6 +1067,40 @@ sudo update-grub && sudo reboot
 
 ---
 
+## 14b. 2026-11-30 bug-hunt round (all fixed + shipped)
+
+A slow review pass found and fixed these — keep them fixed:
+
+1. **Cross-edition updates (CRITICAL, latent).** The updater compared bare
+   version strings: a 1.x machine seeing "2.0.4" would apply the Server
+   edition's payload (dash, no zsh, wrong os-release). Fixed three ways:
+   the updater sends `?edition=<major>` and NEVER applies a manifest whose
+   major differs (`same_edition()` in update.rs, unit-tested); the server
+   serves per-edition manifests (`/api/os/latest?edition=N` and
+   `/api/os/update?edition=N` read `latest-<N>.json`); the build only
+   writes the default `latest.json` for edition 1 (editions 2-4 write
+   `latest-<N>.json` + `latest-<VERSION>.json` only). Note: ISOs shipped
+   before this fix carry the old updater — they are safe today because the
+   default manifest is edition 1 and 1.x < 2/3/4 in numeric compare, but
+   the new updater ships with the next per-edition payloads.
+2. **duxdm X11 stall on a dead server.** `kill(pid, 0)` stays "alive" for
+   unreaped zombies, so a crashed X server used to stall the session start
+   the full 15 s. Now reads `/proc/<pid>/stat` state ('Z'/'X' = dead).
+3. **duxdm stale /tmp auth files** from SIGKILLed runs — cleaned at startup
+   (only when the embedded PID is gone). 0.1.8.
+4. **duxdm pty test harness desync**: `expect_buffered` matched STALE
+   screen text from earlier phases (a cached "login:" could match
+   instantly). Now a watermark consumes matched output. 0.1.8.
+5. **pkx AUR delegation**: `have("pacman")` matched a REAL Arch pacman on
+   plain Debian (would fail with empty repos). Now only the promptLi
+   wrapper (`pacman -V` banner check) counts. pkx 0.1.1 (+ `pkx clean`).
+6. **Edition 4 shipped bluez but masked bluetooth.service** — mask removed
+   (bluez only starts on demand; masking gained nothing and broke BT).
+7. **Build safety**: the script refuses to run when OUTPUT_DIR is the
+   live-served directory (it `rm -rf`s its output dir).
+8. **Cosmetic**: stale "2 gettys" comment/copy corrected (all six VTs ship
+   since the user asked for them back); installer clippy fixes.
+
 ## 15. Known bugs, gotchas and regressions to avoid
 
 These are all things that *were* bugs and are fixed — do not reintroduce them:
