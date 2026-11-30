@@ -1,7 +1,7 @@
 # promptLi OS — Complete Project Handoff
 
 > **Audience:** the next AI (or developer) taking over this project.
-> **Last updated:** 2026-11-29, at release **1.34.0** (in build).
+> **Last updated:** 2026-11-30, after releasing **1.34.1 / 2.0.4 / 3.0.0 / 4.0.0**.
 > **Read this whole document before touching anything.** It explains what the
 > project is, how every moving part works, where things live, how to build,
 > test and ship, and the traps that have already cost previous sessions hours.
@@ -33,26 +33,44 @@
   docs, receives enrollment callbacks from the installer, and serves the
   update manifest that installed machines poll.
 
-The current release is **1.34.0** (edition 1). The version number now ENCODES the
-edition — see the new §2.1. Published as:
+The current release is **1.34.1** (edition 1, the site's `latest`). The version
+number now ENCODES the edition — see the new §2.1. Published as:
 
 - `https://webnotes.work/os` (download page),
-  `https://webnotes.work/api/os/iso` (the ISO binary, public, no login), and
+  `https://webnotes.work/api/os/iso` (the ISO binary, Telegram-gated), and
   `https://webnotes.work/api/os/update` (the small update payload).
-- GitHub release `c4mandry/PromptLi_os` tag `v1.34.0` (ISO + kernel `.deb`s).
+- GitHub releases `c4mandry/PromptLi_os`: **v1.34.1** (Fun), **v2.0.4** (Server),
+  **v3.0.0** (Stable), **v4.0.0** (TikTok) — all four VM-verified.
 
-**Editions** (1.34.0): the major version number IS the edition —
-**1.x Fun** (zsh, beta 7.x kernel, full drivers — what exists today),
-**2.x Server** (dash, sshd enabled by default, no wifi/audio/bluetooth, no
-python; installer `--ssh`), **3.x Stable** (stable kernel, full drivers +
-libwacom), **4.x TikTok** (fish, fast-boot systemd profile; dinit is a
-future upgrade — see §17). All editions ship **pkx** (§9.1), the pacman
-wrapper (§9) and the installer (§7). Build with `VERSION=2.x.y ./build_promptli.sh`.
+**Editions** (all shipped 2026-11-30): the major version number IS the edition —
+**1.x Fun** (zsh, beta 7.3.5 kernel, full drivers), **2.x Server** (dash,
+sshd live+installed, no wifi/audio/bluetooth, no python; installer --ssh),
+**3.x Stable** (Debian 6.12 kernel, full drivers + libwacom), **4.x TikTok**
+(fish, fast-boot systemd profile — VM-measured 7.8s total boot; the 1.5s
+n-key recovery window and dinit are still roadmap, §17). All editions ship
+**pkx** (§9.1), the pacman wrapper (§9) and the installer (§7). Build with
+`VERSION=2.x.y ./build_promptli.sh` (no kernel deb for 2/3/4).
 
 **pkx** (new in 1.34.0): the one fast package installer, a 400 KB std-only
 Rust binary at `/usr/local/bin/pkx` — `pkx search` (apt + AUR in parallel),
 `pkx install` (apt first, AUR via the pacman wrapper), `pkx remove/update/list/info`.
-Ships in every edition; survives promptli-fast.
+Ships in every edition; survives promptli-fast. Unit-tested JSON field scanner.
+
+**2026-11-30 build traps** (all fixed, all cost rebuilds — do not repeat):
+- NEVER edit `build_promptli.sh` while a build runs (bash reads the file
+  sequentially; mid-run edits desync the read offset and the script executes
+  garbage). Commit edits BEFORE starting the build.
+- The chroot hook heredoc is QUOTED — `$DEFAULT_SHELL` etc. don't expand;
+  the expanded appendix block must escape `\$var` for guest-local variables
+  (`set -u` turns a bare `$u` into a build abort).
+- sshd host keys: trixie's generator is `sshd-keygen.service` (not
+  ssh-keygen) with `ConditionFirstBoot=yes` — the image and the installer
+  both write a machine-id, so the condition NEVER fires. Generate keys
+  explicitly: `ssh-keygen -A` at build time (live ISO) and in the installer
+  chroot (installed systems).
+- The installer's live-image user shell was EMPTY (unexpanded var) — fixed
+  with an expanded `usermod -s` in the hook + `edition_shell()` in the
+  installer (reads VARIANT_ID).
 
 Release trail: 1.29.2 fixed the AUR layer end-to-end (makedepends install,
 trixie-built makedeb-rs/mist, vendored mist — §9). 1.29.3 rebased the kernel
