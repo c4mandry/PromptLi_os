@@ -2086,6 +2086,13 @@ if [ -f "$ISO_PATH" ]; then
 }
 JSON
     echo "[✓] Regenerated $OUTPUT_DIR/latest.json (sha256 $ISO_SHA)"
+    # Stable per-edition manifest name (latest-2.json, …) — the website
+    # serves /api/os/latest?edition=N from it, and installed machines
+    # request their own edition so releases never cross editions.
+    if [ "$EDITION" != 1 ]; then
+        cp "$OUTPUT_DIR/latest.json" "$OUTPUT_DIR/latest-${EDITION}.json"
+        cp "$OUTPUT_DIR/latest.json" "$OUTPUT_DIR/latest-${VERSION}.json"
+    fi
 fi
 
 # The web server (running as the invoking user, not root) must be able to

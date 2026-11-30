@@ -37,15 +37,25 @@ fn site_url(state: Option<&InstallState>) -> String {
 
 /// Look up the latest promptLi OS version from the website. Returns None when
 /// the endpoint is unreachable (offline → never blocks a plain apt update).
-fn latest_promptli_version(state: Option<&InstallState>) -> Option<String> {
-    let manifest = crate::http_client::fetch_latest(&site_url(state))?;
-    manifest["version"].as_str().map(|s| s.to_string())
+fn latest_promptli_version(state: Option<&InstallState>) -> Option<(String, String)> {
+    let current = crate::common::distro_version();
+    let edition = current.split('.').next().unwrap_or("1").to_string();
+    let manifest = crate::http_client::fetch_latest(&site_url(state), &edition)?;
+    let latest = manifest["version"].as_str().map(|s| s.to_string())?;
+    Some((latest, current))
 }
 
 /// Check whether a newer promptLi release exists than the installed version.
+/// EDITION-SAFE: the major version is the edition (1 Fun / 2 Server /
+/// 3 Stable / 4 TikTok) — a manifest from a different major must NEVER be
+/// applied (it would replace the shell/config with another edition's).
 fn newer_release_available(state: Option<&InstallState>) -> Option<(String, String)> {
-    let latest = latest_promptli_version(state)?;
-    let current = crate::common::distro_version();
+    let (latest, current) = latest_promptli_version(state)?;
+    let latest_major = latest.split('.').next().unwrap_or("");
+    let current_major = current.split('.').next().unwrap_or("");
+    if latest_major != current_major {
+        return None; // different edition — never cross-update
+    }
     if crate::common::compare_version(&latest, &current) == std::cmp::Ordering::Greater {
         Some((latest, current))
     } else {
@@ -98,12 +108,23 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     // The manifest is fetched once and reused for both the version check
     // and the payload download, so a manifest swap mid-update can't race.
     let site = site_url(state.as_ref());
-    let manifest = crate::http_client::fetch_latest(&site);
+    let edition = crate::common::distro_version()
+        .split('.')
+        .next()
+        .unwrap_or("1")
+        .to_string();
+    let manifest = crate::http_client::fetch_latest(&site, &edition);
 
     let newer = match manifest.as_ref().and_then(|m| m["version"].as_str()) {
         Some(latest) => {
             let current = crate::common::distro_version();
-            if crate::common::compare_version(latest, &current) == std::cmp::Ordering::Greater {
+            // Edition guard: never apply a manifest from another major.
+            let same_major =
+                latest.split('.').next().unwrap_or("") == current.split('.').next().unwrap_or("");
+            if same_major
+                && crate::common::compare_version(latest, &current)
+                    == std::cmp::Ordering::Greater
+            {
                 Some((latest.to_string(), current))
             } else {
                 None
@@ -167,7 +188,14 @@ fn apply_update_payload(
     let expected_sha = manifest["update_sha256"].as_str().unwrap_or("").to_string();
 
     println!("Downloading promptLi OS {version} update payload ...");
-    let url = format!("{}/api/os/update", site);
+    // The server serves per-edition payloads: the major version is the
+    // edition, and /api/os/update?edition=N reads the matching manifest.
+    let edition = crate::common::distro_version()
+        .split('.')
+        .next()
+        .unwrap_or("1")
+        .to_string();
+    let url = format!("{}/api/os/update?edition={edition}", site);
     let dl = proc::run_capture_combined(
         "sh",
         &[

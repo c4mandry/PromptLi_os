@@ -39,12 +39,18 @@ fn trim_slash(s: &str) -> &str {
 }
 
 /// GET /api/os/latest → the release manifest (version, iso_url, sha256, …).
-/// Returns the parsed JSON, or None if the endpoint is unreachable/missing.
-pub fn fetch_latest(site_url: &str) -> Option<serde_json::Value> {
-    let resp = ureq::get(&format!("{}/api/os/latest", trim_slash(site_url)))
-        .set("Accept", "application/json")
-        .call()
-        .ok()?;
+/// `edition` (the installed major version) is sent so the server can return
+/// the per-edition manifest; when the server ignores it, the caller must
+/// still verify the major matches (see newer_release_available). Returns the
+/// parsed JSON, or None if the endpoint is unreachable/missing.
+pub fn fetch_latest(site_url: &str, edition: &str) -> Option<serde_json::Value> {
+    let resp = ureq::get(&format!(
+        "{}/api/os/latest?edition={edition}",
+        trim_slash(site_url)
+    ))
+    .set("Accept", "application/json")
+    .call()
+    .ok()?;
     if resp.status() != 200 {
         return None;
     }
