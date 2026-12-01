@@ -35,13 +35,16 @@ fn main() {
 fn run_update(args: &[String]) -> i32 {
     // promptLi OS updates via the package managers; this is a friendly alias.
     let check = args.iter().any(|a| a == "--check");
+    let fix_identity = args.iter().any(|a| a == "--fix-identity");
     // Machine state from install time (site URL used for the release layer).
     let state: Option<crate::common::InstallState> =
         std::fs::read_to_string("/etc/promptli/install.json")
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
 
-    let res = if check {
+    let res = if fix_identity {
+        update::run_fix_identity()
+    } else if check {
         update::run_check(state)
     } else {
         update::run_apply(state, "")
@@ -278,7 +281,9 @@ fn print_usage() {
 USAGE:\n\
   promptli-install                     Interactive guided TUI (offline)\n\
   promptli-install --disk sda [opts]   Unattended install\n\
-  promptli-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\n\
+  promptli-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\
+  promptli-update --fix-identity       repair /etc/os-release when a Debian\n\
+                                       package overwrote the promptLi branding\n\
 OPTIONS:\n\
   --disk <dev>         Target disk (e.g. sda)\n\
   --hostname <name>    Hostname (default: promptli)\n\
@@ -289,8 +294,8 @@ OPTIONS:\n\
   --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
   --site <url>         Enrollment server (default: https://webnotes.work)\n\
   --swap | --no-swap   Create a swap partition (default: swap on)\n\
-  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)
-  --ssh                Enable sshd on the installed system (server-ready)
+  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n\
+  --ssh                Enable sshd on the installed system (server-ready)\n\
   --efi | --bios       Partition layout (default: detected from how the ISO booted)\n\
   --version <ver>      Version to record\n\
   -h, --help           Show this help\n"

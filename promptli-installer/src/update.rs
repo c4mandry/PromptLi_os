@@ -61,6 +61,53 @@ fn newer_release_available(state: Option<&InstallState>) -> Option<(String, Stri
     }
 }
 
+/// `promptli-update --fix-identity` — repair a clobbered /etc/os-release.
+/// Debian's base-files can overwrite the promptLi identity (ID/VERSION_ID),
+/// which silently bricks the release-update path (wrong edition guard). This
+/// restores it: run the shipped restore script when present, otherwise patch
+/// os-release from the version recorded in the profile.d file.
+pub fn run_fix_identity() -> io::Result<i32> {
+    println!("Checking the promptLi OS identity ...");
+    let current = crate::common::distro_version();
+    println!("Detected version: {current}");
+
+    let osrel = "/etc/os-release";
+    let broken = std::fs::read_to_string(osrel)
+        .map(|t| !t.lines().any(|l| l.trim() == "ID=promptli"))
+        .unwrap_or(true);
+    if !broken {
+        println!("✅ /etc/os-release is already the promptLi one — nothing to fix.");
+        return Ok(0);
+    }
+
+    // Preferred: the branded guard copy shipped since 1.35.0.
+    if std::path::Path::new("/etc/promptli/promptli-os-release").is_file() {
+        if proc::run("/usr/local/bin/promptli-os-release-restore", &[]).is_ok() {
+            println!("✅ Restored /etc/os-release from the promptLi guard copy.");
+            return Ok(0);
+        }
+    }
+
+    // Fallback for older installs: patch the key fields from the version we
+    // detected (profile.d). The edition name is preserved when possible.
+    let variant = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("VARIANT="))
+                .map(|l| l.trim().to_string())
+        })
+        .unwrap_or_else(|| "VARIANT=\"Fun\"".to_string());
+    let pretty = format!("PRETTY_NAME=\"promptLi OS {current} (Fun)\"");
+    let content = format!(
+        "NAME=\"promptLi OS\"\n{pretty}\nVERSION_ID=\"{current}\"\nVERSION=\"{current} (Fun)\"\nID=promptli\nID_LIKE=debian\n{variant}\n"
+    );
+    std::fs::write(osrel, content)?;
+    println!("✅ /etc/os-release repaired (version {current}).");
+    println!("   Now run:  sudo promptli-update --apply   (or sudo pacman -Syu)");
+    Ok(0)
+}
+
 pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
     println!("Checking for package updates (apt-get update) ...");
     let code = run_apt(&["update"])?;
@@ -143,7 +190,22 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
             }
         }
         None => {
-            if code == 0 {
+            // Distinguish "truly up to date" from "the edition guard blocked
+            // us because the installed version looks broken" — the latter
+            // happens when base-files clobbered /etc/os-release and must
+            // never be silent.
+            let current = crate::common::distro_version();
+            let manifest_ver = manifest
+                .as_ref()
+                .and_then(|m| m["version"].as_str())
+                .unwrap_or("");
+            if !manifest_ver.is_empty() && !same_edition(manifest_ver, &current) {
+                eprintln!();
+                eprintln!("⚠️  The installed version reads '{current}', which doesn't match the");
+                eprintln!("   {manifest_ver} release edition. /etc/os-release was probably overwritten");
+                eprintln!("   by a Debian package (base-files).");
+                eprintln!("   Fix it with:  sudo promptli-update --fix-identity");
+            } else if code == 0 {
                 println!("✅ promptLi OS updated. Reboot if the kernel was upgraded.");
             }
         }

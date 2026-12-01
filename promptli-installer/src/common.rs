@@ -16,17 +16,52 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
 /// Default website base URL used for enrollment.
 pub const DEFAULT_SITE_URL: &str = "https://webnotes.work";
 
-/// The running OS version: `PROMPTLI_VERSION` env (set at login via
-/// /etc/profile.d/promptli-version.sh), falling back to /etc/os-release's
-/// VERSION_ID so fastfetch and the installer agree on the same number.
+/// The running OS version. Looked up in order of authority:
+///   1. PROMPTLI_VERSION env (set at login via /etc/profile.d)
+///   2. /etc/profile.d/promptli-version.sh — the version written at install
+///      time and refreshed by every release payload. This file survives even
+///      when Debian's base-files clobbers /etc/os-release, and it works under
+///      sudo (where the env var is stripped).
+///   3. /etc/promptli/promptli-os-release — the branded guard copy
+///      (ships since 1.35.0).
+///   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
+/// Without this chain, a clobbered os-release made the updater compute an
+/// edition like "13" from the Debian version — the edition guard then
+/// blocked ALL updates silently ("pacman -Syu does nothing").
+/// Parse `PROMPTLI_VERSION=<ver>` from a profile.d-style shell file.
+pub fn version_from_promptli_sh(content: &str) -> Option<String> {
+    for line in content.lines() {
+        if let Some(v) = line.split("PROMPTLI_VERSION=").nth(1) {
+            let v = v.trim().trim_end_matches(';').trim_matches('"');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn distro_version() -> String {
     if let Ok(v) = std::env::var("PROMPTLI_VERSION") {
         if !v.trim().is_empty() {
             return v;
         }
     }
-    if let Ok(release) = std::fs::read_to_string("/etc/os-release") {
-        for line in release.lines() {
+    for path in [
+        "/etc/profile.d/promptli-version.sh",
+        "/etc/promptli/promptli-os-release",
+        "/etc/os-release",
+    ] {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if path.contains("promptli-version.sh") {
+            if let Some(v) = version_from_promptli_sh(&content) {
+                return v;
+            }
+            continue;
+        }
+        for line in content.lines() {
             if let Some(val) = line.strip_prefix("VERSION_ID=") {
                 let v = val.trim().trim_matches('"');
                 if !v.is_empty() {
@@ -103,7 +138,7 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_version;
+    use super::*;
 
     #[test]
     fn version_ordering() {
@@ -112,5 +147,20 @@ mod tests {
         assert_eq!(compare_version("1.9.0", "1.10.0"), std::cmp::Ordering::Less);
         assert_eq!(compare_version("2.0.0", "1.99.99"), std::cmp::Ordering::Greater);
         assert_eq!(compare_version("1.23.3", "1.23.10"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn profile_d_version_parsing() {
+        assert_eq!(
+            version_from_promptli_sh("export PROMPTLI_VERSION=1.35.0\n"),
+            Some("1.35.0".to_string())
+        );
+        assert_eq!(
+            version_from_promptli_sh("export PROMPTLI_VERSION=\"2.0.4\";\n"),
+            Some("2.0.4".to_string())
+        );
+        assert_eq!(version_from_promptli_sh("PATH=/usr/bin\n"), None);
+        assert_eq!(version_from_promptli_sh("export PROMPTLI_VERSION=\n"), None);
+        assert_eq!(version_from_promptli_sh(""), None);
     }
 }
