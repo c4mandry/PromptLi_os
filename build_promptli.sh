@@ -853,10 +853,13 @@ X
 #   /usr/local/bin/promptli-install   (TUI installer)
 #   /usr/local/bin/promptli-update    (hardlink/copy — dispatches via argv[0])
 #
-# Source: prefer the repo's compiled release binary; allow override via env.
+# Source: prefer the newest of (repo-root checked binary, cargo release
+# build); allow explicit override via env. Choosing the stale of the two
+# would silently ship an old installer — use mtime to pick.
 INSTALLER_SRC="${PROMPTLI_INSTALLER_BIN:-$SCRIPT_DIR_REPO/promptli-install}"
-if [ ! -f "$INSTALLER_SRC" ] && [ -f "$SCRIPT_DIR_REPO/promptli-installer/target/release/promptli-install" ]; then
-    INSTALLER_SRC="$SCRIPT_DIR_REPO/promptli-installer/target/release/promptli-install"
+CARGO_INSTALLER="$SCRIPT_DIR_REPO/promptli-installer/target/release/promptli-install"
+if [ -f "$CARGO_INSTALLER" ] && { [ ! -f "$INSTALLER_SRC" ] || [ "$CARGO_INSTALLER" -nt "$INSTALLER_SRC" ]; }; then
+    INSTALLER_SRC="$CARGO_INSTALLER"
 fi
 if [ -f "$INSTALLER_SRC" ]; then
     cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/promptli-install"
