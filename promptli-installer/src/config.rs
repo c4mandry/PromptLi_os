@@ -44,9 +44,18 @@ impl Default for Config {
         let server_edition = std::fs::read_to_string("/etc/os-release")
             .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-2"))
             .unwrap_or(false);
+        // Auto-detect the firmware the live medium booted under.
+        // /sys/firmware/efi exists only on a UEFI boot. Defaulting to GPT/EFI
+        // on a BIOS-booted medium writes no MBR boot code at all — the
+        // installed system would be unbootable. Match the live boot mode.
+        let uefi_boot = std::path::Path::new("/sys/firmware/efi").exists();
         Config {
             disk: String::new(),
-            layout: PartitionScheme::Efi,
+            layout: if uefi_boot {
+                PartitionScheme::Efi
+            } else {
+                PartitionScheme::Bios
+            },
             swap: true,
             hostname: "promptli".to_string(),
             username: "promptli".to_string(),

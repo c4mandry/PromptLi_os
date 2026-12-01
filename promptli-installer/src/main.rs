@@ -291,7 +291,7 @@ OPTIONS:\n\
   --swap | --no-swap   Create a swap partition (default: swap on)\n\
   --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)
   --ssh                Enable sshd on the installed system (server-ready)
-  --efi | --bios       Partition layout (default: efi)\n\
+  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n\
   --version <ver>      Version to record\n\
   -h, --help           Show this help\n"
     );
