@@ -1004,10 +1004,15 @@ printf '  OS       : %s (%s)\n' "${VERSION_ID:-unknown}" "${VARIANT:-unknown}"
 printf '  Codename : %s\n' "${VERSION_CODENAME:-unknown}"
 printf '  Kernel   : %s\n' "$(uname -r)"
 printf '  pkx      : %s\n' "$(pkx --version 2>/dev/null || echo 'not installed')"
-printf '  pacman   : %s\n' "$(pacman -V 2>/dev/null | head -1 || echo 'not installed')"
+if command -v pacman >/dev/null 2>&1; then
+    printf '  pacman   : %s\n' "$(pacman -V 2>/dev/null | head -1)"
+else
+    printf '  pacman   : not installed\n'
+fi
 printf '  installer: promptli-install %s\n' "${VERSION_ID:-unknown}"
 if command -v duxdm >/dev/null 2>&1; then
-    printf '  duxdm    : %s\n' "$(duxdm --version 2>/dev/null | head -1)"
+    DUX=$(duxdm --version 2>/dev/null | head -1)
+    printf '  duxdm    : %s\n' "${DUX:-unknown}"
 else
     printf '  duxdm    : not installed\n'
 fi
@@ -2150,7 +2155,10 @@ if [ -f "$ISO_PATH" ]; then
   "edition": ${EDITION},
   "edition_name": "${EDITION_NAME}",
   "release_notes": [
-    "pkx — one fast package installer: apt + AUR search/install/remove/update in one command (ships in every edition)",
+    "pkx 0.2.0 — pacman-style flags: -S/-i install, -Sy/-iy refresh+install, -Syu/-iyu full update, -Ss/-Qs/-Si/-Qi/-R/-Rns/-Qm/-U/-V (--help lists everything)",
+    "pkx is now FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
+    "promptli-v — one command that prints every promptLi component and its version (OS, edition, kernel, pkx, pacman, installer, duxdm, shell)",
+    "os-release branding guard: Debian's base-files can no longer silently rebrand the system — an apt hook + boot service restore the promptLi identity (fastfetch always shows promptLi OS)",
     "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x TikTok (fish + fast boot)",
     "Installer --ssh flag: ends up with a reachable box (enabled by default on the Server edition)",
     "Bare-minimum core, always installed: initramfs-tools + busybox, kmod, e2fsprogs, pciutils/usbutils, firmware-linux-free, and Intel/AMD CPU microcode",
