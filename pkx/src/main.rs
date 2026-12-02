@@ -1,9 +1,12 @@
 //! pkx — the one fast package installer for promptLi OS.
 //!
-//! One command for everything: Debian packages (apt) and AUR packages
+//! One command for everything: Debian packages (apt), AUR packages
 //! (built with makedeb through the promptLi pacman wrapper, which is what
-//! makes `yay`/`paru` work natively too). Everything else delegates to the
-//! backend that owns it — pkx is the single fast entry point.
+//! makes `yay`/`paru` work natively too), and — as a last resort — the
+//! prebuilt Chaotic-AUR repo. Search covers Debian + AUR in parallel, then
+//! falls back to Chaotic-AUR and the other Debian suites on
+//! packages.debian.org. Everything else delegates to the backend that owns
+//! it — pkx is the single fast entry point.
 //!
 //! Commands (all have short aliases):
 //!   pkx search <query>     apt + AUR in parallel
@@ -30,14 +33,16 @@ fn usage() {
 Usage: pkx <command> [args]\n\
 \n\
 Pacman-style flags (single dash, combinable):\n\
-  -S, -i <pkg...>        install: Debian package if it exists, else build\n\
-                         from the AUR (promptLi pacman wrapper)\n\
+  -S, -i <pkg...>        install: Debian package if it exists, else build
+                         from the AUR (promptLi pacman wrapper), else the
+                         prebuilt Chaotic-AUR package (last resort)\n\
   -Sy, -iy <pkg...>      refresh the package lists, then install\n\
   -Syu, -iyu, -yu        full update: refresh lists, upgrade packages,\n\
                          then rebuild AUR packages (+ install <pkg...> if given)\n\
   -y                     refresh the package lists only\n\
   -u, -Su                upgrade installed packages (no list refresh)\n\
-  -Ss, -s <query>        search Debian repos AND the AUR (in parallel)\n\
+  -Ss, -s <query>        search Debian repos AND the AUR (in parallel);
+                         when both miss: Chaotic-AUR + other Debian suites\n\
   -Qs, -ls <query>       search installed packages\n\
   -Si <pkg>              package details (repos, then AUR)\n\
   -Qi, -li <pkg>         details of an installed package\n\
@@ -85,7 +90,7 @@ fn run(argv: &[&str], need_root: bool) -> i32 {
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     #[link_name = "geteuid"]
     fn libc_geteuid() -> u32;
     #[link_name = "signal"]
@@ -310,8 +315,37 @@ fn cmd_search(args: &[String]) {
         println!();
     }
     if apt_out.trim().is_empty() && aur_out.trim().is_empty() {
-        eprintln!("pkx: nothing found for '{q}'");
-        exit(1);
+        // LAST RESORT: yay-style prebuilt repos (Chaotic-AUR) and the
+        // Debian "extra places" (all other suites on packages.debian.org),
+        // both in parallel.
+        let q_c = q.clone();
+        let chaotic_handle = std::thread::spawn(move || {
+            chaotic_index()
+                .map(|html| chaotic_search(&q_c, &html))
+                .unwrap_or_default()
+        });
+        let q_d = q.clone();
+        let debian_handle = std::thread::spawn(move || debian_extra_search(&q_d));
+        let chaotic = chaotic_handle.join().unwrap_or_default();
+        let debian = debian_handle.join().unwrap_or_default();
+        if !chaotic.is_empty() {
+            println!("[chaotic-aur] {q} — prebuilt, installs via pkx");
+            for stem in &chaotic {
+                println!("{stem}");
+            }
+            println!();
+        }
+        if !debian.is_empty() {
+            println!("[debian-other-suites] {q} — not in this repo's suite");
+            for (suite, name) in &debian {
+                println!("{suite:<24} {name}");
+            }
+            println!();
+        }
+        if chaotic.is_empty() && debian.is_empty() {
+            eprintln!("pkx: nothing found for '{q}' (Debian, AUR, Chaotic-AUR, other Debian suites)");
+            exit(1);
+        }
     }
 }
 
@@ -341,21 +375,59 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                 eprintln!("pkx: apt failed to install {pkg}");
                 failed = true;
             }
-        } else if let Some(pacman_bin) = aur_backend() {
-            // Not in Debian: build from the AUR through the promptLi pacman
-            // wrapper (makedeb). It already handles retries, dep mapping,
-            // non-root builds and the install verification.
-            println!("[AUR] {pkg} is not in the Debian repos — building via pacman/makedeb…");
-            if run(&[&pacman_bin, "-S", "--noconfirm", pkg], true) != 0 {
-                eprintln!("pkx: AUR build failed for {pkg}");
-                failed = true;
-            }
         } else {
-            eprintln!(
-                "pkx: '{pkg}' not found in Debian and no AUR backend \
+            // Not in Debian. Order: AUR (build), then Chaotic-AUR
+            // (prebuilt) as the last resort. When the AUR RPC is
+            // unreachable, fall back to a direct build attempt — a
+            // transient network failure must not change behavior.
+            match aur_exists(pkg) {
+                Some(true) | None => {
+                    if let Some(pacman_bin) = aur_backend() {
+                        // Not in Debian: build from the AUR through the
+                        // promptLi pacman wrapper (makedeb). It already
+                        // handles retries, dep mapping, non-root builds
+                        // and the install verification.
+                        println!(
+                            "[AUR] {pkg} is not in the Debian repos — building via pacman/makedeb…"
+                        );
+                        if run(&[&pacman_bin, "-S", "--noconfirm", pkg], true) != 0 {
+                            eprintln!("pkx: AUR build failed for {pkg}");
+                            failed = true;
+                        }
+                    } else {
+                        eprintln!(
+                            "pkx: '{pkg}' not found in Debian and no AUR backend \
 (promptLi pacman wrapper) is installed"
-            );
-            failed = true;
+                        );
+                        failed = true;
+                    }
+                }
+                Some(false) => {
+                    // Not in the AUR either — last resort: prebuilt
+                    // Chaotic-AUR (the repo yay users add).
+                    let hit = chaotic_index()
+                        .as_deref()
+                        .and_then(|html| chaotic_file(pkg, html));
+                    match hit {
+                        Some(file) => {
+                            println!(
+                                "[chaotic-aur] {pkg} is not in Debian or the AUR — \
+installing the prebuilt package…"
+                            );
+                            if !chaotic_install(pkg, &file) {
+                                eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
+                                failed = true;
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "pkx: '{pkg}' not found anywhere (Debian, AUR, Chaotic-AUR)"
+                            );
+                            failed = true;
+                        }
+                    }
+                }
+            }
         }
     }
     if failed {
@@ -615,6 +687,180 @@ fn urlenc(s: &str) -> String {
     out
 }
 
+/// The Chaotic-AUR prebuilt package index (~2 MB directory listing),
+/// cached under /tmp for 10 minutes. Only fetched as a LAST RESORT when
+/// the main sources (Debian + AUR) miss.
+fn chaotic_index() -> Option<String> {
+    let cache = "/tmp/pkx-chaotic-index.html";
+    if let Ok(md) = std::fs::metadata(cache)
+        && let Ok(modified) = md.modified()
+        && let Ok(age) = std::time::SystemTime::now().duration_since(modified)
+        && age.as_secs() < 600
+        && let Ok(text) = std::fs::read_to_string(cache)
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    let (st, out) = capture(&[
+        "curl",
+        "-sfL",
+        "--max-time",
+        "40",
+        "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/",
+    ]);
+    if st == 0 && !out.trim().is_empty() {
+        let _ = std::fs::write(cache, &out);
+        return Some(out);
+    }
+    eprintln!("pkx: could not reach the Chaotic-AUR index");
+    None
+}
+
+/// Substring search over the Chaotic-AUR index: package stems containing
+/// `q` (e.g. "neofetch-git-7.1.0-1-x86_64"). The index is ONE minified
+/// HTML line — scan for href occurrences, not lines.
+fn chaotic_search(q: &str, html: &str) -> Vec<String> {
+    let ql = q.to_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = html[from..].find("href=\"") {
+        let i = from + rel;
+        let rest = &html[i + 6..];
+        let Some(j) = rest.find('"') else {
+            break;
+        };
+        let fname = &rest[..j];
+        from = i + 6 + j + 1;
+        let Some(stem) = fname
+            .strip_suffix(".pkg.tar.zst")
+            .or_else(|| fname.strip_suffix(".pkg.tar.xz"))
+        else {
+            continue;
+        };
+        if stem.to_lowercase().contains(&ql) && !out.contains(&stem.to_string()) {
+            out.push(stem.to_string());
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// The exact package FILE for `pkg` in the Chaotic-AUR index
+/// (`<pkg>-<ver>-x86_64.pkg.tar.zst`), if present.
+fn chaotic_file(pkg: &str, html: &str) -> Option<String> {
+    let needle = format!("\"{pkg}-");
+    let mut from = 0;
+    while let Some(rel) = html[from..].find(&needle) {
+        let i = from + rel;
+        let rest = &html[i + 1..];
+        let Some(j) = rest.find('"') else {
+            break;
+        };
+        let fname = &rest[..j];
+        if fname.ends_with(".pkg.tar.zst") || fname.ends_with(".pkg.tar.xz") {
+            return Some(fname.to_string());
+        }
+        from = i + 1 + j + 1;
+    }
+    None
+}
+
+/// packages.debian.org across ALL suites — the Debian "extra places"
+/// fallback. Returns (suite, package) pairs for the query.
+fn debian_extra_search(q: &str) -> Vec<(String, String)> {
+    let url = format!(
+        "https://packages.debian.org/search?keywords={}&searchon=names&suite=all&section=all&arch=amd64",
+        urlenc(q)
+    );
+    let (st, out) = capture(&["curl", "-sfL", "--max-time", "25", &url]);
+    if st != 0 || out.is_empty() {
+        return Vec::new();
+    }
+    let mut res: Vec<(String, String)> = Vec::new();
+    for line in out.lines() {
+        for part in line.split("href=\"/") {
+            let Some(end) = part.find('"') else {
+                continue;
+            };
+            let link = &part[..end];
+            let mut it = link.splitn(2, '/');
+            let (Some(suite), Some(name)) = (it.next(), it.next()) else {
+                continue;
+            };
+            if suite.is_empty()
+                || name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-._".contains(c))
+            {
+                continue;
+            }
+            // trixie/stable is the MAIN repo (already searched locally).
+            if suite == "trixie" || suite == "stable" {
+                continue;
+            }
+            let entry = (suite.to_string(), name.to_string());
+            if !res.contains(&entry) {
+                res.push(entry);
+            }
+        }
+    }
+    res
+}
+
+/// Does the package exist in the AUR? None = unknown (RPC unreachable).
+fn aur_exists(pkg: &str) -> Option<bool> {
+    let json = aur_rpc(&format!(
+        "https://aur.archlinux.org/rpc/v5/info/{}",
+        urlenc(pkg)
+    ));
+    if json.is_empty() {
+        return None;
+    }
+    Some(json.contains("\"Name\""))
+}
+
+/// Record a package as AUR-side (Chaotic-AUR counts) so `pkx -Qm` and
+/// the AUR refresh in `pkx update` see it.
+fn record_aur(pkg: &str) {
+    if let Err(e) = std::fs::create_dir_all("/var/lib/promptli") {
+        eprintln!("pkx: {e}");
+        return;
+    }
+    let Ok(existing) = std::fs::read_to_string(AUR_PKGS) else {
+        let _ = std::fs::write(AUR_PKGS, format!("{pkg}\n"));
+        return;
+    };
+    if existing.lines().any(|l| l.trim() == pkg) {
+        return;
+    }
+    let _ = std::fs::write(AUR_PKGS, format!("{existing}{pkg}\n"));
+}
+
+/// Install a prebuilt Chaotic-AUR package: download the .pkg.tar.zst from
+/// the CDN and hand it to the promptLi pacman wrapper (`-U` converts the
+/// Arch package to a .deb on the fly — the same bridge yay uses).
+fn chaotic_install(pkg: &str, file: &str) -> bool {
+    let Some(pacman_bin) = aur_backend() else {
+        eprintln!("pkx: no pacman backend installed for Chaotic-AUR packages");
+        return false;
+    };
+    let url = format!("https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/{file}");
+    let dest = format!("/tmp/{file}");
+    println!("[chaotic-aur] downloading {file}…");
+    let ok = run(
+        &["curl", "-sfL", "--max-time", "300", "-o", &dest, &url],
+        true,
+    ) == 0 && run(&[&pacman_bin, "-U", "--noconfirm", &dest], true) == 0;
+    let _ = std::fs::remove_file(&dest);
+    if ok {
+        record_aur(pkg);
+    }
+    ok
+}
+
 /// Map a command token to an operation (pure — unit-tested, used by main).
 fn classify(cmd: &str) -> &'static str {
     match cmd {
@@ -749,5 +995,35 @@ mod tests {
         assert_eq!(classify("-V"), "version");
         assert_eq!(classify("--help"), "help");
         assert_eq!(classify("garbage"), "unknown");
+    }
+
+    #[test]
+    fn chaotic_index_parsing() {
+        // Multi-line AND minified (the real index is one HTML line).
+        let html = r#"<a href="neofetch-7.1.0-1-x86_64.pkg.tar.zst">x</a>
+<a href="neofetch-git-r234.a-b-x86_64.pkg.tar.zst">x</a>
+<a href="other-1.0-1-any.pkg.tar.xz">x</a>
+<a href="nothing-1.0-1-x86_64.pkg.tar.zst.sig">x</a>"#;
+        let minified = html.replace('\n', "");
+        for doc in [html, minified.as_str()] {
+            let hits = chaotic_search("neofetch", doc);
+            assert_eq!(hits.len(), 2);
+            assert!(hits.iter().any(|h| h == "neofetch-7.1.0-1-x86_64"));
+            assert!(hits.iter().any(|h| h == "neofetch-git-r234.a-b-x86_64"));
+            assert_eq!(chaotic_search("zzz-missing", doc).len(), 0);
+
+            assert_eq!(
+                chaotic_file("neofetch", doc),
+                Some("neofetch-7.1.0-1-x86_64.pkg.tar.zst".to_string())
+            );
+            // Exact name match only: a prefix of another package must not
+            // accidentally install something else.
+            assert_eq!(chaotic_file("neofetch-g", doc), None);
+            assert_eq!(
+                chaotic_file("other", doc),
+                Some("other-1.0-1-any.pkg.tar.xz".to_string())
+            );
+            assert_eq!(chaotic_file("absent", doc), None);
+        }
     }
 }
