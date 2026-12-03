@@ -28,21 +28,26 @@ const AUR_PKGS: &str = "/var/lib/promptli/aur-pkgs";
 
 fn usage() {
     println!(
-        "pkx {VERSION} — one fast package installer for promptLi OS (apt + AUR)\n\
+        "pkx {VERSION} — one fast package installer for promptLi OS\n\
+\n\
+Everything installs through one command, tried in this order:\n\
+  1. apt       Debian packages (main + whatever suites are enabled)\n\
+  2. pacman    AUR packages, built with makedeb (yay/paru work natively too)\n\
+  3. deb-get   third-party Debian packages (GitHub releases, vendor repos;\n\
+               deb-get itself is installed on the fly when needed)\n\
+  4. yay       prebuilt Chaotic-AUR packages (converted to .deb on install)\n\
 \n\
 Usage: pkx <command> [args]\n\
 \n\
 Pacman-style flags (single dash, combinable):\n\
-  -S, -i <pkg...>        install: Debian package if it exists, else build
-                         from the AUR (promptLi pacman wrapper), else the
-                         prebuilt Chaotic-AUR package (last resort)\n\
+  -S, -i <pkg...>        install (steps 1→4 above)\n\
   -Sy, -iy <pkg...>      refresh the package lists, then install\n\
   -Syu, -iyu, -yu        full update: refresh lists, upgrade packages,\n\
-                         then rebuild AUR packages (+ install <pkg...> if given)\n\
+                         rebuild AUR packages (+ install <pkg...> if given)\n\
   -y                     refresh the package lists only\n\
   -u, -Su                upgrade installed packages (no list refresh)\n\
-  -Ss, -s <query>        search Debian repos AND the AUR (in parallel);
-                         when both miss: Chaotic-AUR + other Debian suites\n\
+  -Ss, -s <query>        search: apt + AUR in parallel; when both miss:\n\
+                         deb-get, then Chaotic-AUR, then other Debian suites\n\
   -Qs, -ls <query>       search installed packages\n\
   -Si <pkg>              package details (repos, then AUR)\n\
   -Qi, -li <pkg>         details of an installed package\n\
@@ -58,8 +63,23 @@ Long commands (same things):\n\
   install | search | remove | purge | update | upgrade | refresh | list\n\
   info | clean\n\
 \n\
+Examples:\n\
+  pkx install neofetch      Debian first; builds from the AUR when Debian\n\
+                            doesn't have it\n\
+  pkx search \"video editor\"   searches everything, in the order above\n\
+  pkx -Syu                  full system update (same as apt upgrade +\n\
+                            pacman -Syu, plus AUR rebuilds)\n\
+  pkx -Qs zsh               which installed packages mention zsh\n\
+  pkx -Qi bash              everything dpkg knows about bash\n\
+  pkx -Rns zoom             remove zoom, its config, and now-unused deps\n\
+  pkx -U ./app.deb          install a downloaded .deb with deps resolved\n\
+  pkx -Qm                   what came from outside Debian (AUR/Chaotic)\n\
+  pkx update                alias for -Syu\n\
+\n\
 Root is used automatically where required (install/remove/update);\n\
-search/list/info run unprivileged."
+search/list/info run unprivileged.\n\
+No config files, no state to sync — pkx starts instantly and delegates\n\
+to the backend that owns each source."
     );
 }
 
@@ -315,19 +335,21 @@ fn cmd_search(args: &[String]) {
         println!();
     }
     if apt_out.trim().is_empty() && aur_out.trim().is_empty() {
-        // LAST RESORT: yay-style prebuilt repos (Chaotic-AUR) and the
-        // Debian "extra places" (all other suites on packages.debian.org),
-        // both in parallel.
-        let q_c = q.clone();
-        let chaotic_handle = std::thread::spawn(move || {
-            chaotic_index()
-                .map(|html| chaotic_search(&q_c, &html))
-                .unwrap_or_default()
-        });
-        let q_d = q.clone();
-        let debian_handle = std::thread::spawn(move || debian_extra_search(&q_d));
-        let chaotic = chaotic_handle.join().unwrap_or_default();
-        let debian = debian_handle.join().unwrap_or_default();
+        // Step 3: deb-get (third-party Debian packages).
+        let debget = debget_manifest()
+            .map(|m| debget_search(&q, &m))
+            .unwrap_or_default();
+        if !debget.is_empty() {
+            println!("[deb-get] {q} — third-party Debian packages");
+            for name in &debget {
+                println!("{name}");
+            }
+            println!();
+        }
+        // Step 4: yay-style prebuilt repos (Chaotic-AUR).
+        let chaotic = chaotic_index()
+            .map(|html| chaotic_search(&q, &html))
+            .unwrap_or_default();
         if !chaotic.is_empty() {
             println!("[chaotic-aur] {q} — prebuilt, installs via pkx");
             for stem in &chaotic {
@@ -335,6 +357,13 @@ fn cmd_search(args: &[String]) {
             }
             println!();
         }
+        // Informational last layer: other Debian suites on
+        // packages.debian.org (not installable as-is here).
+        let debian = if debget.is_empty() && chaotic.is_empty() {
+            debian_extra_search(&q)
+        } else {
+            Vec::new()
+        };
         if !debian.is_empty() {
             println!("[debian-other-suites] {q} — not in this repo's suite");
             for (suite, name) in &debian {
@@ -342,8 +371,10 @@ fn cmd_search(args: &[String]) {
             }
             println!();
         }
-        if chaotic.is_empty() && debian.is_empty() {
-            eprintln!("pkx: nothing found for '{q}' (Debian, AUR, Chaotic-AUR, other Debian suites)");
+        if debget.is_empty() && chaotic.is_empty() && debian.is_empty() {
+            eprintln!(
+                "pkx: nothing found for '{q}' (apt, AUR, deb-get, Chaotic-AUR, other Debian suites)"
+            );
             exit(1);
         }
     }
@@ -403,27 +434,45 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                     }
                 }
                 Some(false) => {
-                    // Not in the AUR either — last resort: prebuilt
-                    // Chaotic-AUR (the repo yay users add).
-                    let hit = chaotic_index()
+                    // 3. deb-get: third-party Debian packages (GitHub
+                    //    releases, vendor repos).
+                    let manifest = debget_manifest();
+                    let in_debget = manifest
                         .as_deref()
-                        .and_then(|html| chaotic_file(pkg, html));
-                    match hit {
-                        Some(file) => {
-                            println!(
-                                "[chaotic-aur] {pkg} is not in Debian or the AUR — \
-installing the prebuilt package…"
-                            );
-                            if !chaotic_install(pkg, &file) {
-                                eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
+                        .map(|m| debget_exists(pkg, m))
+                        .unwrap_or(false);
+                    if in_debget {
+                        println!(
+                            "[deb-get] {pkg} is not in Debian or the AUR — \
+installing the third-party Debian package…"
+                        );
+                        if !debget_install(pkg) {
+                            eprintln!("pkx: deb-get install failed for {pkg}");
+                            failed = true;
+                        }
+                    } else {
+                        // 4. yay: the prebuilt Chaotic-AUR repo (last
+                        //    resort).
+                        let hit = chaotic_index()
+                            .as_deref()
+                            .and_then(|html| chaotic_file(pkg, html));
+                        match hit {
+                            Some(file) => {
+                                println!(
+                                    "[chaotic-aur] {pkg} is not in Debian, the AUR or \
+deb-get — installing the prebuilt package…"
+                                );
+                                if !chaotic_install(pkg, &file) {
+                                    eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
+                                    failed = true;
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "pkx: '{pkg}' not found anywhere (apt, AUR, deb-get, Chaotic-AUR)"
+                                );
                                 failed = true;
                             }
-                        }
-                        None => {
-                            eprintln!(
-                                "pkx: '{pkg}' not found anywhere (Debian, AUR, Chaotic-AUR)"
-                            );
-                            failed = true;
                         }
                     }
                 }
@@ -861,6 +910,100 @@ fn chaotic_install(pkg: &str, file: &str) -> bool {
     ok
 }
 
+/// deb-get's package manifest (one package name per line, `#` = disabled).
+/// Cached under /tmp for 10 minutes. deb-get is step 3 of the install
+/// order: third-party Debian packages (GitHub releases, vendor repos).
+fn debget_manifest() -> Option<String> {
+    let cache = "/tmp/pkx-debget-manifest.txt";
+    if let Ok(md) = std::fs::metadata(cache)
+        && let Ok(modified) = md.modified()
+        && let Ok(age) = std::time::SystemTime::now().duration_since(modified)
+        && age.as_secs() < 600
+        && let Ok(text) = std::fs::read_to_string(cache)
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    let (st, out) = capture(&[
+        "curl",
+        "-sfL",
+        "--max-time",
+        "30",
+        "https://raw.githubusercontent.com/wimpysworld/deb-get/main/01-main/manifest",
+    ]);
+    if st == 0 && !out.trim().is_empty() {
+        let _ = std::fs::write(cache, &out);
+        return Some(out);
+    }
+    eprintln!("pkx: could not reach the deb-get manifest");
+    None
+}
+
+/// Names in the deb-get manifest containing `q` (disabled `#` entries
+/// are skipped).
+fn debget_search(q: &str, manifest: &str) -> Vec<String> {
+    let ql = q.to_lowercase();
+    manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with('#')
+                && !l.starts_with("http")
+                && l.to_lowercase().contains(&ql)
+        })
+        .take(20)
+        .map(String::from)
+        .collect()
+}
+
+/// Exact package name present in the deb-get manifest?
+fn debget_exists(pkg: &str, manifest: &str) -> bool {
+    manifest.lines().map(str::trim).any(|l| l == pkg)
+}
+
+/// Install via deb-get. When deb-get itself isn't installed, bootstrap it
+/// first from its GitHub release (a small all-arch .deb, installed with
+/// apt so its dependencies resolve), then run `deb-get install <pkg>`.
+fn debget_install(pkg: &str) -> bool {
+    let have_debget = Command::new("deb-get")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !have_debget {
+        println!("[deb-get] bootstrapping deb-get (third-party .deb installer)…");
+        let (st, out) = capture(&[
+            "curl",
+            "-sfL",
+            "--max-time",
+            "30",
+            "https://api.github.com/repos/wimpysworld/deb-get/releases/latest",
+        ]);
+        if st != 0 || out.is_empty() {
+            eprintln!("pkx: could not reach the deb-get release page");
+            return false;
+        }
+        let f = json_fields(&out, &["browser_download_url"]);
+        let Some(url) = f[0].iter().find(|u| u.ends_with("_all.deb")) else {
+            eprintln!("pkx: no deb-get .deb in the latest release");
+            return false;
+        };
+        let dest = "/tmp/deb-get.deb";
+        if run(&["curl", "-sfL", "--max-time", "120", "-o", dest, url], true) != 0
+            || run(&["apt-get", "install", "-y", dest], true) != 0
+        {
+            let _ = std::fs::remove_file(dest);
+            return false;
+        }
+        let _ = std::fs::remove_file(dest);
+    }
+    println!("[deb-get] installing {pkg}…");
+    run(&["deb-get", "install", pkg], true) == 0
+}
+
 /// Map a command token to an operation (pure — unit-tested, used by main).
 fn classify(cmd: &str) -> &'static str {
     match cmd {
@@ -1025,5 +1168,18 @@ mod tests {
             );
             assert_eq!(chaotic_file("absent", doc), None);
         }
+    }
+
+    #[test]
+    fn debget_manifest_parsing() {
+        let manifest = "#alduin\nneofetch\nactivitywatch\nhttps://raw.githubusercontent.com/header-line\n#comment\n";
+        assert_eq!(debget_exists("neofetch", manifest), true);
+        assert_eq!(debget_exists("alduin", manifest), false); // disabled
+        assert_eq!(debget_exists("absent", manifest), false);
+        let hits = debget_search("watch", manifest);
+        assert_eq!(hits, vec!["activitywatch".to_string()]);
+        assert!(debget_search("absent", manifest).is_empty());
+        // The URL header line must never match as a package.
+        assert!(debget_search("raw.githubusercontent", manifest).is_empty());
     }
 }
