@@ -1,6 +1,6 @@
 [package]
 name = "pkx"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "pkx — one fast package installer for promptLi OS: apt + AUR + more"
 

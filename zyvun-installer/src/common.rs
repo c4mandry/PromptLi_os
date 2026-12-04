@@ -1,4 +1,4 @@
-//! Shared constants and types for the promptLi OS installer + updater.
+//! Shared constants and types for the zyvun OS installer + updater.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,24 +17,29 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
 pub const DEFAULT_SITE_URL: &str = "https://webnotes.work";
 
 /// The running OS version. Looked up in order of authority:
-///   1. PROMPTLI_VERSION env (set at login via /etc/profile.d)
-///   2. /etc/profile.d/promptli-version.sh — the version written at install
-///      time and refreshed by every release payload. This file survives even
-///      when Debian's base-files clobbers /etc/os-release, and it works under
-///      sudo (where the env var is stripped).
-///   3. /etc/promptli/promptli-os-release — the branded guard copy
-///      (ships since 1.35.0).
+///   1. ZYVUN_VERSION env (set at login via /etc/profile.d); the legacy
+///      PROMPTLI_VERSION name is still honored on machines that haven't
+///      updated since the rename.
+///   2. /etc/profile.d/zyvun-version.sh (or the legacy
+///      promptli-version.sh) — written at install time and refreshed by
+///      every release payload. Survives a base-files-clobbered os-release
+///      and works under sudo (where the env var is stripped).
+///   3. /etc/zyvun/zyvun-os-release — the branded guard copy.
 ///   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
 /// Without this chain, a clobbered os-release made the updater compute an
 /// edition like "13" from the Debian version — the edition guard then
 /// blocked ALL updates silently ("pacman -Syu does nothing").
-/// Parse `PROMPTLI_VERSION=<ver>` from a profile.d-style shell file.
-pub fn version_from_promptli_sh(content: &str) -> Option<String> {
+
+/// Parse `ZYVUN_VERSION=<ver>` (or the legacy `PROMPTLI_VERSION=<ver>`)
+/// from a profile.d-style shell file.
+pub fn version_from_profile_sh(content: &str) -> Option<String> {
     for line in content.lines() {
-        if let Some(v) = line.split("PROMPTLI_VERSION=").nth(1) {
-            let v = v.trim().trim_end_matches(';').trim_matches('"');
-            if !v.is_empty() {
-                return Some(v.to_string());
+        for prefix in ["ZYVUN_VERSION=", "PROMPTLI_VERSION="] {
+            if let Some(v) = line.split(prefix).nth(1) {
+                let v = v.trim().trim_end_matches(';').trim_matches('"');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
             }
         }
     }
@@ -42,21 +47,25 @@ pub fn version_from_promptli_sh(content: &str) -> Option<String> {
 }
 
 pub fn distro_version() -> String {
-    if let Ok(v) = std::env::var("PROMPTLI_VERSION") {
-        if !v.trim().is_empty() {
+    for env in ["ZYVUN_VERSION", "PROMPTLI_VERSION"] {
+        if let Ok(v) = std::env::var(env)
+            && !v.trim().is_empty()
+        {
             return v;
         }
     }
     for path in [
+        "/etc/profile.d/zyvun-version.sh",
         "/etc/profile.d/promptli-version.sh",
-        "/etc/promptli/promptli-os-release",
+        "/etc/zyvun/zyvun-os-release",
+        "/etc/zyvun/promptli-os-release",
         "/etc/os-release",
     ] {
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
-        if path.contains("promptli-version.sh") {
-            if let Some(v) = version_from_promptli_sh(&content) {
+        if path.contains("version.sh") {
+            if let Some(v) = version_from_profile_sh(&content) {
                 return v;
             }
             continue;
@@ -98,7 +107,7 @@ pub fn compare_version(a: &str, b: &str) -> std::cmp::Ordering {
 /// Machine state written onto the installed system after a successful install.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallState {
-    /// promptLi OS version that was installed.
+    /// zyvun OS version that was installed.
     pub version: String,
     /// Base URL of the website (enrollment callback host).
     pub site_url: String,
@@ -152,15 +161,16 @@ mod tests {
     #[test]
     fn profile_d_version_parsing() {
         assert_eq!(
-            version_from_promptli_sh("export PROMPTLI_VERSION=1.35.0\n"),
+            version_from_profile_sh("export ZYVUN_VERSION=1.35.0\n"),
             Some("1.35.0".to_string())
         );
         assert_eq!(
-            version_from_promptli_sh("export PROMPTLI_VERSION=\"2.0.4\";\n"),
+            version_from_profile_sh("export ZYVUN_VERSION=\"2.0.4\";\n"),
             Some("2.0.4".to_string())
         );
-        assert_eq!(version_from_promptli_sh("PATH=/usr/bin\n"), None);
-        assert_eq!(version_from_promptli_sh("export PROMPTLI_VERSION=\n"), None);
-        assert_eq!(version_from_promptli_sh(""), None);
+        assert_eq!(version_from_profile_sh("export PROMPTLI_VERSION=1.35.0\n"), Some("1.35.0".to_string()));
+        assert_eq!(version_from_profile_sh("PATH=/usr/bin\n"), None);
+        assert_eq!(version_from_profile_sh("export ZYVUN_VERSION=\n"), None);
+        assert_eq!(version_from_profile_sh(""), None);
     }
 }

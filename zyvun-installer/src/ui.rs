@@ -26,7 +26,7 @@ const DANGER: Color = Color::Rgb(0xf7, 0x76, 0x8e);
 
 type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
-/// Append a line to /tmp/promptli-install-debug.log when PROMPTLI_TUI_DEBUG
+/// Append a line to /tmp/zyvun-install-debug.log when PROMPTLI_TUI_DEBUG
 /// is set (used to diagnose terminal input problems; inert otherwise).
 fn tui_debug(msg: &str) {
     use std::io::Write;
@@ -36,7 +36,7 @@ fn tui_debug(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/tmp/promptli-install-debug.log")
+        .open("/tmp/zyvun-install-debug.log")
     {
         let _ = writeln!(f, "{} {msg}", std::process::id());
     }
@@ -499,7 +499,7 @@ fn draw_menu(
     let version = crate::common::distro_version();
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!("promptLi OS {version} — Installer"),
+            format!("zyvun OS {version} — Installer"),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::raw("   "),

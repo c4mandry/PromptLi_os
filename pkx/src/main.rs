@@ -1,7 +1,7 @@
-//! pkx — the one fast package installer for promptLi OS.
+//! pkx — the one fast package installer for zyvun OS.
 //!
 //! One command for everything: Debian packages (apt), AUR packages
-//! (built with makedeb through the promptLi pacman wrapper, which is what
+//! (built with makedeb through the zyvun pacman wrapper, which is what
 //! makes `yay`/`paru` work natively too), and — as a last resort — the
 //! prebuilt Chaotic-AUR repo. Search covers Debian + AUR in parallel, then
 //! falls back to Chaotic-AUR and the other Debian suites on
@@ -24,11 +24,13 @@ use std::process::{exit, Command, Stdio};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const AUR_PKGS: &str = "/var/lib/promptli/aur-pkgs";
+const AUR_PKGS: &str = "/var/lib/zyvun/aur-pkgs";
+/// Legacy location from pre-rename releases (still read, merged).
+const AUR_PKGS_LEGACY: &str = "/var/lib/promptli/aur-pkgs";
 
 fn usage() {
     println!(
-        "pkx {VERSION} — one fast package installer for promptLi OS\n\
+        "pkx {VERSION} — one fast package installer for zyvun OS\n\
 \n\
 Everything installs through one command, tried in this order:\n\
   1. apt       Debian packages (main + whatever suites are enabled)\n\
@@ -134,9 +136,9 @@ fn capture(argv: &[&str]) -> (i32, String) {
     }
 }
 
-/// Is the AUR backend available? Only the promptLi pacman wrapper counts —
+/// Is the AUR backend available? Only the zyvun pacman wrapper counts —
 /// a real Arch pacman on a Debian base would fail with empty repositories
-/// (its -V banner names the promptLi OS wrapper; the wrapper also lives at
+/// (its -V banner names the zyvun OS wrapper; the wrapper also lives at
 /// /usr/local/bin, ahead of the real /usr/bin/pacman on PATH).
 fn aur_backend() -> Option<String> {
     let candidates = ["/usr/local/bin/pacman", "pacman"];
@@ -145,7 +147,7 @@ fn aur_backend() -> Option<String> {
             continue;
         };
         let banner = String::from_utf8_lossy(&out.stdout);
-        if banner.contains("promptLi OS wrapper") {
+        if banner.contains("zyvun OS wrapper") || banner.contains("promptLi OS wrapper") {
             return Some(c.to_string());
         }
     }
@@ -173,9 +175,19 @@ fn pkg_installed(pkg: &str) -> bool {
 }
 
 fn aur_installed() -> Vec<String> {
-    std::fs::read_to_string(AUR_PKGS)
-        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
-        .unwrap_or_default()
+    // Merge the current list with the legacy pre-rename one so machines
+    // updating from a promptli release keep their AUR package tracking.
+    let mut out: Vec<String> = Vec::new();
+    for path in [AUR_PKGS, AUR_PKGS_LEGACY] {
+        if let Ok(t) = std::fs::read_to_string(path) {
+            for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if !out.iter().any(|e| e == l) {
+                    out.push(l.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// AUR RPC search with retry/backoff (the AUR rate-limits per IP with 429).
@@ -415,7 +427,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                 Some(true) | None => {
                     if let Some(pacman_bin) = aur_backend() {
                         // Not in Debian: build from the AUR through the
-                        // promptLi pacman wrapper (makedeb). It already
+                        // zyvun pacman wrapper (makedeb). It already
                         // handles retries, dep mapping, non-root builds
                         // and the install verification.
                         println!(
@@ -428,7 +440,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                     } else {
                         eprintln!(
                             "pkx: '{pkg}' not found in Debian and no AUR backend \
-(promptLi pacman wrapper) is installed"
+(zyvun pacman wrapper) is installed"
                         );
                         failed = true;
                     }
@@ -874,22 +886,29 @@ fn aur_exists(pkg: &str) -> Option<bool> {
 /// Record a package as AUR-side (Chaotic-AUR counts) so `pkx -Qm` and
 /// the AUR refresh in `pkx update` see it.
 fn record_aur(pkg: &str) {
-    if let Err(e) = std::fs::create_dir_all("/var/lib/promptli") {
+    if let Err(e) = std::fs::create_dir_all("/var/lib/zyvun") {
         eprintln!("pkx: {e}");
         return;
     }
-    let Ok(existing) = std::fs::read_to_string(AUR_PKGS) else {
-        let _ = std::fs::write(AUR_PKGS, format!("{pkg}\n"));
-        return;
-    };
-    if existing.lines().any(|l| l.trim() == pkg) {
-        return;
+    for path in [AUR_PKGS, AUR_PKGS_LEGACY] {
+        // Only keep the legacy file alive when it already exists (machines
+        // updated from a promptli release) — don't recreate it otherwise.
+        if path == AUR_PKGS_LEGACY && !std::path::Path::new(path).exists() {
+            continue;
+        }
+        let Ok(existing) = std::fs::read_to_string(path) else {
+            let _ = std::fs::write(path, format!("{pkg}\n"));
+            continue;
+        };
+        if existing.lines().any(|l| l.trim() == pkg) {
+            continue;
+        }
+        let _ = std::fs::write(path, format!("{existing}{pkg}\n"));
     }
-    let _ = std::fs::write(AUR_PKGS, format!("{existing}{pkg}\n"));
 }
 
 /// Install a prebuilt Chaotic-AUR package: download the .pkg.tar.zst from
-/// the CDN and hand it to the promptLi pacman wrapper (`-U` converts the
+/// the CDN and hand it to the zyvun pacman wrapper (`-U` converts the
 /// Arch package to a .deb on the fly — the same bridge yay uses).
 fn chaotic_install(pkg: &str, file: &str) -> bool {
     let Some(pacman_bin) = aur_backend() else {

@@ -1,7 +1,7 @@
-//! promptLi OS installer + updater — single binary, dispatched by argv[0] or subcommand.
+//! zyvun OS installer + updater — single binary, dispatched by argv[0] or subcommand.
 //!
-//! Interactive: `promptli-install` (guided archinstall-style TUI, works offline).
-//! Unattended:  `promptli-install --disk vda [flags]`.
+//! Interactive: `zyvun-install` (guided archinstall-style TUI, works offline).
+//! Unattended:  `zyvun-install --disk vda [flags]`.
 
 mod common;
 mod config;
@@ -17,7 +17,11 @@ use crate::install::InstallOptions;
 
 fn main() {
     let argv0 = std::env::args().next().unwrap_or_default();
-    let invoked_as_update = argv0.contains("promptli-update");
+    // Dispatch by argv[0]: both the current (zyvun-update) and the legacy
+    // (promptli-update) names must behave as the updater — the old name is
+    // kept as a symlink for machines updating from a promptli release.
+    let invoked_as_update =
+        argv0.contains("zyvun-update") || argv0.contains("promptli-update");
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -33,12 +37,12 @@ fn main() {
 }
 
 fn run_update(args: &[String]) -> i32 {
-    // promptLi OS updates via the package managers; this is a friendly alias.
+    // zyvun OS updates via the package managers; this is a friendly alias.
     let check = args.iter().any(|a| a == "--check");
     let fix_identity = args.iter().any(|a| a == "--fix-identity");
     // Machine state from install time (site URL used for the release layer).
     let state: Option<crate::common::InstallState> =
-        std::fs::read_to_string("/etc/promptli/install.json")
+        std::fs::read_to_string("/etc/zyvun/install.json")
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
 
@@ -75,8 +79,8 @@ fn run_installer(args: &[String]) -> i32 {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().unwrap_or(0))
         .unwrap_or(0);
     if euid != 0 {
-        eprintln!("error: promptli-install needs root (it partitions disks).");
-        eprintln!("       Re-run with:  sudo promptli-install{}", if args.is_empty() { "" } else { " <your options>" });
+        eprintln!("error: zyvun-install needs root (it partitions disks).");
+        eprintln!("       Re-run with:  sudo zyvun-install{}", if args.is_empty() { "" } else { " <your options>" });
         return 1;
     }
 
@@ -244,7 +248,7 @@ fn install_and_report(cfg: &Config) -> i32 {
     };
 
     println!();
-    println!("Installing promptLi OS v{} ...", opts.version);
+    println!("Installing zyvun OS v{} ...", opts.version);
     println!();
 
     match install::run_install(&opts, ui::print_step) {
@@ -277,18 +281,18 @@ fn env_version() -> String {
 
 fn print_usage() {
     println!(
-        "promptLi OS installer\n\n\
+        "zyvun OS installer\n\n\
 USAGE:\n\
-  promptli-install                     Interactive guided TUI (offline)\n\
-  promptli-install --disk sda [opts]   Unattended install\n\
-  promptli-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\
-  promptli-update --fix-identity       repair /etc/os-release when a Debian\n\
-                                       package overwrote the promptLi branding\n\
+  zyvun-install                     Interactive guided TUI (offline)\n\
+  zyvun-install --disk sda [opts]   Unattended install\n\
+  zyvun-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\
+  zyvun-update --fix-identity       repair /etc/os-release when a Debian\n\
+                                       package overwrote the zyvun branding\n\
 OPTIONS:\n\
   --disk <dev>         Target disk (e.g. sda)\n\
-  --hostname <name>    Hostname (default: promptli)\n\
-  --user <user>        Username  (default: promptli)\n\
-  --password <pass>    User password (default: promptli)\n\
+  --hostname <name>    Hostname (default: zyvun)\n\
+  --user <user>        Username  (default: zyvun)\n\
+  --password <pass>    User password (default: zyvun)\n\
   --root-password <p>  Root password (default: root login disabled)\n\
   --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n\
   --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\

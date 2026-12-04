@@ -1,6 +1,6 @@
 #!/bin/bash
 # ================================================================
-#  promptLi OS — Native x86_64 Builder
+#  zyvun OS — Native x86_64 Builder
 #  Run this on a Debian/Ubuntu x86_64 machine.
 #  All QEMU workarounds removed since we are native.
 # ================================================================
@@ -25,29 +25,29 @@ case "$EDITION" in
     4) DEFAULT_SHELL=/usr/bin/fish ;;
     *) DEFAULT_SHELL=/usr/bin/zsh ;;
 esac
-ISO_NAME="promptli-os-${VERSION}-amd64"
+ISO_NAME="zyvun-os-${VERSION}-amd64"
 # Set to 1 when PROMPTLI_KERNEL_DEB bundles a custom kernel — the update
 # payload then also ships /boot + /lib/modules so pacman -Syu upgrades it.
 PROMPTLI_KERNEL_SHIPPED=0
 
 echo "================================================"
-echo "  promptLi OS — Native x86_64 ISO Builder"
+echo "  zyvun OS — Native x86_64 ISO Builder"
 echo "================================================"
 echo ""
 echo "This script will:"
 echo "  1. Install build dependencies (live-build etc.)"
 echo "  2. Build a custom, minimal Debian live ISO (edition ${EDITION}: ${EDITION_NAME}; no WM/DE):"
 echo "     - locakHost web server (terminal: just type 'locakhost')"
-echo "     - Rust TUI installer (promptli-install); updates via pkx update / pacman -Syu"
+echo "     - Rust TUI installer (zyvun-install); updates via pkx update / pacman -Syu"
 echo "     - pkx: one package installer for apt + AUR (ships in every edition)"
-echo "  3. Output: promptli-os-${VERSION}-amd64.iso"
+echo "  3. Output: zyvun-os-${VERSION}-amd64.iso"
 echo ""
 
 # NOTE: /tmp on this host is a tmpfs mounted with 'nodev', which breaks
 # device-node creation inside the chroot (debootstrap/dpkg need /dev/null,
 # /dev/pts, etc.). Build under a real filesystem (/ is ext4) instead.
-BUILD_DIR="/var/tmp/promptli-build-${VERSION}"
-OUTPUT_DIR="${PROMPTLI_OUTPUT_DIR:-$HOME/promptli-os-output}"
+BUILD_DIR="/var/tmp/zyvun-build-${VERSION}"
+OUTPUT_DIR="${PROMPTLI_OUTPUT_DIR:-$HOME/zyvun-os-output}"
 
 # Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
 # when OUTPUT_DIR points at the directory the live website serves (its
@@ -106,18 +106,18 @@ lb config noauto \
     --archive-areas "main contrib non-free non-free-firmware" \
     --bootappend-live "boot=live quiet" \
     --debian-installer none \
-    --iso-application "promptLi OS" \
-    --iso-publisher "promptLi" \
-    --iso-volume "promptLi OS ${VERSION}" \
+    --iso-application "zyvun OS" \
+    --iso-publisher "zyvun" \
+    --iso-volume "zyvun OS ${VERSION}" \
     --linux-flavours amd64 \
     --memtest none \
     --binary-images iso-hybrid
 
-# ── Bootloader: no menu, promptLi branding ───────────────
+# ── Bootloader: no menu, zyvun branding ───────────────
 # Override the live-build templates so the ISO boots straight into
-# promptLi OS with zero delay — no "Debian GNU/Linux … Live system /
+# zyvun OS with zero delay — no "Debian GNU/Linux … Live system /
 # fail-safe / Utilities" menu on either BIOS (isolinux) or UEFI (GRUB).
-echo "[*] Customizing bootloader (no menu, promptLi branding)..."
+echo "[*] Customizing bootloader (no menu, zyvun branding)..."
 mkdir -p config/bootloaders/isolinux config/bootloaders/syslinux_common config/bootloaders/grub-pc
 
 cat > config/bootloaders/isolinux/isolinux.cfg << 'X'
@@ -130,14 +130,14 @@ X
 
 cat > config/bootloaders/syslinux_common/live.cfg.in << X
 label live
-	menu label ^promptLi OS ${VERSION}
+	menu label ^zyvun OS ${VERSION}
 	menu default
 	linux @LINUX@
 	initrd @INITRD@
 	append @APPEND_LIVE@
 
 label live-failsafe
-	menu label promptLi OS ${VERSION} (fail-safe mode)
+	menu label zyvun OS ${VERSION} (fail-safe mode)
 	linux @LINUX@
 	initrd @INITRD@
 	append @APPEND_LIVE_FAILSAFE@
@@ -147,7 +147,7 @@ cat > config/bootloaders/grub-pc/grub.cfg << X
 set default=0
 set timeout=0
 
-menuentry "promptLi OS ${VERSION}" {
+menuentry "zyvun OS ${VERSION}" {
 	linux	@KERNEL_LIVE@ @APPEND_LIVE@
 	initrd	@INITRD_LIVE@
 }
@@ -163,7 +163,7 @@ echo "[*] Setting package list (edition $EDITION: $EDITION_NAME)..."
 
 # Core packages EVERY edition gets: base system, boot, initramfs, console,
 # disk tooling, bootloader, AUR support (pacman/makedeb toolchain — the one
-# thing promptLi never ships without), networking basics, and sshd (a
+# thing zyvun never ships without), networking basics, and sshd (a
 # server-first distro must be reachable).
 PKG_BASE="linux-image-amd64 live-boot live-tools
 systemd-sysv systemd-resolved systemd-timesyncd sudo adduser openssh-server
@@ -185,7 +185,7 @@ case "$EDITION" in
         ;;
     4)
         # TikTok: fish + the fun tools, lean drivers (keep firmware + wifi
-        # minimal), promptli-fast pre-applied for a 2-second boot.
+        # minimal), zyvun-fast pre-applied for a 2-second boot.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 p7zip-full
 wpasupplicant iw wireless-tools
@@ -210,18 +210,18 @@ python3 python3-pip python3-venv"
 esac
 
 {
-    echo "# promptLi OS ${VERSION} (${EDITION_NAME} edition) — no WM, no DE, no Xorg."
+    echo "# zyvun OS ${VERSION} (${EDITION_NAME} edition) — no WM, no DE, no Xorg."
     echo "$PKG_BASE"
     echo "$PKG_EXTRA"
-} > config/package-lists/promptli.list.chroot
+} > config/package-lists/zyvun.list.chroot
 
 # ── Create project files ─────────────────────────────────
-echo "[*] Creating promptLi project files..."
+echo "[*] Creating zyvun project files..."
 
-PROJECT_DIR="$BUILD_DIR/promptli-project"
+PROJECT_DIR="$BUILD_DIR/zyvun-project"
 mkdir -p "$PROJECT_DIR"/tools
 
-# No GUI assistant: promptLi OS is terminal-first and minimal.
+# No GUI assistant: zyvun OS is terminal-first and minimal.
 
 
 # --- locakHost ---
@@ -266,29 +266,29 @@ INCLUDES="$BUILD_DIR/config/includes.chroot"
 rm -rf "$INCLUDES"
 mkdir -p "$INCLUDES"
 
-# /opt/promptli (no GUI assets — promptLi OS has no desktop environment)
+# /opt/zyvun (no GUI assets — zyvun OS has no desktop environment)
 if [ "$EDITION" != 2 ]; then
     # locakhost needs python3, which the Server edition deliberately
     # ships without — skip it there.
-    mkdir -p "$INCLUDES/opt/promptli"/tools
-    cp "$PROJECT_DIR/tools/locakhost.py" "$INCLUDES/opt/promptli/tools/"
+    mkdir -p "$INCLUDES/opt/zyvun"/tools
+    cp "$PROJECT_DIR/tools/locakhost.py" "$INCLUDES/opt/zyvun/tools/"
 fi
 
-# CLI wrappers: type 'promptli' or 'locakhost' in terminal
+# CLI wrappers: type 'zyvun' or 'locakhost' in terminal
 mkdir -p "$INCLUDES/usr/local/bin"
-cat > "$INCLUDES/usr/local/bin/promptli" << 'X'; chmod +x "$INCLUDES/usr/local/bin/promptli"
+cat > "$INCLUDES/usr/local/bin/zyvun" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun"
 #!/bin/sh
-# Quick pointer to the promptLi tooling.
-echo "promptLi OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
+# Quick pointer to the zyvun tooling.
+echo "zyvun OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
 X
 if [ "$EDITION" != 2 ]; then
 cat > "$INCLUDES/usr/local/bin/locakhost" << 'X'; chmod +x "$INCLUDES/usr/local/bin/locakhost"
 #!/bin/sh
-exec python3 /opt/promptli/tools/locakhost.py "$@"
+exec python3 /opt/zyvun/tools/locakhost.py "$@"
 X
 fi
 
-# ── promptli-fast / promptli-norm: bloat mode switch ──────
+# ── zyvun-fast / zyvun-norm: bloat mode switch ──────
 # FAST mode strips almost everything non-essential (python tools, zsh,
 # fbterm, docs, extra packages) but ALWAYS keeps AUR support (pacman/makedeb/
 # mist), the installer/updater, and networking. zsh is replaced with bash;
@@ -296,20 +296,20 @@ fi
 # but its optional timers/services are masked for a faster, lighter boot.
 # NORM mode restores everything — packages from the internet, tools
 # from the live ISO or a fresh ISO download from the website.
-cat > "$INCLUDES/usr/local/bin/promptli-fast" << 'X'; chmod +x "$INCLUDES/usr/local/bin/promptli-fast"
+cat > "$INCLUDES/usr/local/bin/zyvun-fast" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-fast"
 #!/bin/sh
-# promptLi OS — FAST mode: remove almost everything non-essential.
+# zyvun OS — FAST mode: remove almost everything non-essential.
 # Keeps: kernel, bootloader, pacman/AUR (makedeb, mist), installer/updater,
 # networking, fastfetch. Replaces zsh with bash.
 set -eu
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
-if [ -e /etc/promptli/fast ]; then
-    echo "Already in FAST mode. Restore with: promptli-norm"
+if [ -e /etc/zyvun/fast ]; then
+    echo "Already in FAST mode. Restore with: zyvun-norm"
     exit 0
 fi
 
-echo "promptLi OS → FAST mode (removing zsh, python tools, docs ...)"
+echo "zyvun OS → FAST mode (removing zsh, python tools, docs ...)"
 
 # AUR support + installer must never be removed by the purge/autoremove.
 # (pkx lives in /usr/local/bin — a plain file, never touched by apt purge.)
@@ -328,16 +328,16 @@ apt-get autoremove -y --purge -qq 2>/dev/null || true
 apt-get clean -qq 2>/dev/null || true
 
 # 2. Remove the AI assistant + python-based extras.
-rm -rf /opt/promptli/tools /opt/promptli/promptli-wallpaper.py
+rm -rf /opt/zyvun/tools /opt/zyvun/zyvun-wallpaper.py
 rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
-rm -f /usr/local/bin/promptli /usr/local/bin/locakhost /usr/local/bin/promptli-term
+rm -f /usr/local/bin/zyvun /usr/local/bin/locakhost /usr/local/bin/zyvun-term
 rm -f /etc/skel/.fbtermrc /root/.fbtermrc 2>/dev/null
 
 # 3. zsh → bash. Use usermod (NOT chsh): once zsh is purged it vanishes
 #    from /etc/shells while root's shell is still zsh, which makes PAM's
 #    pam_shells reject chsh with "Authentication failure". usermod edits
 #    /etc/passwd directly and never touches PAM.
-usermod -s /bin/bash promptli 2>/dev/null || true
+usermod -s /bin/bash zyvun 2>/dev/null || true
 usermod -s /bin/bash root 2>/dev/null || true
 sed -i 's|^SHELL=.*|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null || true
 
@@ -355,11 +355,11 @@ if dpkg -s wpasupplicant >/dev/null 2>&1; then
 fi
 # One getty only (tty1), no fbterm — plain console login.
 mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/promptli.conf
+printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvun.conf
 rm -rf /etc/systemd/system/getty@tty1.service.d
 # Tighter journald caps.
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nRuntimeMaxUse=4M\nRuntimeMaxFileSize=2M\nSystemMaxUse=16M\n' > /etc/systemd/journald.conf.d/promptli.conf
+printf '[Journal]\nRuntimeMaxUse=4M\nRuntimeMaxFileSize=2M\nSystemMaxUse=16M\n' > /etc/systemd/journald.conf.d/zyvun.conf
 
 # 5. Record the mode so fastfetch shows it (via os-release PRETTY_NAME).
 # Idempotent, and repairs any previously-broken (duplicated) suffix state.
@@ -368,30 +368,30 @@ for KEY in PRETTY_NAME VERSION; do
     BASE=${BASE%% fast}; BASE=${BASE%% norm}
     sed -i -E "s|^${KEY}=.*$|${KEY}=\"${BASE} fast\"|" /etc/os-release
 done
-touch /etc/promptli/fast
-rm -f /etc/promptli/norm
+touch /etc/zyvun/fast
+rm -f /etc/zyvun/norm
 
 echo ""
 echo "✅ FAST mode active — zsh, python tools, docs removed;"
 echo "   pacman/AUR kept; systemd services masked; one plain getty."
-echo "   Reboot for full effect. Restore with: promptli-norm"
+echo "   Reboot for full effect. Restore with: zyvun-norm"
 X
 
-cat > "$INCLUDES/usr/local/bin/promptli-norm" << 'X'; chmod +x "$INCLUDES/usr/local/bin/promptli-norm"
+cat > "$INCLUDES/usr/local/bin/zyvun-norm" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-norm"
 #!/bin/sh
-# promptLi OS — NORM mode: restore everything promptli-fast removed.
+# zyvun OS — NORM mode: restore everything zyvun-fast removed.
 # Packages come from the internet (apt); tools come from the live
 # ISO when booted from it, otherwise a fresh ISO is downloaded from the
 # website.
 set -eu
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
-if [ ! -e /etc/promptli/fast ]; then
+if [ ! -e /etc/zyvun/fast ]; then
     echo "Already in NORM mode."
     exit 0
 fi
 
-echo "promptLi OS → NORM mode (restoring zsh, tools ...)"
+echo "zyvun OS → NORM mode (restoring zsh, tools ...)"
 
 # 1. Reinstall packages from the internet.
 apt-get update -qq
@@ -406,9 +406,9 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 SQS=""
 [ -f /run/live/medium/live/filesystem.squashfs ] && SQS=/run/live/medium/live/filesystem.squashfs
 if [ -z "$SQS" ]; then
-    ISO=/var/tmp/promptli-restore.iso
+    ISO=/var/tmp/zyvun-restore.iso
     MNT=/var/tmp/pl-iso-mnt
-    echo "Downloading promptLi OS ISO to restore tools ..."
+    echo "Downloading zyvun OS ISO to restore tools ..."
     curl -fL --retry 2 -o "$ISO" "https://webnotes.work/api/os/iso" \
         || wget -O "$ISO" "https://webnotes.work/api/os/iso" || true
     if [ -s "$ISO" ]; then
@@ -419,19 +419,19 @@ if [ -z "$SQS" ]; then
 fi
 if [ -n "$SQS" ]; then
     unsquashfs -f -no-progress -d / "$SQS" \
-        opt/promptli/tools \
-        usr/local/bin/locakhost usr/local/bin/promptli \
-        usr/local/bin/promptli-term usr/local/bin/promptli-kb \
+        opt/zyvun/tools \
+        usr/local/bin/locakhost usr/local/bin/zyvun \
+        usr/local/bin/zyvun-term usr/local/bin/zyvun-kb \
         usr/local/bin/starship usr/share/oh-my-zsh 2>/dev/null || true
     chmod +x /usr/local/bin/locakhost \
-        /usr/local/bin/promptli /usr/local/bin/promptli-term \
-        /usr/local/bin/promptli-kb /usr/local/bin/starship 2>/dev/null || true
+        /usr/local/bin/zyvun /usr/local/bin/zyvun-term \
+        /usr/local/bin/zyvun-kb /usr/local/bin/starship 2>/dev/null || true
 fi
 umount /var/tmp/pl-iso-mnt 2>/dev/null || true
-rm -rf /var/tmp/pl-iso-mnt /var/tmp/promptli-restore.iso
+rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvun-restore.iso
 
-# 3. bash → zsh (usermod, same PAM-proof approach as promptli-fast).
-usermod -s /usr/bin/zsh promptli 2>/dev/null || true
+# 3. bash → zsh (usermod, same PAM-proof approach as zyvun-fast).
+usermod -s /usr/bin/zsh zyvun 2>/dev/null || true
 usermod -s /usr/bin/zsh root 2>/dev/null || true
 sed -i 's|^SHELL=.*|SHELL=/usr/bin/zsh|' /etc/default/useradd 2>/dev/null || true
 
@@ -441,7 +441,7 @@ for unit in apt-daily.timer apt-daily-upgrade.timer; do
     rm -f "/etc/systemd/system/$unit"
 done
 # Re-apply the build's default mask set so a man-db/etc. reinstall cannot
-# enable timers that promptLi keeps masked (also silences the
+# enable timers that zyvun keeps masked (also silences the
 # deb-systemd-helper "preset failed" noise during the installs above).
 for unit in systemd-networkd-wait-online.service NetworkManager-wait-online.service \
             ModemManager.service man-db.timer fstrim.timer cron.service \
@@ -454,19 +454,19 @@ if dpkg -s wpasupplicant >/dev/null 2>&1; then
     rm -f /etc/systemd/system/wpa_supplicant.service
 fi
 mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/promptli.conf
+printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvun.conf
 mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/promptli-getty.conf << 'DROP'
+cat > /etc/systemd/system/getty@tty1.service.d/zyvun-getty.conf << 'DROP'
 [Service]
 ExecStart=
-ExecStart=-/usr/local/bin/promptli-getty %I
+ExecStart=-/usr/local/bin/zyvun-getty %I
 DROP
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/promptli.conf
+printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvun.conf
 
 # 5. Mode marker + os-release (idempotent; repairs broken suffixes).
-rm -f /etc/promptli/fast
-touch /etc/promptli/norm
+rm -f /etc/zyvun/fast
+touch /etc/zyvun/norm
 for KEY in PRETTY_NAME VERSION; do
     BASE=$(sed -n -E "s/^${KEY}=\"([^\"]*)\".*/\\1/p" /etc/os-release)
     BASE=${BASE%% fast}; BASE=${BASE%% norm}
@@ -482,7 +482,7 @@ X
 # with makedeb. /usr/local/bin wins over /usr/bin/pacman on PATH.
 cat > "$INCLUDES/usr/local/bin/pacman" << 'X'; chmod +x "$INCLUDES/usr/local/bin/pacman"
 #!/bin/sh
-# pacman wrapper for promptLi OS (Debian-based).
+# pacman wrapper for zyvun OS (Debian-based).
 #   -S pkg   install: Debian package if it exists, otherwise build from AUR
 #   -Syu     apt update + upgrade
 #   -Ss q    search Debian repos
@@ -515,8 +515,8 @@ map_aur_dep() {
 # Record a package as AUR-installed (foreign to apt) so `pacman -Qm`
 # (yay's "foreign packages" query) can answer honestly.
 record_aur_pkg() {
-    mkdir -p /var/lib/promptli
-    grep -qx "$1" /var/lib/promptli/aur-pkgs 2>/dev/null || echo "$1" >> /var/lib/promptli/aur-pkgs
+    mkdir -p /var/lib/zyvun
+    grep -qx "$1" /var/lib/zyvun/aur-pkgs 2>/dev/null || echo "$1" >> /var/lib/zyvun/aur-pkgs
 }
 
 # Extract a PKGBUILD array (depends/makedepends/checkdepends) into plain
@@ -584,7 +584,7 @@ esac
 
 case "$1" in
     -V|--version)
-        echo "pacman (promptLi OS wrapper) $(. /etc/os-release 2>/dev/null; echo "$VERSION_ID")"
+        echo "pacman (zyvun OS wrapper) $(. /etc/os-release 2>/dev/null; echo "$VERSION_ID")"
         echo "Debian/apt frontend with AUR support via makedeb"
         ;;
     -S)
@@ -636,14 +636,14 @@ case "$1" in
                 (cd "$tmp" && install_aur_deps)
                 # makepkg/makedeb refuse to run as root — always drop to a
                 # non-root user for the build. Prefer the invoking user when
-                # we came through sudo; fall back to promptli for root logins
+                # we came through sudo; fall back to zyvun for root logins
                 # (a root login must NOT run makedeb itself - it would refuse
                 # and AUR installs would break). makedeb -s sudo's for deps.
                 build_user="${SUDO_USER:-}"
                 if [ "$(id -u)" = 0 ]; then
-                    [ -n "$build_user" ] || build_user=promptli
+                    [ -n "$build_user" ] || build_user=zyvun
                     if ! id "$build_user" >/dev/null 2>&1; then
-                        build_user=promptli
+                        build_user=zyvun
                     fi
                     chown -R "$build_user" "$tmp"
                     runuser -u "$build_user" -- sh -c "cd '$tmp' && makedeb -si --no-confirm"
@@ -714,7 +714,7 @@ case "$1" in
                 echo "Package: $pkgname"
                 echo "Version: $pkgver"
                 echo "Architecture: ${pkgarch:-all}"
-                echo "Maintainer: promptLi OS <os@webnotes.work>"
+                echo "Maintainer: zyvun OS <os@webnotes.work>"
                 echo "Description: ${pkgdesc:-AUR package $pkgname}"
                 [ -n "$deps" ] && echo "Depends:${deps}"
             } > "$tmp/DEBIAN/control"
@@ -767,9 +767,11 @@ case "$1" in
         apt-get upgrade
         ;;
     -Syu|-Suy)
-        # Full system update: apt packages AND the promptLi release layer,
-        # via promptli-update --apply (which checks /api/os/latest).
-        if command -v promptli-update >/dev/null 2>&1; then
+        # Full system update: apt packages AND the zyvun release layer,
+        # via zyvun-update --apply (which checks /api/os/latest).
+        if command -v zyvun-update >/dev/null 2>&1; then
+            exec zyvun-update --apply
+        elif command -v promptli-update >/dev/null 2>&1; then
             exec promptli-update --apply
         fi
         apt-get update && apt-get upgrade
@@ -788,7 +790,7 @@ case "$1" in
         ;;
     -Qm)
         # Foreign (AUR-built) packages.
-        cat /var/lib/promptli/aur-pkgs 2>/dev/null
+        cat /var/lib/zyvun/aur-pkgs 2>/dev/null
         ;;
     -Qi)
         shift
@@ -814,9 +816,9 @@ case "$1" in
         ;;
     -h|--help|help|"")
         cat << 'HELP'
-pacman (promptLi OS wrapper)
+pacman (zyvun OS wrapper)
 
-promptLi OS is Debian-based, so packages install through apt. AUR packages
+zyvun OS is Debian-based, so packages install through apt. AUR packages
 are built from PKGBUILDs with makedeb — or natively with makepkg + yay
 (`pacman -U` converts makepkg's .pkg.tar.zst to a .deb on install).
 
@@ -825,7 +827,7 @@ are built from PKGBUILDs with makedeb — or natively with makepkg + yay
   pacman -V           show version
   pacman -Sy          apt update
   pacman -Su          apt upgrade
-  pacman -Syu         apt update + upgrade (+ promptLi release layer)
+  pacman -Syu         apt update + upgrade (+ zyvun release layer)
   pacman -Ss <query>  search
   pacman -Si <pkg>    show package details
   pacman -Q           list installed packages
@@ -849,22 +851,22 @@ esac
 X
 
 # ── Rust installer + updater ────────────────────────────────
-# The installer is built from promptli-installer/ (Cargo) and installed as:
-#   /usr/local/bin/promptli-install   (TUI installer)
-#   /usr/local/bin/promptli-update    (hardlink/copy — dispatches via argv[0])
+# The installer is built from zyvun-installer/ (Cargo) and installed as:
+#   /usr/local/bin/zyvun-install   (TUI installer)
+#   /usr/local/bin/zyvun-update    (hardlink/copy — dispatches via argv[0])
 #
 # Source: prefer the newest of (repo-root checked binary, cargo release
 # build); allow explicit override via env. Choosing the stale of the two
 # would silently ship an old installer — use mtime to pick.
-INSTALLER_SRC="${PROMPTLI_INSTALLER_BIN:-$SCRIPT_DIR_REPO/promptli-install}"
-CARGO_INSTALLER="$SCRIPT_DIR_REPO/promptli-installer/target/release/promptli-install"
+INSTALLER_SRC="${PROMPTLI_INSTALLER_BIN:-$SCRIPT_DIR_REPO/zyvun-install}"
+CARGO_INSTALLER="$SCRIPT_DIR_REPO/zyvun-installer/target/release/zyvun-install"
 if [ -f "$CARGO_INSTALLER" ] && { [ ! -f "$INSTALLER_SRC" ] || [ "$CARGO_INSTALLER" -nt "$INSTALLER_SRC" ]; }; then
     INSTALLER_SRC="$CARGO_INSTALLER"
 fi
 if [ -f "$INSTALLER_SRC" ]; then
-    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/promptli-install"
-    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/promptli-update"
-    chmod +x "$INCLUDES/usr/local/bin/promptli-install" "$INCLUDES/usr/local/bin/promptli-update"
+    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/zyvun-install"
+    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/zyvun-update"
+    chmod +x "$INCLUDES/usr/local/bin/zyvun-install" "$INCLUDES/usr/local/bin/zyvun-update"
     echo "[✓] Bundled Rust installer from $INSTALLER_SRC"
 else
     echo "[!] Warning: installer binary not found at $INSTALLER_SRC (run cargo build --release first)"
@@ -881,15 +883,35 @@ else
     echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
 fi
 
+# ── Legacy promptli-* command names (compat symlinks) ──────
+# zyvun OS renamed every promptli-* tool to zyvun-*. Machines that update
+# from a promptli release still have scripts, autostart entries and muscle
+# memory on the old names — keep them working as symlinks to the new ones.
+for pair in \
+    "zyvun-install:promptli-install" \
+    "zyvun-update:promptli-update" \
+    "zyvun-v:promptli-v" \
+    "zyvun-term:promptli-term" \
+    "zyvun-kb:promptli-kb" \
+    "zyvun-fast:promptli-fast" \
+    "zyvun-norm:promptli-norm" \
+    "zyvun-getty:promptli-getty" \
+    "zyvun-os-release-restore:promptli-os-release-restore"; do
+    new="${pair%%:*}"; old="${pair##*:}"
+    [ -e "$INCLUDES/usr/local/bin/$new" ] || continue
+    ln -sf "$new" "$INCLUDES/usr/local/bin/$old"
+    echo "[✓] Legacy alias: $old -> $new"
+done
+
 # ── Vendored packages (makedeb .deb for AUR support) ────
 if [ -d "$SCRIPT_DIR_REPO/vendor" ]; then
-    mkdir -p "$INCLUDES/opt/promptli/vendor"
-    cp -r "$SCRIPT_DIR_REPO/vendor/." "$INCLUDES/opt/promptli/vendor/"
+    mkdir -p "$INCLUDES/opt/zyvun/vendor"
+    cp -r "$SCRIPT_DIR_REPO/vendor/." "$INCLUDES/opt/zyvun/vendor/"
     echo "[✓] Bundled vendor/ (makedeb etc.)"
 fi
 
 # ── Optional custom performance kernel (kernel/build_kernel.sh) ──
-# Opt-in: PROMPTLI_KERNEL_DEB=/path/linux-image-*-promptli_*.deb
+# Opt-in: PROMPTLI_KERNEL_DEB=/path/linux-image-*-zyvun_*.deb
 # The chroot hook installs it and drops Debian's kernel so the ISO ships
 # exactly one kernel (the custom one).
 if [ -n "${PROMPTLI_KERNEL_DEB:-}" ]; then
@@ -897,94 +919,96 @@ if [ -n "${PROMPTLI_KERNEL_DEB:-}" ]; then
         echo "error: PROMPTLI_KERNEL_DEB not found: $PROMPTLI_KERNEL_DEB" >&2
         exit 1
     fi
-    mkdir -p "$INCLUDES/opt/promptli/vendor"
-    cp "$PROMPTLI_KERNEL_DEB" "$INCLUDES/opt/promptli/vendor/promptli-kernel.deb"
+    mkdir -p "$INCLUDES/opt/zyvun/vendor"
+    cp "$PROMPTLI_KERNEL_DEB" "$INCLUDES/opt/zyvun/vendor/zyvun-kernel.deb"
     PROMPTLI_KERNEL_SHIPPED=1
     echo "[✓] Custom kernel bundled: $(basename "$PROMPTLI_KERNEL_DEB")"
 fi
 
-# ── OS identity: promptLi OS, not "Debian" ────────────────
+# ── OS identity: zyvun OS, not "Debian" ────────────────
 mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib/os-release"
 cat > "$INCLUDES/etc/os-release" << X
-PRETTY_NAME="promptLi OS ${VERSION} (${EDITION_NAME})"
-NAME="promptLi OS"
+PRETTY_NAME="zyvun OS ${VERSION} (${EDITION_NAME})"
+NAME="zyvun OS"
 VERSION_ID="${VERSION}"
 VERSION="${VERSION} (${EDITION_NAME})"
 VERSION_CODENAME=l1-433
-ID=promptli
+ID=zyvun
 ID_LIKE=debian
 VARIANT="${EDITION_NAME}"
 VARIANT_ID=edition-${EDITION}
 HOME_URL="https://webnotes.work/os"
 SUPPORT_URL="https://webnotes.work/os"
 BUG_REPORT_URL="https://github.com/c4mandry/PromptLi_os/issues"
-LOGO=promptli
+LOGO=zyvun
 ANSI_COLOR="38;2;187;154;247"
 X
 ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
 
 # ── Branding guard: Debian's base-files rewrites /etc/os-release back to
-# "Debian GNU/Linux 13" on every apt upgrade. Keep a pristine promptLi copy
+# "Debian GNU/Linux 13" on every apt upgrade. Keep a pristine zyvun copy
 # and restore it whenever the ID check fails (apt hook + boot-time oneshot).
-mkdir -p "$INCLUDES/etc/promptli" "$INCLUDES/etc/apt/apt.conf.d" \
+mkdir -p "$INCLUDES/etc/zyvun" "$INCLUDES/etc/apt/apt.conf.d" \
          "$INCLUDES/usr/lib/systemd/system" "$INCLUDES/etc/systemd/system/multi-user.target.wants"
-cp "$INCLUDES/etc/os-release" "$INCLUDES/etc/promptli/promptli-os-release"
-cat > "$INCLUDES/usr/local/bin/promptli-os-release-restore" << 'X'
+cp "$INCLUDES/etc/os-release" "$INCLUDES/etc/zyvun/zyvun-os-release"
+cat > "$INCLUDES/usr/local/bin/zyvun-os-release-restore" << 'X'
 #!/bin/sh
-# Re-assert promptLi branding if something replaced /etc/os-release
+# Re-assert zyvun branding if something replaced /etc/os-release
 # (Debian's base-files package does exactly that on apt upgrades).
 # Keeps any fast/norm mode marker the user has set.
-if grep -q '^ID=promptli$' /etc/os-release 2>/dev/null; then
+if grep -q '^ID=zyvun$' /etc/os-release 2>/dev/null; then
     exit 0
 fi
 mode=""
-[ -e /etc/promptli/fast ] && mode=" fast"
-[ -e /etc/promptli/norm ] && mode=" norm"
-cp /etc/promptli/promptli-os-release /etc/os-release
+# Current marker location, plus the legacy promptli one for machines that
+# updated from a pre-rename release.
+[ -e /etc/zyvun/fast ] || [ -e /etc/promptli/fast ] && mode=" fast"
+[ -e /etc/zyvun/norm ] || [ -e /etc/promptli/norm ] && mode=" norm"
+cp /etc/zyvun/zyvun-os-release /etc/os-release
 if [ -n "$mode" ]; then
     sed -i -E "s/^(PRETTY_NAME|VERSION)=\"([^\"]*)\"/\1=\"\2${mode}\"/" /etc/os-release
 fi
 X
-chmod +x "$INCLUDES/usr/local/bin/promptli-os-release-restore"
-cat > "$INCLUDES/etc/apt/apt.conf.d/99promptli-os-release" << 'X'
-DPkg::Post-Invoke {"/usr/local/bin/promptli-os-release-restore || true";};
+chmod +x "$INCLUDES/usr/local/bin/zyvun-os-release-restore"
+cat > "$INCLUDES/etc/apt/apt.conf.d/99zyvun-os-release" << 'X'
+DPkg::Post-Invoke {"/usr/local/bin/zyvun-os-release-restore || true";};
 X
-cat > "$INCLUDES/usr/lib/systemd/system/promptli-os-release.service" << 'X'
+cat > "$INCLUDES/usr/lib/systemd/system/zyvun-os-release.service" << 'X'
 [Unit]
-Description=Restore promptLi OS branding in /etc/os-release
+Description=Restore zyvun OS branding in /etc/os-release
 After=local-fs.target
 Before=systemd-user-sessions.service getty.target
-ConditionPathExists=/etc/promptli/promptli-os-release
+ConditionPathExists=/etc/zyvun/zyvun-os-release
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/promptli-os-release-restore
+ExecStart=/usr/local/bin/zyvun-os-release-restore
 
 [Install]
 WantedBy=multi-user.target
 X
-ln -sf /usr/lib/systemd/system/promptli-os-release.service \
-       "$INCLUDES/etc/systemd/system/multi-user.target.wants/promptli-os-release.service"
+ln -sf /usr/lib/systemd/system/zyvun-os-release.service \
+       "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvun-os-release.service"
 
 # ── Console login notice (MOTD + /etc/issue) ─────────────
 SHELL_NAME=$(basename "$DEFAULT_SHELL")
 mkdir -p "$INCLUDES/etc"
 cat > "$INCLUDES/etc/motd" << X
 
-  promptLi OS ${VERSION} (${EDITION_NAME}) - minimal server-focused Debian
+  zyvun OS ${VERSION} (${EDITION_NAME}) - minimal server-focused Debian
 
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx update
-  Installer:  promptli-install   Shell:   ${SHELL_NAME}
-  Terminal:   promptli-term     Docs:    https://webnotes.work/os
+  Installer:  zyvun-install   Shell:   ${SHELL_NAME}
+  Terminal:   zyvun-term     Docs:    https://webnotes.work/os
 
 X
-# Export the version for the Rust installer/updater (reads PROMPTLI_VERSION).
+# Export the version for the Rust installer/updater (reads ZYVUN_VERSION).
 mkdir -p "$INCLUDES/etc/profile.d"
-printf 'export PROMPTLI_VERSION=%s\n' "$VERSION" > "$INCLUDES/etc/profile.d/promptli-version.sh"
+printf 'export ZYVUN_VERSION=%s\n' "$VERSION" > "$INCLUDES/etc/profile.d/zyvun-version.sh"
 # Admin tools on the PATH for every shell (bash included in FAST mode),
 # Arch-style: /usr/sbin and friends are part of the normal user PATH.
-cat > "$INCLUDES/etc/profile.d/promptli-path.sh" << 'X'
+cat > "$INCLUDES/etc/profile.d/zyvun-path.sh" << 'X'
 case ":$PATH:" in
     *:/usr/local/sbin:*) ;;
     *) PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;;
@@ -996,13 +1020,13 @@ cat > "$INCLUDES/etc/issue" << 'X'
 
 X
 
-# ── promptli-v: every promptLi component and its version, one command ──
-cat > "$INCLUDES/usr/local/bin/promptli-v" << 'X'
+# ── zyvun-v: every zyvun component and its version, one command ──
+cat > "$INCLUDES/usr/local/bin/zyvun-v" << 'X'
 #!/bin/sh
-# promptli-v — show every promptLi OS component and its version.
+# zyvun-v — show every zyvun OS component and its version.
 . /etc/os-release 2>/dev/null
 
-printf 'promptLi OS %s\n' "${PRETTY_NAME:-unknown}"
+printf 'zyvun OS %s\n' "${PRETTY_NAME:-unknown}"
 printf '  OS       : %s (%s)\n' "${VERSION_ID:-unknown}" "${VARIANT:-unknown}"
 printf '  Codename : %s\n' "${VERSION_CODENAME:-unknown}"
 printf '  Kernel   : %s\n' "$(uname -r)"
@@ -1012,7 +1036,7 @@ if command -v pacman >/dev/null 2>&1; then
 else
     printf '  pacman   : not installed\n'
 fi
-printf '  installer: promptli-install %s\n' "${VERSION_ID:-unknown}"
+printf '  installer: zyvun-install %s\n' "${VERSION_ID:-unknown}"
 if command -v duxdm >/dev/null 2>&1; then
     DUX=$(duxdm --version 2>/dev/null | head -1)
     printf '  duxdm    : %s\n' "${DUX:-unknown}"
@@ -1027,20 +1051,20 @@ else
     printf '  shell    : dash\n'
 fi
 X
-chmod +x "$INCLUDES/usr/local/bin/promptli-v"
+chmod +x "$INCLUDES/usr/local/bin/zyvun-v"
 
 # ── Bootloader identity on installed systems ─────────────
 # A literal GRUB_DISTRIBUTOR (not Debian's os-release subshell) so
 # update-grub never produces a "Debian GNU/Linux" menu title, and a
 # patched 10_linux (see the customize hook) drops the " GNU/Linux"
 # suffix from menu entries: the installed menu reads
-# "promptLi OS, with Linux <version>".
+# "zyvun OS, with Linux <version>".
 mkdir -p "$INCLUDES/etc/default"
 cat > "$INCLUDES/etc/default/grub" << 'X'
-# promptLi OS GRUB defaults.
+# zyvun OS GRUB defaults.
 GRUB_DEFAULT=0
 GRUB_TIMEOUT=5
-GRUB_DISTRIBUTOR="promptLi OS"
+GRUB_DISTRIBUTOR="zyvun OS"
 GRUB_CMDLINE_LINUX_DEFAULT="quiet"
 GRUB_CMDLINE_LINUX=""
 X
@@ -1050,7 +1074,7 @@ X
 # the kernel self-protection project (KSPP) recommendations plus BBR/zswap
 # tuning. See kernel/SECURITY-AUDIT.md.
 mkdir -p "$INCLUDES/etc/sysctl.d"
-cat > "$INCLUDES/etc/sysctl.d/90-promptli.conf" << 'X'
+cat > "$INCLUDES/etc/sysctl.d/90-zyvun.conf" << 'X'
 # ── Kernel hardening ──
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
@@ -1081,23 +1105,24 @@ X
 # ── Shells: zsh setup (editions 1/3), fish (edition 4), nothing (2) ──
 if [ "$EDITION" = 1 ] || [ "$EDITION" = 3 ]; then
 
-# ── fastfetch: custom promptLi logo + identity ───────────
+# ── fastfetch: custom zyvun logo + identity ───────────
 mkdir -p "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
-// promptLi OS fastfetch config — custom logo + clean output.
-// Monochrome logo: fastfetch 2.40 defaults a `data` logo to the fallback
-// (unknown) OS logo's colors, so we pin color 1 to the terminal default and
-// disable bold (brightColor) — the art renders in plain foreground color.
+// zyvun OS fastfetch config — custom logo + clean output.
+// Monochrome logo: pin color 1 to the terminal default and disable bold
+// (brightColor) — the art renders in plain foreground color. The logo width
+// is capped so the info block sits NEXT to it (horizontal) even on an
+// 80-column console.
 {
     "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
     "logo": {
         "type": "data",
-        "source": "⠀⠀⠀⠀⠀⢀⣠⣤⣶⣶⣿⣿⣿⣶⣶⣤⡀⠀⠀⠀⠀\n⠀⠀⠀⠀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀⠀⠀\n⠀⠀⠀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀\n⠀⠀⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡄⠀\n⠀⠀⢸⣿⣿⣿⣿⣿⡏⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀\n⠀⠀⠘⣿⣿⣟⡿⢿⣷⢸⠞⠛⢽⣾⣛⡟⣿⣿⣿⠁⠀\n⠀⠀⠀⠻⣿⡟⢶⡿⡿⠀⠀⠀⠀⠹⠯⠏⢸⣿⣿⠀⠀\n⠀⠀⠀⠀⠛⣾⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣼⣿⡏⠀⠀\n⠀⠀⠀⠀⠀⣿⣿⣄⠀⠀⠈⠍⠀⠀⢀⣼⣿⣿⡇⠀⠀\n⠀⠀⠀⠀⠀⠈⠀⠘⢉⠖⠠⠤⠤⠀⠈⡌⣿⡏⠀⠀⠀\n⠀⠀⠀⠀⠀⢀⡠⠔⠊⠀⠀⠀⠀⠀⠀⠈⣿⡀⠀⠀⠀\n⠀⡠⠂⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠈⠁⠂⢄\n⢰⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣆⠀⠀⠈",
-        "padding": { "left": 2 },
+        "source": "::::::::: :::   ::: :::     ::: :::    ::: ::::    :::\n          :+:  :+:   :+: :+:     :+: :+:    :+: :+:+:   :+:\n        +:+    +:+  +:+  +:+     +:+  +:+    +:+  :+:+:+  +:+\n      +#+      +#++:   +#+     +#+   +#+    +#+   +#+ +#+ +#\n    +#+        +#+     +#+   +#+    +#+    +#+   +#+  +#+#+#\n  #+#         #+#      #+#+#+#     #+#    #+#    #+#   #+#+#\n#########    ###        ###      ########     ###    ####",
+        "padding": { "left": 1, "right": 1 },
         "color": { "1": "default" }
     },
     "display": {
-        "separator": " ➜ ",
+        "separator": " -> ",
         "brightColor": false
     },
     "modules": [
@@ -1119,14 +1144,14 @@ cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 X
 cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/config.jsonc"
 
-# ── zsh: Robert's config (envaouros2026) + promptLi additions ──
+# ── zsh: Robert's config (envaouros2026) + zyvun additions ──
 # Oh My Zsh + agnoster (black & white override) + starship on real terminals;
 # the plain Linux console (TERM=linux) falls back to a clean ASCII prompt so
 # powerline glyphs never render as boxes at the physical login screen.
 mkdir -p "$INCLUDES/etc/zsh" "$INCLUDES/etc/skel"
 cat > "$INCLUDES/etc/zsh/zshrc" << 'X'
-# promptLi OS — zsh config from c4mandry/envaouros2026 (Oh My Zsh + agnoster
-# B&W + starship), with promptLi additions (sbin PATH, autostart, fzf/zoxide)
+# zyvun OS — zsh config from c4mandry/envaouros2026 (Oh My Zsh + agnoster
+# B&W + starship), with zyvun additions (sbin PATH, autostart, fzf/zoxide)
 # and a TERM=linux fallback prompt for the plain console.
 
 # --- PERFORMANCE OPTIMIZATIONS ---
@@ -1144,7 +1169,7 @@ fi
 
 # --- PATH CONFIGURATION ---
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
-# promptLi: admin tools on the PATH (guarded against duplicates).
+# zyvun: admin tools on the PATH (guarded against duplicates).
 case ":$PATH:" in
     *:/usr/local/sbin:*) ;;
     *) export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;;
@@ -1221,19 +1246,19 @@ alias reload="source ~/.zshrc"
 # --- SOURCE GLOBAL ALIASES LAST ---
 [ -f ~/.zsh_aliases ] && source ~/.zsh_aliases
 
-# --- promptLi autostart (sourced once per login shell) ---
-# Drop executable scripts in /etc/promptli/autostart.d/ (system-wide) or
-# ~/.config/promptli/autostart.d/ (user) — they run in zsh login shells.
+# --- zyvun autostart (sourced once per login shell) ---
+# Drop executable scripts in /etc/zyvun/autostart.d/ (system-wide) or
+# ~/.config/zyvun/autostart.d/ (user) — they run in zsh login shells.
 # (fastfetch runs from here; the envaouros2026 bare `fastfetch` call is
 # covered by this to avoid double-printing.)
 if [[ -o login && -z "$PROMPTLI_AUTOSTART_RAN" ]]; then
     export PROMPTLI_AUTOSTART_RAN=1
-    for f in /etc/promptli/autostart.d/*(N.x) ~/.config/promptli/autostart.d/*(N.x); do
+    for f in /etc/zyvun/autostart.d/*(N.x) ~/.config/zyvun/autostart.d/*(N.x); do
         source "$f"
     done
 fi
 
-# --- fzf + zoxide (promptLi extras) ---
+# --- fzf + zoxide (zyvun extras) ---
 if command -v zoxide >/dev/null 2>&1; then
     eval "$(zoxide init zsh)"
 fi
@@ -1315,8 +1340,8 @@ elif [ "$EDITION" = 4 ]; then
 
 # Edition 4: fish config — plain, fast, with a console-friendly prompt.
 mkdir -p "$INCLUDES/etc/fish/conf.d" "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
-cat > "$INCLUDES/etc/fish/conf.d/promptli.fish" << 'X'
-# promptLi OS (TikTok edition) — fish config.
+cat > "$INCLUDES/etc/fish/conf.d/zyvun.fish" << 'X'
+# zyvun OS (TikTok edition) — fish config.
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 function fish_prompt
     set -l last_status $status
@@ -1329,10 +1354,10 @@ function fish_prompt
     echo -n '> '
 end
 
-# promptLi autostart on login shells (fastfetch prints the system info).
+# zyvun autostart on login shells (fastfetch prints the system info).
 if status is-login; and not set -q PROMPTLI_AUTOSTART_RAN
     set -gx PROMPTLI_AUTOSTART_RAN 1
-    for f in /etc/promptli/autostart.d/*.sh
+    for f in /etc/zyvun/autostart.d/*.sh
         test -x $f; and sh $f
     end
 end
@@ -1343,7 +1368,7 @@ alias ll='ls -l'
 alias la='ls -la'
 alias reload='exec fish'
 X
-# Fastfetch with the promptLi logo (monochrome, terminal default color).
+# Fastfetch with the zyvun logo (monochrome, terminal default color).
 # The SAME canonical art as the zsh config — never alter the logo.
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 {
@@ -1362,12 +1387,12 @@ cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/
 fi
 
 
-# ── promptli-term: plain-console enhancer ────────────────
+# ── zyvun-term: plain-console enhancer ────────────────
 # fbterm is NOT used anywhere: its keyboard input is broken on modern
-# kernels. promptli-term switches the console to UTF-8 + a Unicode font.
-cat > "$INCLUDES/usr/local/bin/promptli-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/promptli-term"
+# kernels. zyvun-term switches the console to UTF-8 + a Unicode font.
+cat > "$INCLUDES/usr/local/bin/zyvun-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-term"
 #!/bin/sh
-# promptLi OS — console enhancer: UTF-8 mode + a Unicode-capable font on the
+# zyvun OS — console enhancer: UTF-8 mode + a Unicode-capable font on the
 # plain Linux console, so the logo and Unicode render properly. fbterm is
 # deliberately NOT used: its keyboard input is broken on modern kernels.
 if [ "$(id -u)" != 0 ]; then
@@ -1383,16 +1408,16 @@ fi
 echo "Console: UTF-8 mode, Unicode font active."
 X
 
-# ── promptli-kb: switch console keymap AFTER login ────────
+# ── zyvun-kb: switch console keymap AFTER login ────────
 # The password prompt always runs on the US/POSIX layout (predictable). This
 # switches the live console to a localized layout once you're in — so local
 # characters work without ever risking a scrambled password prompt.
-cat > "$INCLUDES/usr/local/bin/promptli-kb" << 'X'; chmod +x "$INCLUDES/usr/local/bin/promptli-kb"
+cat > "$INCLUDES/usr/local/bin/zyvun-kb" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-kb"
 #!/bin/sh
-# promptLi OS — set the console keymap (after login).
-#   promptli-kb et      → Estonian
-#   promptli-kb us      → US (default, back to the login layout)
-#   promptli-kb         → show current layout
+# zyvun OS — set the console keymap (after login).
+#   zyvun-kb et      → Estonian
+#   zyvun-kb us      → US (default, back to the login layout)
+#   zyvun-kb         → show current layout
 set -e
 if [ "$(id -u)" != 0 ]; then exec sudo -E "$0" "$@"; fi
 K="${1:-}"
@@ -1422,9 +1447,9 @@ echo "Console keymap → $K"
 X
 
 # ── Autostart config system ──────────────────────────────
-mkdir -p "$INCLUDES/etc/promptli/autostart.d" "$INCLUDES/etc/skel/.config/promptli/autostart.d"
-cat > "$INCLUDES/etc/promptli/autostart.d/10-welcome.sh" << 'X'
-# promptLi autostart — runs in interactive login shells (zsh/fish).
+mkdir -p "$INCLUDES/etc/zyvun/autostart.d" "$INCLUDES/etc/skel/.config/zyvun/autostart.d"
+cat > "$INCLUDES/etc/zyvun/autostart.d/10-welcome.sh" << 'X'
+# zyvun autostart — runs in interactive login shells (zsh/fish).
 # POSIX syntax so it works both sourced from zsh and run via sh from fish.
 case "$-" in
     *i*) : ;;
@@ -1432,54 +1457,54 @@ case "$-" in
 esac
 command -v fastfetch >/dev/null 2>&1 && fastfetch
 X
-chmod +x "$INCLUDES/etc/promptli/autostart.d/10-welcome.sh"
+chmod +x "$INCLUDES/etc/zyvun/autostart.d/10-welcome.sh"
 
 # Apply the user's chosen (post-login) keymap on the local console only,
-# if one was recorded by the installer at /etc/promptli/keymap. The login
+# if one was recorded by the installer at /etc/zyvun/keymap. The login
 # console stays on US so the password prompt is always predictable.
-cat > "$INCLUDES/etc/promptli/autostart.d/15-keymap.sh" << 'X'
+cat > "$INCLUDES/etc/zyvun/autostart.d/15-keymap.sh" << 'X'
 case "$-" in
     *i*) : ;;
     *) return 0 2>/dev/null || exit 0 ;;
 esac
-K=$(grep -m1 . /etc/promptli/keymap 2>/dev/null || true)
+K=$(grep -m1 . /etc/zyvun/keymap 2>/dev/null || true)
 if [ -n "$K" ] && [ "$K" != us ]; then
-    tty | grep -q '^/dev/tty' && command -v promptli-kb >/dev/null 2>&1 \
-        && sudo -n promptli-kb "$K" >/dev/null 2>&1 || true
+    tty | grep -q '^/dev/tty' && command -v zyvun-kb >/dev/null 2>&1 \
+        && sudo -n zyvun-kb "$K" >/dev/null 2>&1 || true
 fi
 X
-chmod +x "$INCLUDES/etc/promptli/autostart.d/15-keymap.sh"
+chmod +x "$INCLUDES/etc/zyvun/autostart.d/15-keymap.sh"
 
 # ── First-boot setup service ────────────────────────────────
-cat > "$INCLUDES/opt/promptli/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/promptli/setup.sh"
+cat > "$INCLUDES/opt/zyvun/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvun/setup.sh"
 #!/bin/sh
-# promptLi first-boot setup: user, default shell, AUR tooling.
+# zyvun first-boot setup: user, default shell, AUR tooling.
 # Shell follows the edition: 2 -> dash, 4 -> fish, 1/3 -> zsh.
 SHELL_BIN=/usr/bin/zsh
 case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
     edition-2) SHELL_BIN=/bin/dash ;;
     edition-4) SHELL_BIN=/usr/bin/fish ;;
 esac
-if ! id promptli >/dev/null 2>&1; then
-    useradd -m -s "$SHELL_BIN" -G sudo,netdev,video promptli
-    echo "promptli:promptli" | chpasswd
+if ! id zyvun >/dev/null 2>&1; then
+    useradd -m -s "$SHELL_BIN" -G sudo,netdev,video zyvun
+    echo "zyvun:zyvun" | chpasswd
 fi
 # Always sync /etc/skel into the user + root homes (zshrc, ...)
 # in case the live overlay or a pre-existing home is missing them.
-cp -r /etc/skel/. /home/promptli/ 2>/dev/null || true
-chown -R promptli:promptli /home/promptli 2>/dev/null || true
+cp -r /etc/skel/. /home/zyvun/ 2>/dev/null || true
+chown -R zyvun:zyvun /home/zyvun 2>/dev/null || true
 cp -f /etc/skel/.zshrc /root/.zshrc 2>/dev/null || true
 chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # A zsh history file with NUL bytes or megabyte-long lines (e.g. garbage
 # from a serial-console session) makes zsh print "corrupt history file" on
 # every shell start. Reset it defensively instead of leaving a broken state.
-ZH=/home/promptli/.zsh_history
+ZH=/home/zyvun/.zsh_history
 if [ -f "$ZH" ] && [ -s "$ZH" ]; then
     if od -An -t x1 "$ZH" 2>/dev/null | grep -q ' 00' || awk 'length($0)>1048576{exit 1}' "$ZH"; then
         awk 'length($0)<=1048576' "$ZH" > "$ZH.tmp" 2>/dev/null
         tr -d '\000' < "$ZH.tmp" > "$ZH" 2>/dev/null
         rm -f "$ZH.tmp"
-        chown promptli:promptli "$ZH" 2>/dev/null || true
+        chown zyvun:zyvun "$ZH" 2>/dev/null || true
     fi
 fi
 # No extra Python deps are needed at first boot.
@@ -1495,8 +1520,8 @@ mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 # (vendor/mist/mist) so AUR tooling works even when the makedeb repo is
 # down; the repo install is only an upgrade path.
 if ! command -v mist >/dev/null 2>&1; then
-    if [ -f /opt/promptli/vendor/mist/mist ]; then
-        cp -f /opt/promptli/vendor/mist/mist /usr/local/bin/mist
+    if [ -f /opt/zyvun/vendor/mist/mist ]; then
+        cp -f /opt/zyvun/vendor/mist/mist /usr/local/bin/mist
         chmod +x /usr/local/bin/mist
     fi
 fi
@@ -1516,29 +1541,29 @@ if command -v mist >/dev/null 2>&1; then
 else
     echo "  [ok] AUR available via: pacman -S <aur-package> (makedeb)"
 fi
-systemctl disable promptli-setup.service 2>/dev/null || true
+systemctl disable zyvun-setup.service 2>/dev/null || true
 X
 
 # Systemd service
 mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
-cat > "$INCLUDES/etc/systemd/system/promptli-setup.service" << 'X'
+cat > "$INCLUDES/etc/systemd/system/zyvun-setup.service" << 'X'
 [Unit]
-Description=promptLi first boot setup
+Description=zyvun first boot setup
 After=network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/opt/promptli/setup.sh
+ExecStart=/opt/zyvun/setup.sh
 [Install]
 WantedBy=multi-user.target
 X
-ln -sf /etc/systemd/system/promptli-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/promptli-setup.service"
+ln -sf /etc/systemd/system/zyvun-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvun-setup.service"
 
 # Hostname + hosts (no live-config: we set both ourselves)
-echo "promptli" > "$INCLUDES/etc/hostname"
+echo "zyvun" > "$INCLUDES/etc/hostname"
 cat > "$INCLUDES/etc/hosts" << 'X'
 127.0.0.1	localhost
-127.0.1.1	promptli
+127.0.1.1	zyvun
 
 # The following lines are desirable for IPv6 capable hosts
 ::1		localhost ip6-localhost ip6-loopback
@@ -1548,9 +1573,9 @@ X
 
 # ── Hooks ───────────────────────────────────────────────
 mkdir -p config/hooks/normal
-cat > config/hooks/normal/9999-promptli-customize.hook.chroot << 'HOOK'
+cat > config/hooks/normal/9999-zyvun-customize.hook.chroot << 'HOOK'
 #!/bin/bash
-echo "⚡ Customizing promptLi OS..."
+echo "⚡ Customizing zyvun OS..."
 
 # ── Console keymap: make console-setup own it ─────────────
 # On Debian, the *console* keymap is derived from /etc/default/keyboard via
@@ -1565,7 +1590,7 @@ echo "  [*] Setting console keymap (us at login, localized after login)..."
 mkdir -p /etc/default
 # The LOGIN console must be a predictable, dead-key-free layout (US/POSIX)
 # so the password prompt can never be scrambled by a half-applied regional
-# keymap. Users switch to their local layout after login via `promptli-kb`.
+# keymap. Users switch to their local layout after login via `zyvun-kb`.
 # (A regional keymap at the login prompt is a classic "password should work
 # but comes back wrong" trap — e.g. AltGr dead keys and shifted symbols
 # landing differently than expected.)
@@ -1601,7 +1626,7 @@ fi
 # exists with the ALPM_DB_VERSION marker (9 for pacman 7.x).
 mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 [ -f /var/lib/pacman/local/ALPM_DB_VERSION ] || echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
-VENDOR_DEB=$(find /opt/promptli/vendor/makedeb -name '*.deb' 2>/dev/null | head -1)
+VENDOR_DEB=$(find /opt/zyvun/vendor/makedeb -name '*.deb' 2>/dev/null | head -1)
 if [ -n "$VENDOR_DEB" ] && ! command -v makedeb >/dev/null 2>&1; then
     # --force-overwrite: Debian's makepkg (a pacman dep) also ships
     # /etc/makepkg.conf; makedeb's version is a compatible superset.
@@ -1611,7 +1636,7 @@ fi
 # The vendored .deb is a bullseye build whose makedeb-rs links
 # libapt-pkg.so.6.0 — trixie ships .7.0. Replace it with a binary built
 # from source against trixie's apt (vendor/makedeb/makedeb-rs).
-VENDOR_RS=/opt/promptli/vendor/makedeb/makedeb-rs
+VENDOR_RS=/opt/zyvun/vendor/makedeb/makedeb-rs
 if [ -f "$VENDOR_RS" ] && [ -f /usr/share/makedeb/makedeb-rs ]; then
     cp -f "$VENDOR_RS" /usr/share/makedeb/makedeb-rs
     chmod +x /usr/share/makedeb/makedeb-rs
@@ -1620,8 +1645,8 @@ fi
 # Install the vendored mist binary (built from source against trixie's apt
 # so it links libapt-pkg.so.7.0). The repo install below is only an upgrade
 # path for when proget.makedeb.org is online.
-if ! command -v mist >/dev/null 2>&1 && [ -f /opt/promptli/vendor/mist/mist ]; then
-    cp -f /opt/promptli/vendor/mist/mist /usr/local/bin/mist
+if ! command -v mist >/dev/null 2>&1 && [ -f /opt/zyvun/vendor/mist/mist ]; then
+    cp -f /opt/zyvun/vendor/mist/mist /usr/local/bin/mist
     chmod +x /usr/local/bin/mist
     echo "  [✓] mist installed from vendored trixie build"
 fi
@@ -1655,7 +1680,7 @@ fi
 echo "  [*] Applying boot-speed + RAM tweaks..."
 # systemctl needs dbus, which doesn't exist inside a build chroot — masking
 # is just a symlink to /dev/null, so do that directly.
-# NOTE: apt-daily.timer / apt-daily-upgrade.timer are KEPT enabled — promptLi
+# NOTE: apt-daily.timer / apt-daily-upgrade.timer are KEPT enabled — zyvun
 # OS updates through apt, so background update checks are desired.
 for unit in systemd-networkd-wait-online.service \
             NetworkManager-wait-online.service \
@@ -1669,16 +1694,16 @@ for unit in systemd-networkd-wait-online.service \
 done
 # Raise systemd's default timeout (older/slow disks) and keep quiet boot.
 mkdir -p /etc/systemd/system.conf.d
-printf '[Manager]\nDefaultTimeoutStartSec=45s\nDefaultTimeoutStopSec=20s\n' > /etc/systemd/system.conf.d/promptli.conf
+printf '[Manager]\nDefaultTimeoutStartSec=45s\nDefaultTimeoutStopSec=20s\n' > /etc/systemd/system.conf.d/zyvun.conf
 
 # Cap journald's RAM usage (live sessions run journald in tmpfs).
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/promptli.conf
+printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvun.conf
 
 # Keep all six virtual terminals (getty is ~3MB each, but users expect
 # Ctrl+Alt+F1..F6 to work — an earlier 2-getty experiment was reverted).
 mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/promptli.conf
+printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvun.conf
 
 # ── Networking: systemd-networkd + resolved (no NM/dbus bloat) ──
 echo "  [*] Enabling systemd-networkd + resolved..."
@@ -1733,7 +1758,7 @@ printf 'KEYMAP=us\nFONT=Uni2-Terminus16\n' > /etc/vconsole.conf
 # /etc/tmpfiles.d file with the SAME name shadows it entirely.
 mkdir -p /etc/tmpfiles.d
 cat > /etc/tmpfiles.d/debian.conf << 'TC'
-# promptLi: shadows Debian's debian.conf — keeps the console keymap instead
+# zyvun: shadows Debian's debian.conf — keeps the console keymap instead
 # of re-symlinking /etc/vconsole.conf to /etc/default/keyboard.
 L /run/shm - - - - /dev/shm
 d /run/sendsigs.omit.d 0755 root root -
@@ -1767,7 +1792,7 @@ ln -sf /lib/systemd/system/systemd-resolved.service /etc/systemd/system/multi-us
 ln -sf /lib/systemd/system/systemd-resolved.socket /etc/systemd/system/sockets.target.wants/systemd-resolved.socket
 
 # ── No display managers on a server distro ─────────────────
-# promptLi OS boots to a console TTY only; purge any display manager that
+# zyvun OS boots to a console TTY only; purge any display manager that
 # could sneak in through dependency chains (lightdm, gdm3, sddm, xdm).
 echo "  [*] Purging display managers..."
 DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq \
@@ -1793,7 +1818,7 @@ ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 # (before resolved/networkd come up) so tools that read resolv.conf
 # directly see the stub. libnss-resolve already handles most lookups.
 mkdir -p /etc/systemd/system/sysinit.target.wants
-cat > /etc/systemd/system/promptli-resolvconf.service << 'SVC'
+cat > /etc/systemd/system/zyvun-resolvconf.service << 'SVC'
 [Unit]
 Description=Link /etc/resolv.conf to systemd-resolved stub
 DefaultDependencies=no
@@ -1808,11 +1833,11 @@ RemainAfterExit=yes
 [Install]
 WantedBy=sysinit.target
 SVC
-ln -sf /etc/systemd/system/promptli-resolvconf.service /etc/systemd/system/sysinit.target.wants/promptli-resolvconf.service
+ln -sf /etc/systemd/system/zyvun-resolvconf.service /etc/systemd/system/sysinit.target.wants/zyvun-resolvconf.service
 
 # ── NO autologin ──────────────────────────────────────────
 # live-config ships a systemd generator that auto-logs the live user in on
-# tty1-6. promptLi OS is a server distro — always ask for credentials.
+# tty1-6. zyvun OS is a server distro — always ask for credentials.
 echo "  [*] Removing live-config tty autologin generator..."
 rm -f /lib/systemd/system-generators/live-config-getty-generator
 
@@ -1827,11 +1852,11 @@ printf '[Service]\nEnvironment=TERM=linux\n' > /etc/systemd/system/serial-getty@
 # tty1 always logs in via the plain Linux console. fbterm's keyboard input
 # is broken on modern kernels (keystrokes scramble into wrong Unicode), so
 # it must never sit in front of the login prompt. The console runs in UTF-8
-# mode with a Unicode-capable font so the promptLi logo renders correctly.
+# mode with a Unicode-capable font so the zyvun logo renders correctly.
 echo "  [*] tty1 -> plain console (UTF-8, unicode font, cursor on)..."
-cat > /usr/local/bin/promptli-getty << 'GTY'
+cat > /usr/local/bin/zyvun-getty << 'GTY'
 #!/bin/sh
-# promptLi tty1 launcher: plain agetty. A login prompt must ALWAYS work,
+# zyvun tty1 launcher: plain agetty. A login prompt must ALWAYS work,
 # so no fancy framebuffer terminal sits in front of it. (fbterm input is
 # broken on modern kernels — use the plain console instead.)
 TTY="${1:-tty1}"
@@ -1840,12 +1865,12 @@ TTY="${1:-tty1}"
 printf '\033[?25;12h' > "/dev/$TTY" 2>/dev/null || true
 exec /sbin/agetty --noclear --login-program /bin/login "$TTY" 115200 linux
 GTY
-chmod +x /usr/local/bin/promptli-getty
+chmod +x /usr/local/bin/zyvun-getty
 mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/promptli-getty.conf << 'DROP'
+cat > /etc/systemd/system/getty@tty1.service.d/zyvun-getty.conf << 'DROP'
 [Service]
 ExecStart=
-ExecStart=-/usr/local/bin/promptli-getty %I
+ExecStart=-/usr/local/bin/zyvun-getty %I
 DROP
 
 # ── Console mouse (gpm) + cursor blink ──
@@ -1854,11 +1879,11 @@ DROP
 echo "  [*] Enabling console mouse (gpm) + cursor blink..."
 if command -v gpm >/dev/null 2>&1; then
     cat > /etc/default/gpm << 'GPMDEF'
-# promptLi OS: console mouse daemon, enabled on every VT.
+# zyvun OS: console mouse daemon, enabled on every VT.
 ENABLED=true
 GPMDEF
     cat > /etc/gpm.conf << 'GPMCONF'
-# promptLi OS console mouse. /dev/input/mice is built into the promptLi
+# zyvun OS console mouse. /dev/input/mice is built into the zyvun
 # kernel (CONFIG_INPUT_MOUSEDEV=y), so PS/2 and USB mice both work.
 device=/dev/input/mice
 type=autops2
@@ -1872,9 +1897,9 @@ else
 fi
 # fbcon cursor blink (soft cursor on the framebuffer console); the getty
 # wrapper also turns the cursor on per-VT.
-cat > /etc/systemd/system/promptli-cursor.service << 'SVC'
+cat > /etc/systemd/system/zyvun-cursor.service << 'SVC'
 [Unit]
-Description=promptLi console cursor blink
+Description=zyvun console cursor blink
 After=systemd-vconsole-setup.service
 [Service]
 Type=oneshot
@@ -1882,76 +1907,76 @@ ExecStart=/bin/sh -c 'echo 1 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/nul
 [Install]
 WantedBy=multi-user.target
 SVC
-ln -sf /etc/systemd/system/promptli-cursor.service \
-       /etc/systemd/system/multi-user.target.wants/promptli-cursor.service
+ln -sf /etc/systemd/system/zyvun-cursor.service \
+       /etc/systemd/system/multi-user.target.wants/zyvun-cursor.service
 
 # ── Default user: created at build time (not first boot) ──
-echo "  [*] Creating default user 'promptli'..."
-if ! id promptli >/dev/null 2>&1; then
-    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video promptli
-    echo 'promptli:promptli' | chpasswd
-    cp -r /etc/skel/. /home/promptli/ 2>/dev/null || true
-    chown -R promptli:promptli /home/promptli
+echo "  [*] Creating default user 'zyvun'..."
+if ! id zyvun >/dev/null 2>&1; then
+    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video zyvun
+    echo 'zyvun:zyvun' | chpasswd
+    cp -r /etc/skel/. /home/zyvun/ 2>/dev/null || true
+    chown -R zyvun:zyvun /home/zyvun
 fi
 chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
 # ── Optional custom kernel (opt-in via PROMPTLI_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
 # Debian's linux-image so the ISO ships exactly one kernel.
-if [ -f /opt/promptli/vendor/promptli-kernel.deb ]; then
-    echo "  [*] Installing custom promptLi performance kernel..."
+if [ -f /opt/zyvun/vendor/zyvun-kernel.deb ]; then
+    echo "  [*] Installing custom zyvun performance kernel..."
     apt-mark manual initramfs-tools 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive dpkg -i /opt/promptli/vendor/promptli-kernel.deb \
+    DEBIAN_FRONTEND=noninteractive dpkg -i /opt/zyvun/vendor/zyvun-kernel.deb \
         || DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq 2>/dev/null || true
-    if ls /boot/vmlinuz-*-promptli* >/dev/null 2>&1; then
-        echo "  [✓] Custom kernel installed: $(ls /boot/vmlinuz-*-promptli* | head -1)"
-        # Drop every non-promptli kernel image so the ISO ships exactly one.
-        DEBIAN_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -v 'promptli' | grep -v '^linux-image-amd64$' || true)
+    if ls /boot/vmlinuz-*-zyvun* >/dev/null 2>&1; then
+        echo "  [✓] Custom kernel installed: $(ls /boot/vmlinuz-*-zyvun* | head -1)"
+        # Drop every non-zyvun kernel image so the ISO ships exactly one.
+        DEBIAN_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -v 'zyvun' | grep -v '^linux-image-amd64$' || true)
         DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq linux-image-amd64 $DEBIAN_KERNELS 2>/dev/null || true
         apt-get autoremove -y -qq 2>/dev/null || true
         apt-mark manual initramfs-tools 2>/dev/null || true
-        update-initramfs -c -k "$(ls /lib/modules | grep promptli | head -1)" >/dev/null 2>&1 || true
+        update-initramfs -c -k "$(ls /lib/modules | grep zyvun | head -1)" >/dev/null 2>&1 || true
     else
         echo "  [!] Custom kernel did not install — keeping Debian's kernel"
     fi
-    rm -f /opt/promptli/vendor/promptli-kernel.deb
+    rm -f /opt/zyvun/vendor/zyvun-kernel.deb
 fi
 
 # ── Permissions ─────────────────────────────────────────
 echo "  [*] Fixing permissions..."
-chown -R root:root /opt/promptli
-chmod +x /usr/local/bin/promptli /usr/local/bin/locakhost
-chmod +x /usr/local/bin/pacman /usr/local/bin/promptli-term
-chmod +x /usr/local/bin/promptli-kb
-chmod +x /usr/local/bin/promptli-fast /usr/local/bin/promptli-norm
-chmod +x /opt/promptli/setup.sh
+chown -R root:root /opt/zyvun
+chmod +x /usr/local/bin/zyvun /usr/local/bin/locakhost
+chmod +x /usr/local/bin/pacman /usr/local/bin/zyvun-term
+chmod +x /usr/local/bin/zyvun-kb
+chmod +x /usr/local/bin/zyvun-fast /usr/local/bin/zyvun-norm
+chmod +x /opt/zyvun/setup.sh
 
 # ── GRUB menu branding ──────────────────────────────────
 # 10_linux appends " GNU/Linux" to any distributor that doesn't already
 # end in it. Drop the suffix so installed systems show
-# "promptLi OS, with Linux <version>" instead of
-# "promptLi OS GNU/Linux, with ..." / Debian's default text.
+# "zyvun OS, with Linux <version>" instead of
+# "zyvun OS GNU/Linux, with ..." / Debian's default text.
 echo "  [*] Branding GRUB menu entries (10_linux)..."
 if [ -f /etc/grub.d/10_linux ]; then
     sed -i 's|OS="${GRUB_DISTRIBUTOR} GNU/Linux"|OS="${GRUB_DISTRIBUTOR}"|' /etc/grub.d/10_linux
-    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="promptLi OS"|' /etc/default/grub 2>/dev/null || \
-        echo 'GRUB_DISTRIBUTOR="promptLi OS"' >> /etc/default/grub
+    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvun OS"|' /etc/default/grub 2>/dev/null || \
+        echo 'GRUB_DISTRIBUTOR="zyvun OS"' >> /etc/default/grub
 fi
 echo "✅ Done."
 HOOK
 
 # ── Edition-specific chroot config (appended with expansion) ──
-cat >> config/hooks/normal/9999-promptli-customize.hook.chroot << EOF
+cat >> config/hooks/normal/9999-zyvun-customize.hook.chroot << EOF
 
 # The quoted part of this hook cannot see \$DEFAULT_SHELL — set the user/root
 # shell here from the expanded value (per edition).
 DEFAULT_SHELL="$DEFAULT_SHELL"
 grep -qx "\$DEFAULT_SHELL" /etc/shells || echo "\$DEFAULT_SHELL" >> /etc/shells
-usermod -s "\$DEFAULT_SHELL" promptli 2>/dev/null || true
+usermod -s "\$DEFAULT_SHELL" zyvun 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
 # Edition 4 (TikTok): fast boot profile — short systemd timeouts.
-# fish stays the shell; promptli-fast is NOT pre-applied (it would replace
+# fish stays the shell; zyvun-fast is NOT pre-applied (it would replace
 # fish with bash). Nothing is masked: bluez ships in this edition and only
 # starts on demand anyway, so masking would break bluetooth for no boot gain.
 if [ "$EDITION" = 4 ]; then
@@ -1985,13 +2010,13 @@ if [ "$EDITION" = 2 ]; then
     echo "[✓] Edition 2 sshd enabled"
 fi
 EOF
-chmod +x config/hooks/normal/9999-promptli-customize.hook.chroot
+chmod +x config/hooks/normal/9999-zyvun-customize.hook.chroot
 
 # ── Fix GRUB kernel path for non-Debian kernel names ────────
 # live-build computes the GRUB kernel path as
 #   DEFAULT_KERNEL="$(basename chroot/boot/vmlinuz-*${DEFAULT_FLAVOUR})"
 # with flavour "amd64". A custom kernel whose release does not end in
-# "-amd64" (e.g. 6.12.115-promptli) leaves the glob LITERAL, producing
+# "-amd64" (e.g. 6.12.115-zyvun) leaves the glob LITERAL, producing
 #   linux /live/vmlinuz-*amd64
 # in /boot/grub/grub.cfg — GRUB does not expand globs, so UEFI boots fail with
 # "file ... not found" / "you need to boot the kernel first". BIOS (isolinux)
@@ -2000,7 +2025,7 @@ chmod +x config/hooks/normal/9999-promptli-customize.hook.chroot
 # This binary hook runs AFTER the boot configs are generated (live-build order:
 # binary_grub_cfg -> binary_syslinux -> binary_hooks -> binary_iso) and
 # rewrites them to the real file names found in the ISO staging tree.
-cat > config/hooks/normal/9998-promptli-bootcfg.binary << 'X'; chmod +x config/hooks/normal/9998-promptli-bootcfg.binary
+cat > config/hooks/normal/9998-zyvun-bootcfg.binary << 'X'; chmod +x config/hooks/normal/9998-zyvun-bootcfg.binary
 #!/bin/sh
 # Runs with cwd = <build>/binary (live-build hook convention).
 set -e
@@ -2038,27 +2063,31 @@ else
 fi
 
 # ── Update payload ──────────────────────────────────────
-# The self-updater (promptli-update --apply) downloads this SMALL tarball
-# instead of the full ~1.2 GB ISO. It contains only the promptLi-owned paths
+# The self-updater (zyvun-update --apply) downloads this SMALL tarball
+# instead of the full ~1.2 GB ISO. It contains only the zyvun-owned paths
 # (config, /usr/local/bin scripts, makedeb/mist, oh-my-zsh, os-release) plus —
 # only when this release ships a kernel — /boot and /lib/modules. This turns
 # an 18-minute release update into seconds on normal connections.
-UPDATE_NAME="promptli-update-${VERSION}-amd64.tar.zst"
+UPDATE_NAME="zyvun-update-${VERSION}-amd64.tar.zst"
 UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
 # the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
-UPDATE_PATHS="opt/promptli etc/promptli/autostart.d \
-  etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh etc/os-release \
-  etc/promptli/promptli-os-release etc/apt/apt.conf.d/99promptli-os-release \
+UPDATE_PATHS="opt/zyvun etc/zyvun/autostart.d \
+  etc/profile.d/zyvun-version.sh etc/profile.d/zyvun-path.sh etc/os-release \
+  etc/zyvun/zyvun-os-release etc/apt/apt.conf.d/99zyvun-os-release \
   etc/issue etc/motd \
-  usr/local/bin/pacman usr/local/bin/promptli usr/local/bin/promptli-term \
+  usr/local/bin/pacman usr/local/bin/zyvun usr/local/bin/zyvun-term \
+  usr/local/bin/zyvun-kb usr/local/bin/zyvun-fast usr/local/bin/zyvun-norm \
+  usr/local/bin/zyvun-install usr/local/bin/zyvun-update usr/local/bin/zyvun-getty \
+  usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
+  usr/lib/systemd/system/zyvun-os-release.service \
+  etc/systemd/system/multi-user.target.wants/zyvun-os-release.service \
+  usr/local/bin/promptli usr/local/bin/promptli-term \
   usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
   usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
   usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
-  usr/lib/systemd/system/promptli-os-release.service \
-  etc/systemd/system/multi-user.target.wants/promptli-os-release.service \
   usr/local/bin/mist usr/local/bin/pkx \
   usr/share/makedeb/makedeb-rs"
 case "$EDITION" in
@@ -2073,14 +2102,14 @@ esac
 # Kernel paths only ship in the payload when the bundled kernel ACTUALLY
 # changed vs the last published release (compared via the served manifest's
 # kernel_release). Unchanged kernels keep the payload tiny — a release that
-# only touches the promptLi layer updates in seconds. When the comparison
+# only touches the zyvun layer updates in seconds. When the comparison
 # is inconclusive (no previous manifest / no field), ship the kernel paths
 # — never shrink the payload on a guess.
 KERNEL_IN_PAYLOAD="$PROMPTLI_KERNEL_SHIPPED"
 KERNEL_RELEASE=""
 if [ "$PROMPTLI_KERNEL_SHIPPED" = 1 ]; then
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep 'promptli' | head -1 || true)
-    PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest.json}"
+    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep 'zyvun' | head -1 || true)
+    PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/zyvunx/PromptLi_os/output/latest.json}"
     if [ -f "$PREV_MANIFEST" ] && [ -n "$KERNEL_RELEASE" ]; then
         PREV_KREL=$(python3 -c "import json,sys; m=json.load(open('$PREV_MANIFEST')); print(m.get('kernel_release') or '')" 2>/dev/null || true)
         if [ -n "$PREV_KREL" ] && [ "$PREV_KREL" = "$KERNEL_RELEASE" ]; then
@@ -2093,7 +2122,7 @@ if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
     UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
 fi
 # One-shot GRUB rebrand hook, shipped ONLY in the update payload.
-# Existing machines run an older promptli-update binary that only
+# Existing machines run an older zyvun-update binary that only
 # regenerates grub.cfg when the kernel changes — but it ALWAYS rebuilds
 # the initramfs, and mkinitramfs executes /etc/initramfs-tools/hooks/*.
 # This hook therefore rebrands the installed GRUB menu on the FIRST
@@ -2102,13 +2131,13 @@ fi
 mkdir -p "$BUILD_DIR/chroot/etc/initramfs-tools/hooks"
 cat > "$BUILD_DIR/chroot/etc/initramfs-tools/hooks/zz-grub-rebrand" << 'X'
 #!/bin/sh
-# One-shot: set GRUB_DISTRIBUTOR=promptLi OS, drop the " GNU/Linux"
+# One-shot: set GRUB_DISTRIBUTOR=zyvun OS, drop the " GNU/Linux"
 # suffix 10_linux appends, regenerate grub.cfg, then remove this hook.
 GRUBF=/etc/default/grub
 if grep -q '^GRUB_DISTRIBUTOR=' "$GRUBF" 2>/dev/null; then
-    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="promptLi OS"|' "$GRUBF"
+    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvun OS"|' "$GRUBF"
 else
-    echo 'GRUB_DISTRIBUTOR="promptLi OS"' >> "$GRUBF"
+    echo 'GRUB_DISTRIBUTOR="zyvun OS"' >> "$GRUBF"
 fi
 if [ -f /etc/grub.d/10_linux ]; then
     sed -i 's|OS="${GRUB_DISTRIBUTOR} GNU/Linux"|OS="${GRUB_DISTRIBUTOR}"|' /etc/grub.d/10_linux
@@ -2139,7 +2168,7 @@ if [ -f "$ISO_PATH" ]; then
     ISO_DATE=$(date -u +%Y-%m-%d)
     cat > "$OUTPUT_DIR/latest.json" << JSON
 {
-  "name": "promptLi OS",
+  "name": "zyvun OS",
   "version": "${VERSION}",
   "codename": "L1-433",
   "base": "Debian 13 (trixie)",
@@ -2160,28 +2189,28 @@ if [ -f "$ISO_PATH" ]; then
   "release_notes": [
     "pkx 0.2.0 — pacman-style flags: -S/-i install, -Sy/-iy refresh+install, -Syu/-iyu full update, -Ss/-Qs/-Si/-Qi/-R/-Rns/-Qm/-U/-V (--help lists everything)",
     "pkx is now FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
-    "promptli-v — one command that prints every promptLi component and its version (OS, edition, kernel, pkx, pacman, installer, duxdm, shell)",
-    "os-release branding guard: Debian's base-files can no longer silently rebrand the system — an apt hook + boot service restore the promptLi identity (fastfetch always shows promptLi OS)",
+    "zyvun-v — one command that prints every zyvun component and its version (OS, edition, kernel, pkx, pacman, installer, duxdm, shell)",
+    "os-release branding guard: Debian's base-files can no longer silently rebrand the system — an apt hook + boot service restore the zyvun identity (fastfetch always shows zyvun OS)",
     "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x TikTok (fish + fast boot)",
     "Installer --ssh flag: ends up with a reachable box (enabled by default on the Server edition)",
     "Bare-minimum core, always installed: initramfs-tools + busybox, kmod, e2fsprogs, pciutils/usbutils, firmware-linux-free, and Intel/AMD CPU microcode",
     "TINY updates between kernel releases: the payload skips /boot + /lib/modules when the kernel hasn't changed",
-    "FAST UPDATES: promptli-update downloads a small update payload (tar.zst) instead of the full ISO",
+    "FAST UPDATES: zyvun-update downloads a small update payload (tar.zst) instead of the full ISO",
     "Kernel 7.3.5 at -march=x86-64 (baseline): runs on EVERY 64-bit x86 CPU",
     "AUR installs retry git clones 3x with backoff — survives AUR rate-limiting (HTTP 429)",
     "Minimal, bloat-free base — no window manager, no desktop environment",
     "pacman works: Debian packages via apt, AUR packages built with makedeb; yay/paru work natively",
-    "Plain Linux console with a Unicode font (promptli-term enhances it)",
-    "Custom fastfetch identity with the promptLi OS logo",
-    "Rust TUI installer (promptli-install); updates via pkx update / pacman -Syu",
-    "promptli-fast / promptli-norm — stripped server build vs full build (fastfetch shows the mode)",
+    "Plain Linux console with a Unicode font (zyvun-term enhances it)",
+    "Custom fastfetch identity with the zyvun OS logo",
+    "Rust TUI installer (zyvun-install); updates via pkx update / pacman -Syu",
+    "zyvun-fast / zyvun-norm — stripped server build vs full build (fastfetch shows the mode)",
     "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)",
     "Fast, quiet boot with low idle RAM (capped journald)",
     "locakHost local web server"
   ],
   "default_credentials": {
-    "user": "promptli",
-    "password": "promptli"
+    "user": "zyvun",
+    "password": "zyvun"
   }
 }
 JSON
@@ -2206,7 +2235,7 @@ chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DI
 
 echo ""
 echo "================================================"
-echo "  ✅ promptLi OS built successfully!"
+echo "  ✅ zyvun OS built successfully!"
 echo "  📀 $OUTPUT_DIR/$ISO_NAME.iso"
 echo "  📏 $(du -h "$OUTPUT_DIR/$ISO_NAME.iso" | cut -f1)"
 echo "================================================"

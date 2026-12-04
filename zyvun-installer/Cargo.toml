@@ -1,17 +1,17 @@
 [package]
-name = "promptli-installer"
+name = "zyvun-installer"
 version = "0.1.0"
-edition = "2021"
-description = "TUI installer + updater for promptLi OS (minimal, server-focused Debian derivative)"
+edition = "2024"
+description = "TUI installer + updater for zyvun OS (minimal, server-focused Debian derivative)"
 license = "MIT"
 
 [[bin]]
-name = "promptli-install"
+name = "zyvun-install"
 path = "src/main.rs"
 
 # We build a single binary that dispatches on argv[0] / subcommand:
-#   promptli-install            -> interactive TUI installer
-#   promptli-update [--check]   -> check/apply updates from the website
+#   zyvun-install              -> interactive TUI installer
+#   zyvun-update [--check]     -> check/apply updates from the website
 # A tiny `promptli-update` hardlink/renamed copy dispatches via argv[0].
 
 [dependencies]
