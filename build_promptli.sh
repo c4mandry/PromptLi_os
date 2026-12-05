@@ -1846,6 +1846,8 @@ printf '\033[?25;12h' > "/dev/$TTY" 2>/dev/null || true
 exec /sbin/agetty --noclear --login-program /bin/login "$TTY" 115200 linux
 GTY
 chmod +x /usr/local/bin/zyvun-getty
+# Legacy name from the promptli era (kept as a symlink for old scripts).
+ln -sf zyvun-getty /usr/local/bin/promptli-getty
 mkdir -p /etc/systemd/system/getty@tty1.service.d
 cat > /etc/systemd/system/getty@tty1.service.d/zyvun-getty.conf << 'DROP'
 [Service]
@@ -2151,6 +2153,23 @@ X
 chmod +x "$BUILD_DIR/chroot/etc/initramfs-tools/hooks/zz-grub-rebrand"
 UPDATE_PATHS="$UPDATE_PATHS etc/initramfs-tools/hooks/zz-grub-rebrand"
 if [ -d "$BUILD_DIR/chroot" ]; then
+    # Belt-and-braces: every legacy promptli-* symlink must exist before the
+    # tar below (a missing one would abort the payload — a shipped bug once).
+    for pair in \
+        "zyvun-install:promptli-install" \
+        "zyvun-update:promptli-update" \
+        "zyvun-v:promptli-v" \
+        "zyvun-term:promptli-term" \
+        "zyvun-kb:promptli-kb" \
+        "zyvun-fast:promptli-fast" \
+        "zyvun-norm:promptli-norm" \
+        "zyvun-getty:promptli-getty" \
+        "zyvun-os-release-restore:promptli-os-release-restore" \
+        "zyvun:promptli"; do
+        new="${pair%%:*}"; old="${pair##*:}"
+        [ -e "$BUILD_DIR/chroot/usr/local/bin/$new" ] || continue
+        ln -sf "$new" "$BUILD_DIR/chroot/usr/local/bin/$old"
+    done
     echo "[*] Building update payload $UPDATE_NAME ..."
     # shellcheck disable=SC2086
     tar --zstd -cf "$UPDATE_PATH" -C "$BUILD_DIR/chroot" $UPDATE_PATHS
