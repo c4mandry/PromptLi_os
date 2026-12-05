@@ -2147,7 +2147,14 @@ if [ "$PROMPTLI_KERNEL_SHIPPED" = 1 ]; then
     # The bundled kernel deb keeps its historical release name (7.3.5-promptli.2) —
     # match either the old or the new LOCALVERSION.
     KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E 'zyvun|promptli' | head -1 || true)
-    PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest.json}"
+    # Compare against the same edition's previous manifest: machines on
+    # edition 2/3/4 update from latest-2.json / latest-3.json / latest-4.json,
+    # so the kernel-in-payload decision must use that edition's own history.
+    if [ "$EDITION" != 1 ]; then
+        PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest-${EDITION}.json}"
+    else
+        PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest.json}"
+    fi
     if [ -f "$PREV_MANIFEST" ] && [ -n "$KERNEL_RELEASE" ]; then
         PREV_KREL=$(python3 -c "import json,sys; m=json.load(open('$PREV_MANIFEST')); print(m.get('kernel_release') or '')" 2>/dev/null || true)
         if [ -n "$PREV_KREL" ] && [ "$PREV_KREL" = "$KERNEL_RELEASE" ]; then
