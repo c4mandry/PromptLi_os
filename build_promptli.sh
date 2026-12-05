@@ -15,7 +15,7 @@ EDITION="${VERSION%%.*}"
 case "$EDITION" in
     2) EDITION_NAME="Server" ;;
     3) EDITION_NAME="Stable" ;;
-    4) EDITION_NAME="TikTok" ;;
+    4) EDITION_NAME="Fast" ;;
     *) EDITION_NAME="Fun" ;;
 esac
 # Default interactive shell per edition (2 wants the lightest reliable
@@ -184,7 +184,7 @@ case "$EDITION" in
         PKG_EXTRA=""
         ;;
     4)
-        # TikTok: fish + the fun tools, lean drivers (keep firmware + wifi
+        # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
         # minimal), zyvun-fast pre-applied for a 2-second boot.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 p7zip-full
@@ -517,6 +517,31 @@ map_aur_dep() {
 record_aur_pkg() {
     mkdir -p /var/lib/zyvun
     grep -qx "$1" /var/lib/zyvun/aur-pkgs 2>/dev/null || echo "$1" >> /var/lib/zyvun/aur-pkgs
+    mkdir -p /var/lib/promptli
+    grep -qx "$1" /var/lib/promptli/aur-pkgs 2>/dev/null || echo "$1" >> /var/lib/promptli/aur-pkgs
+}
+
+# Rewrite a .deb's control so an Arch architecture label matches Debian.
+# Some AUR toolchains produce `Architecture: x86_64`, which dpkg refuses on
+# Debian ("package architecture (x86_64) does not match system (amd64)")
+# and the install silently stops. Prints the installable .deb path.
+fix_deb_arch() {
+    _deb="$1"
+    _arch=$(dpkg-deb -f "$_deb" Architecture 2>/dev/null | head -1)
+    case "$_arch" in
+        x86_64) _new=amd64 ;;
+        any)    _new=all ;;
+        *)      echo "$_deb"; return 0 ;;
+    esac
+    _out="${_deb%.deb}.fixed.deb"
+    _dir=$(mktemp -d 2>/dev/null) || { echo "$_deb"; return 0; }
+    if ! dpkg-deb -R "$_deb" "$_dir" >/dev/null 2>&1; then
+        rm -rf "$_dir"; echo "$_deb"; return 0
+    fi
+    sed -i "s/^Architecture:.*/Architecture: $_new/" "$_dir/DEBIAN/control" 2>/dev/null
+    dpkg-deb --build --root-owner-group "$_dir" "$_out" >/dev/null 2>&1
+    rm -rf "$_dir"
+    if [ -f "$_out" ]; then echo "$_out"; else echo "$_deb"; fi
 }
 
 # Extract a PKGBUILD array (depends/makedepends/checkdepends) into plain
@@ -658,7 +683,11 @@ case "$1" in
                 if ! dpkg -s "$pkg" >/dev/null 2>&1; then
                     for DEB in "$tmp"/*.deb; do
                         [ -f "$DEB" ] || continue
-                        dpkg -i "$DEB" 2>/dev/null || dpkg -i --force-depends "$DEB" 2>/dev/null || true
+                        FIXED=$(fix_deb_arch "$DEB")
+                        dpkg -i "$FIXED" 2>/dev/null \
+                            || dpkg -i --force-depends "$FIXED" 2>/dev/null \
+                            || dpkg -i --force-architecture --force-depends "$FIXED" 2>/dev/null \
+                            || true
                     done
                 fi
                 if dpkg -s "$pkg" >/dev/null 2>&1; then
@@ -720,12 +749,14 @@ case "$1" in
             } > "$tmp/DEBIAN/control"
             chmod 755 "$tmp/DEBIAN/control" 2>/dev/null || true
             dpkg-deb --build --root-owner-group "$tmp" "/tmp/$pkgname.deb" >/dev/null 2>&1
-            if dpkg -i "/tmp/$pkgname.deb"; then
+            FIXED=$(fix_deb_arch "/tmp/$pkgname.deb")
+            if dpkg -i "$FIXED" 2>/dev/null \
+                || dpkg -i --force-architecture --force-depends "$FIXED" 2>/dev/null; then
                 record_aur_pkg "$pkgname"
             else
                 echo "error: install failed for $pkgname" >&2
             fi
-            rm -rf "$tmp" "/tmp/$pkgname.deb"
+            rm -rf "$tmp" "/tmp/$pkgname.deb" "${FIXED:-/dev/null}" 2>/dev/null || true
         done
         ;;
     -T)
@@ -1322,7 +1353,7 @@ elif [ "$EDITION" = 4 ]; then
 # Edition 4: fish config — plain, fast, with a console-friendly prompt.
 mkdir -p "$INCLUDES/etc/fish/conf.d" "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
 cat > "$INCLUDES/etc/fish/conf.d/zyvun.fish" << 'X'
-# zyvun OS (TikTok edition) — fish config.
+# zyvun OS (Fast edition) — fish config.
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 function fish_prompt
     set -l last_status $status
@@ -1958,7 +1989,7 @@ grep -qx "\$DEFAULT_SHELL" /etc/shells || echo "\$DEFAULT_SHELL" >> /etc/shells
 usermod -s "\$DEFAULT_SHELL" zyvun 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
-# Edition 4 (TikTok): fast boot profile — short systemd timeouts.
+# Edition 4 (Fast): fast boot profile — short systemd timeouts.
 # fish stays the shell; zyvun-fast is NOT pre-applied (it would replace
 # fish with bash). Nothing is masked: bluez ships in this edition and only
 # starts on demand anyway, so masking would break bluetooth for no boot gain.
@@ -2215,7 +2246,7 @@ if [ -f "$ISO_PATH" ]; then
     "pkx is now FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "zyvun-v — one command that prints every zyvun component and its version (OS, edition, kernel, pkx, pacman, installer, duxdm, shell)",
     "os-release branding guard: Debian's base-files can no longer silently rebrand the system — an apt hook + boot service restore the zyvun identity (fastfetch always shows zyvun OS)",
-    "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x TikTok (fish + fast boot)",
+    "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x Fast (fish + fast boot)",
     "Installer --ssh flag: ends up with a reachable box (enabled by default on the Server edition)",
     "Bare-minimum core, always installed: initramfs-tools + busybox, kmod, e2fsprogs, pciutils/usbutils, firmware-linux-free, and Intel/AMD CPU microcode",
     "TINY updates between kernel releases: the payload skips /boot + /lib/modules when the kernel hasn't changed",
