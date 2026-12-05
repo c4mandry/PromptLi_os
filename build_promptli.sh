@@ -883,26 +883,6 @@ else
     echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
 fi
 
-# ── Legacy promptli-* command names (compat symlinks) ──────
-# zyvun OS renamed every promptli-* tool to zyvun-*. Machines that update
-# from a promptli release still have scripts, autostart entries and muscle
-# memory on the old names — keep them working as symlinks to the new ones.
-for pair in \
-    "zyvun-install:promptli-install" \
-    "zyvun-update:promptli-update" \
-    "zyvun-v:promptli-v" \
-    "zyvun-term:promptli-term" \
-    "zyvun-kb:promptli-kb" \
-    "zyvun-fast:promptli-fast" \
-    "zyvun-norm:promptli-norm" \
-    "zyvun-getty:promptli-getty" \
-    "zyvun-os-release-restore:promptli-os-release-restore"; do
-    new="${pair%%:*}"; old="${pair##*:}"
-    [ -e "$INCLUDES/usr/local/bin/$new" ] || continue
-    ln -sf "$new" "$INCLUDES/usr/local/bin/$old"
-    echo "[✓] Legacy alias: $old -> $new"
-done
-
 # ── Vendored packages (makedeb .deb for AUR support) ────
 if [ -d "$SCRIPT_DIR_REPO/vendor" ]; then
     mkdir -p "$INCLUDES/opt/zyvun/vendor"
@@ -2050,6 +2030,28 @@ X
 echo ""
 echo "[*] Building ISO (this takes 10-20 minutes)..."
 echo ""
+
+# ── Legacy promptli-* command names (compat symlinks) ──────
+# zyvun OS renamed every promptli-* tool to zyvun-*. Machines that update
+# from a promptli release still have scripts, autostart entries and muscle
+# memory on the old names — keep them working as symlinks to the new ones.
+# Runs here (not earlier) so every zyvun-* tool already exists in INCLUDES.
+for pair in \
+    "zyvun-install:promptli-install" \
+    "zyvun-update:promptli-update" \
+    "zyvun-v:promptli-v" \
+    "zyvun-term:promptli-term" \
+    "zyvun-kb:promptli-kb" \
+    "zyvun-fast:promptli-fast" \
+    "zyvun-norm:promptli-norm" \
+    "zyvun-getty:promptli-getty" \
+    "zyvun-os-release-restore:promptli-os-release-restore" \
+    "zyvun:promptli"; do
+    new="${pair%%:*}"; old="${pair##*:}"
+    [ -e "$INCLUDES/usr/local/bin/$new" ] || continue
+    ln -sf "$new" "$INCLUDES/usr/local/bin/$old"
+    echo "[✓] Legacy alias: $old -> $new"
+done
 
 lb build 2>&1 | tee "$BUILD_DIR/build.log"
 
