@@ -2113,7 +2113,9 @@ esac
 KERNEL_IN_PAYLOAD="$PROMPTLI_KERNEL_SHIPPED"
 KERNEL_RELEASE=""
 if [ "$PROMPTLI_KERNEL_SHIPPED" = 1 ]; then
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep 'zyvun' | head -1 || true)
+    # The bundled kernel deb keeps its historical release name (7.3.5-promptli.2) —
+    # match either the old or the new LOCALVERSION.
+    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E 'zyvun|promptli' | head -1 || true)
     PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/zyvunx/PromptLi_os/output/latest.json}"
     if [ -f "$PREV_MANIFEST" ] && [ -n "$KERNEL_RELEASE" ]; then
         PREV_KREL=$(python3 -c "import json,sys; m=json.load(open('$PREV_MANIFEST')); print(m.get('kernel_release') or '')" 2>/dev/null || true)
