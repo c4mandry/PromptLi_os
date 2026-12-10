@@ -8,6 +8,13 @@ export TERM="${TERM:-linux}" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/
 
 case "${1:-}" in -V|--version) echo "zyvon-recovery $VERSION"; exit 0 ;; esac
 
+# Throw away keys typed before the prompt (auto-repeat of the held key).
+flush_input() {
+    _tty=$(stty -g 2>/dev/null) || return 0
+    stty -icanon min 0 time 1 2>/dev/null && cat > /dev/null
+    stty "$_tty" 2>/dev/null
+}
+
 pause() { printf '\n  press Enter to return to the menu '; read -r _; }
 
 check() {
@@ -34,6 +41,16 @@ repair() {
     printf '\n  done.\n'
 }
 
+# The key that opened this menu is probably still held, and it auto-repeats:
+# wait until it is released (max 15 s), then throw away what it typed.
+printf '\n  zyvon recovery — release the key...\n'
+_i=0
+while [ $_i -lt 150 ] && /usr/local/bin/zyvon-bootkey --held 2>/dev/null; do
+    sleep 0.1; _i=$((_i + 1))
+done
+sleep 0.4    # repeats already in flight when the key came up
+flush_input
+
 while :; do
     clear
     cat <<M
@@ -50,8 +67,15 @@ while :; do
     8  power off
 
 M
+    flush_input
     printf '  choose 1-8 [1]: '
     read -r c || exit 0
+    # Empty = 1; otherwise the LAST digit typed counts (leftover repeats of
+    # the held key in front of it are ignored); no digit at all = redraw.
+    if [ -n "$c" ]; then
+        c=$(printf '%s' "$c" | tr -cd '1-8' | tail -c 1)
+        [ -n "$c" ] || continue
+    fi
     case "${c:-1}" in
         1|q|Q) exit 0 ;;
         2) sulogin || { printf '\n  root has no password here — choose 1 and use sudo.\n'; pause; } ;;

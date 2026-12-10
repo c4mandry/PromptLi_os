@@ -1,7 +1,16 @@
 [Unit]
 Description=zyvon recovery menu
+# Open immediately when the key is held, not after basic.target: the rest
+# of the boot keeps going in the background.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Wants=systemd-vconsole-setup.service
+After=systemd-vconsole-setup.service
 Conflicts=getty@tty1.service
-After=getty@tty1.service systemd-user-sessions.service
+# Only after tty1's getty is stopped — NOT after systemd-user-sessions or
+# the network: recovery has to open at once, even when the network hangs.
+After=getty@tty1.service
 
 [Service]
 Type=simple
