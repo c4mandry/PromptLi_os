@@ -29,3 +29,4 @@ __pycache__/
 .DS_Store
 # pytest cache
 .pytest_cache/
+zyvon-bootkey/target/
