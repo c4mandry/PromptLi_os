@@ -5,6 +5,7 @@ Usage: qmp_type.py SOCKET TEXT [TEXT2 ...]
 Each argument is typed followed by Enter.
 """
 import json
+import os
 import socket
 import sys
 import time
@@ -82,7 +83,9 @@ def main():
             s.recv(65536)
             time.sleep(0.5)
         else:
-            type_text(s, t, delay=0.008)
+            # QMP_TYPE_DELAY: slower typing for a loaded host (the guest
+            # drops keystrokes when its vCPUs are starved).
+            type_text(s, t, delay=float(os.environ.get("QMP_TYPE_DELAY", "0.008")))
             send_keys(s, ["ret"])
             time.sleep(0.5)
     print("typed:", texts)

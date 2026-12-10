@@ -1,6 +1,6 @@
 [package]
 name = "zyvon-bootkey"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "zyvon OS edition 4: the 1.5 s hold-a-key boot window (no dependencies)"
 license = "MIT"
