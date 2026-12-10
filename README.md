@@ -1,0 +1,70 @@
+# zyvon OS
+
+A minimal, server-first Debian 13 (trixie) derivative with **native AUR support**.
+No window manager, no desktop: it boots to a plain terminal. Website and downloads:
+<https://zyvon.download>.
+
+## Editions and branches
+
+The major version number is the edition. Each edition has its own branch, and
+that branch's `VERSION` file says which release it builds.
+
+| Branch | Edition | Shell | Kernel |
+|--------|---------|-------|--------|
+| `1.x`  | Fun     | zsh   | zyvon 7.3.5 (baseline x86-64) |
+| `2.x`  | Server  | dash  | Debian stable, sshd ready |
+| `3.x`  | Stable  | zsh   | Debian stable, full drivers |
+| `4.x`  | Fast    | fish  | zyvon 7.3.5, fast-boot profile |
+
+`main` is shared development and has no `VERSION` file. Work lands on `main`,
+then each edition branch merges `main` and bumps its own `VERSION`.
+Versioning: the minor number goes up for a feature or batch of fixes, the patch number for any
+bug fix. Releases are tagged `vX.Y.Z`; their ISOs and update payloads are
+GitHub release assets.
+
+## AUR on Debian
+
+`pacman` (`tools/pacman-wrapper`) is a native AUR frontend on top of apt:
+
+- `pacman -S <pkg>`: installs the Debian package (Arch names such as `python-foo`
+  and `gtk3` are mapped). Otherwise it builds the AUR package with the real
+  `makepkg`, after building every AUR dependency it needs first.
+- It installs Debian build dependencies, including the `-dev` headers, and an
+  equivalent of Arch's `base-devel`.
+- Every result is a real `.deb`, with `dpkg-shlibdeps` dependencies,
+  Provides/Conflicts, conffiles, and the Arch install scripts plus pacman-hook
+  equivalents.
+- `pacman -Syu` / `-Sua` upgrade AUR packages that have a newer version
+  (`--devel` also rebuilds `-git` packages). `-Ss` and `-Si` search and show
+  both Debian and the AUR.
+- **yay, paru and `makepkg -si` work unmodified.** A libalpm local database
+  mirrors dpkg, and the `zyvon-debian` sync repo exposes every Debian package.
+
+`pkx` (`pkx/`) is the single front door: apt, then the AUR, then deb-get, then
+Chaotic-AUR.
+
+## Build
+
+```sh
+git checkout 2.x                      # pick the edition
+sudo ./build_promptli.sh              # or: sudo env VERSION=2.3.0 ./build_promptli.sh
+```
+
+Output goes to `PROMPTLI_OUTPUT_DIR` (default `~/zyvon-os-output`). The
+build refuses to write into `output/`, which is the live website directory:
+stage into `/var/tmp/output*` and copy the release in afterwards. Editions 1 and 4
+bundle `output/kernel/linux-image-7.3.5-promptli.2_7.3.5-2_amd64.deb` unless
+`PROMPTLI_KERNEL_DEB` is set.
+
+## Test
+
+```sh
+sudo sh tests/edition-pkg-test.sh /path/zyvon-os-X.Y.Z-amd64.iso /var/tmp/edtest
+```
+
+This extracts the ISO's root filesystem and runs a PASS/FAIL package matrix in
+a chroot. The matrix covers Debian installs, Arch-name mapping, an AUR
+dependency chain, a C++ build that needs headers, a `-git` package, yay as a
+normal user, upgrade detection, deb-get and removal. Always use
+`tests/safe-chroot.sh` and `tests/safe-rm.sh`; never bind-mount the host
+`/dev` into a test root.
