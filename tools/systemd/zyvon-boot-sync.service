@@ -1,0 +1,14 @@
+[Unit]
+Description=zyvon direct boot: keep the EFI copy and firmware entry in sync
+ConditionPathExists=/sys/firmware/efi
+ConditionPathExists=!/run/live/medium
+# Reaching multi-user is what proves a direct-boot trial worked.
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zyvon-boot sync --boot
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

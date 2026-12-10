@@ -1,0 +1,4 @@
+#!/bin/sh
+# Kernel / initramfs hook: refresh the direct-boot copy on the EFI partition.
+[ -x /usr/local/bin/zyvon-boot ] && /usr/local/bin/zyvon-boot sync >/dev/null 2>&1
+exit 0

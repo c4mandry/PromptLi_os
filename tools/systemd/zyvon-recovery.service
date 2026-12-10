@@ -1,0 +1,18 @@
+[Unit]
+Description=zyvon recovery menu
+Conflicts=getty@tty1.service
+After=getty@tty1.service systemd-user-sessions.service
+
+[Service]
+Type=simple
+ExecStartPre=-/bin/chvt 1
+ExecStart=/usr/local/bin/zyvon-recovery
+ExecStopPost=-/bin/systemctl --no-block start getty@tty1.service
+StandardInput=tty-force
+StandardOutput=inherit
+StandardError=inherit
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Environment=TERM=linux
+KillMode=process
