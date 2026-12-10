@@ -50,7 +50,7 @@ Unattended (scripted installs):
 sudo promptli-install --disk sda --bios \
   --hostname mybox --user promptli --password hunter2 \
   --keymap fi --timezone Europe/Helsinki \
-  --swap --site https://webnotes.work
+  --swap --site https://zyvon.download
 ```
 
 ## Website callback ("callback thinggies")

@@ -70,6 +70,23 @@ pacman -Sua --noconfirm >/tmp/t.log 2>&1; chk sua-upgrades "! pacman -Qua | grep
 echo ===QUERY; pacman -Qm; chk search-aur "pacman -Ss pfetch | grep -q aur/pfetch"
 echo ===DEBGET; pkx install beszel-agent >/tmp/t.log 2>&1; chk debget "command -v beszel-agent"
 echo ===FLAGS; chk ql "pacman -Ql bash | head -1"; chk qe "pacman -Qe | head -1"; pacman -T git; chk T "pacman -T git"; chk policy "pkx policy apt"
+echo ===PKX-APT-OPTS
+pkx -y --no-install-recommends install cowsay >/tmp/t.log 2>&1; chk pkx-opts-before-verb "dpkg -s cowsay"
+pkx install -o Acquire::Retries=2 --no-install-recommends fortune-mod >/tmp/t.log 2>&1; chk pkx-value-opt "dpkg -s fortune-mod"
+pkx install --reinstall cowsay >/tmp/t.log 2>&1; chk pkx-reinstall "grep -qi reinstall /tmp/t.log"
+V=$(dpkg-query -W -f="\${Version}" cowsay); pkx install "cowsay=$V" >/tmp/t.log 2>&1; chk pkx-pinned-version "dpkg -s cowsay"
+chk pkx-Sy-alone "pkx -Sy"
+chk pkx-list-upgradable "pkx list --upgradable >/dev/null"
+chk pkx-autoremove-flags "pkx autoremove --purge"
+echo ===PKX-PACMAN-OPS
+chk pkx-Qo "pkx -Qo /usr/games/cowsay | grep -q cowsay"
+chk pkx-Ql "pkx -Ql cowsay | grep -q cowsay"
+chk pkx-Qe "pkx -Qe | grep -q ."
+chk pkx-Qua "pkx -Qua; test \$? -le 1"
+pkx -Rns --noconfirm cowsay fortune-mod >/tmp/t.log 2>&1; chk pkx-R-pacman-flag "! dpkg -s cowsay >/dev/null 2>&1"
+echo ===PKX-USER
+chk pkx-user-update "su - zyvon -c \"pkx update\" </dev/null"
+chk pkx-user-search "su - zyvon -c \"pkx search cowsay\" </dev/null | grep -q cowsay"
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
