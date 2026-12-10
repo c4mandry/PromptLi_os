@@ -107,9 +107,16 @@ commands = [
     ("sh -c 'echo ===AUR; echo zyvon | sudo -S pkx install pfetch; pfetch -v 2>&1 | head -1' >> /tmp/report.txt 2>&1", 120),
     ("sh -c 'echo ===YAY; echo zyvon | sudo -S pkx install yay; yay --version 2>/dev/null | tail -1' >> /tmp/report.txt 2>&1", 240),
     ("sh -c 'echo ===DEBGET; echo zyvon | sudo -S pkx install beszel-agent; command -v beszel-agent' >> /tmp/report.txt 2>&1", 180),
+    # Native AUR: a -git C build that needs base-devel + headers + the
+    # ncursesw overlay, an AUR->AUR dependency chain, and yay run by the
+    # logged-in user resolving a Debian dependency (fzf) via zyvon-debian.
+    ("sh -c 'echo ===AURGIT; echo zyvon | sudo -S pacman -S --noconfirm cmatrix-git >/tmp/aurgit.log 2>&1; command -v cmatrix || tail -5 /tmp/aurgit.log' >> /tmp/report.txt 2>&1", 300),
+    ("sh -c 'echo ===AURCHAIN; echo zyvon | sudo -S pacman -S --noconfirm huetui >/tmp/aurchain.log 2>&1; command -v huetui || tail -5 /tmp/aurchain.log' >> /tmp/report.txt 2>&1", 180),
+    ("sh -c 'echo ===YAYUSER; echo zyvon | sudo -S -v; yay -S --noconfirm --answerdiff None --answerclean None sysz >/tmp/yay.log 2>&1; command -v sysz fzf || tail -5 /tmp/yay.log' >> /tmp/report.txt 2>&1", 180),
+    ("sh -c 'echo ===AURLIST; pacman -Qm; pacman -Qua; echo QUA=$?' >> /tmp/report.txt 2>&1", 30),
     ("sh -c 'echo ===FLAGS; pacman -Ql bash 2>/dev/null | head -1; pacman -Qe 2>/dev/null | head -2; pacman -T git; echo T=$?; pacman -Ss --names-only cowsay 2>/dev/null | head -2; echo zyvon | sudo -S pacman -Sy --noconfirm; echo SY=$?' >> /tmp/report.txt 2>&1", 60),
     ("sh -c 'echo ===AUTOPURGE; echo zyvon | sudo -S pkx autopurge -s 2>&1 | head -3' >> /tmp/report.txt 2>&1", 30),
-    ("sh -c 'echo ===RM; echo zyvon | sudo -S pacman -Rns --noconfirm sl pfetch beszel-agent; echo RM=$?' >> /tmp/report.txt 2>&1", 60),
+    ("sh -c 'echo ===RM; echo zyvon | sudo -S pacman -Rns --noconfirm sl pfetch beszel-agent cmatrix-git; echo RM=$?' >> /tmp/report.txt 2>&1", 60),
     ("curl -s --data-binary @/tmp/report.txt http://10.0.2.2:8090/report", 10),
 ]
 for cmd, wait in commands:
