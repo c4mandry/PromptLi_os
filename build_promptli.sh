@@ -1574,19 +1574,28 @@ chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 # Debian's linux-image so the ISO ships exactly one kernel.
 if [ -f /opt/zyvon/vendor/zyvon-kernel.deb ]; then
     echo "  [*] Installing custom zyvon performance kernel..."
+    # The kernel release comes from the .deb itself (linux-image-<KREL>):
+    # never guess it from a name pattern (the old *-zyvon* glob never matched
+    # 7.3.5-promptli.2, so Debian's kernel stayed and was the one booted).
+    ZK_PKG=$(dpkg-deb -f /opt/zyvon/vendor/zyvon-kernel.deb Package 2>/dev/null)
+    ZK_REL=${ZK_PKG#linux-image-}
     apt-mark manual initramfs-tools 2>/dev/null || true
     DEBIAN_FRONTEND=noninteractive dpkg -i /opt/zyvon/vendor/zyvon-kernel.deb \
         || DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq 2>/dev/null || true
-    if ls /boot/vmlinuz-*-zyvon* >/dev/null 2>&1; then
-        echo "  [✓] Custom kernel installed: $(ls /boot/vmlinuz-*-zyvon* | head -1)"
-        # Drop every non-zyvon kernel image so the ISO ships exactly one.
-        DEBIAN_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -v 'zyvon' | grep -v '^linux-image-amd64$' || true)
-        DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq linux-image-amd64 $DEBIAN_KERNELS 2>/dev/null || true
+    if [ -n "$ZK_REL" ] && [ -f "/boot/vmlinuz-$ZK_REL" ] && [ -d "/lib/modules/$ZK_REL" ]; then
+        echo "  [✓] Custom kernel installed: /boot/vmlinuz-$ZK_REL"
+        # Drop every other kernel image so the ISO ships (and boots) exactly one.
+        OTHER_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -vx "$ZK_PKG" || true)
+        DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $OTHER_KERNELS 2>/dev/null || true
         apt-get autoremove -y -qq 2>/dev/null || true
         apt-mark manual initramfs-tools 2>/dev/null || true
-        update-initramfs -c -k "$(ls /lib/modules | grep zyvon | head -1)" >/dev/null 2>&1 || true
+        update-initramfs -c -k "$ZK_REL" >/dev/null 2>&1 \
+            || update-initramfs -u -k "$ZK_REL" >/dev/null 2>&1 || true
+        if ls /boot/vmlinuz-* | grep -vqx "/boot/vmlinuz-$ZK_REL"; then
+            echo "  [!] another kernel is still present: $(ls /boot/vmlinuz-* | tr '\n' ' ')"
+        fi
     else
-        echo "  [!] Custom kernel did not install — keeping Debian's kernel"
+        echo "  [!] Custom kernel $ZK_REL did not install — keeping Debian's kernel"
     fi
     rm -f /opt/zyvon/vendor/zyvon-kernel.deb
 fi
