@@ -1,18 +1,18 @@
-//! The `zyvun-update` command.
+//! The `zyvon-update` command.
 //!
-//! zyvun OS has two update layers:
+//! zyvon OS has two update layers:
 //!   1. Debian/apt packages (and AUR via the pacman wrapper) — the base OS.
-//!   2. The zyvun release layer (config, scripts, installer, the
+//!   2. The zyvon release layer (config, scripts, installer, the
 //!      OS version string) — shipped inside the ISO and updated from the
 //!      website's `/api/os/latest` manifest.
 //!
-//!   zyvun-update --check   → apt update + report upgradable, AND report
-//!                               whether a newer zyvun release exists.
-//!   zyvun-update --apply   → apt upgrade, AND (if a newer zyvun
+//!   zyvon-update --check   → apt update + report upgradable, AND report
+//!                               whether a newer zyvon release exists.
+//!   zyvon-update --apply   → apt upgrade, AND (if a newer zyvon
 //!                               release exists) download + apply it.
 //!
 //! Since 1.32.0 the release layer is downloaded as a SMALL tar.zst payload
-//! (`/api/os/update`) containing only the zyvun-owned paths — not the
+//! (`/api/os/update`) containing only the zyvon-owned paths — not the
 //! full ~1.2 GB ISO. Releases that predate the payload fall back to the
 //! ISO path automatically.
 
@@ -35,9 +35,9 @@ fn site_url(state: Option<&InstallState>) -> String {
     }
 }
 
-/// Look up the latest zyvun OS version from the website. Returns None when
+/// Look up the latest zyvon OS version from the website. Returns None when
 /// the endpoint is unreachable (offline → never blocks a plain apt update).
-fn latest_zyvun_version(state: Option<&InstallState>) -> Option<(String, String)> {
+fn latest_zyvon_version(state: Option<&InstallState>) -> Option<(String, String)> {
     let current = crate::common::distro_version();
     let edition = current.split('.').next().unwrap_or("1").to_string();
     let manifest = crate::http_client::fetch_latest(&site_url(state), &edition)?;
@@ -45,12 +45,12 @@ fn latest_zyvun_version(state: Option<&InstallState>) -> Option<(String, String)
     Some((latest, current))
 }
 
-/// Check whether a newer zyvun release exists than the installed version.
+/// Check whether a newer zyvon release exists than the installed version.
 /// EDITION-SAFE: the major version is the edition (1 Fun / 2 Server /
 /// 3 Stable / 4 TikTok) — a manifest from a different major must NEVER be
 /// applied (it would replace the shell/config with another edition's).
 fn newer_release_available(state: Option<&InstallState>) -> Option<(String, String)> {
-    let (latest, current) = latest_zyvun_version(state)?;
+    let (latest, current) = latest_zyvon_version(state)?;
     if !same_edition(&latest, &current) {
         return None; // different edition — never cross-update
     }
@@ -61,29 +61,29 @@ fn newer_release_available(state: Option<&InstallState>) -> Option<(String, Stri
     }
 }
 
-/// `zyvun-update --fix-identity` — repair a clobbered /etc/os-release.
-/// Debian's base-files can overwrite the zyvun identity (ID/VERSION_ID),
+/// `zyvon-update --fix-identity` — repair a clobbered /etc/os-release.
+/// Debian's base-files can overwrite the zyvon identity (ID/VERSION_ID),
 /// which silently bricks the release-update path (wrong edition guard). This
 /// restores it: run the shipped restore script when present, otherwise patch
 /// os-release from the version recorded in the profile.d file.
 pub fn run_fix_identity() -> io::Result<i32> {
-    println!("Checking the zyvun OS identity ...");
+    println!("Checking the zyvon OS identity ...");
     let current = crate::common::distro_version();
     println!("Detected version: {current}");
 
     let osrel = "/etc/os-release";
     let broken = std::fs::read_to_string(osrel)
-        .map(|t| !t.lines().any(|l| l.trim() == "ID=zyvun"))
+        .map(|t| !t.lines().any(|l| l.trim() == "ID=zyvon"))
         .unwrap_or(true);
     if !broken {
-        println!("✅ /etc/os-release is already the zyvun one — nothing to fix.");
+        println!("✅ /etc/os-release is already the zyvon one — nothing to fix.");
         return Ok(0);
     }
 
     // Preferred: the branded guard copy shipped since 1.35.0.
-    if std::path::Path::new("/etc/zyvun/zyvun-os-release").is_file() {
-        if proc::run("/usr/local/bin/zyvun-os-release-restore", &[]).is_ok() {
-            println!("✅ Restored /etc/os-release from the zyvun guard copy.");
+    if std::path::Path::new("/etc/zyvon/zyvon-os-release").is_file() {
+        if proc::run("/usr/local/bin/zyvon-os-release-restore", &[]).is_ok() {
+            println!("✅ Restored /etc/os-release from the zyvon guard copy.");
             return Ok(0);
         }
     }
@@ -98,13 +98,13 @@ pub fn run_fix_identity() -> io::Result<i32> {
                 .map(|l| l.trim().to_string())
         })
         .unwrap_or_else(|| "VARIANT=\"Fun\"".to_string());
-    let pretty = format!("PRETTY_NAME=\"zyvun OS {current} (Fun)\"");
+    let pretty = format!("PRETTY_NAME=\"zyvon OS {current} (Fun)\"");
     let content = format!(
-        "NAME=\"zyvun OS\"\n{pretty}\nVERSION_ID=\"{current}\"\nVERSION=\"{current} (Fun)\"\nID=zyvun\nID_LIKE=debian\n{variant}\n"
+        "NAME=\"zyvon OS\"\n{pretty}\nVERSION_ID=\"{current}\"\nVERSION=\"{current} (Fun)\"\nID=zyvon\nID_LIKE=debian\n{variant}\n"
     );
     std::fs::write(osrel, content)?;
     println!("✅ /etc/os-release repaired (version {current}).");
-    println!("   Now run:  sudo zyvun-update --apply   (or sudo pacman -Syu)");
+    println!("   Now run:  sudo zyvon-update --apply   (or sudo pacman -Syu)");
     Ok(0)
 }
 
@@ -128,25 +128,25 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
         if n > 0 {
             println!("{n} package(s) can be upgraded. Run `sudo apt upgrade` or `sudo pacman -Syu`.");
         } else {
-            println!("zyvun OS is up to date.");
+            println!("zyvon OS is up to date.");
         }
     }
 
-    // Report a newer zyvun release, best-effort (offline → silent).
+    // Report a newer zyvon release, best-effort (offline → silent).
     if let Some((latest, current)) = newer_release_available(state.as_ref()) {
         println!();
-        println!("A newer zyvun OS release is available: {latest} (installed {current}).");
-        println!("Run `sudo zyvun-update --apply` to upgrade.");
+        println!("A newer zyvon OS release is available: {latest} (installed {current}).");
+        println!("Run `sudo zyvon-update --apply` to upgrade.");
     }
     Ok(0)
 }
 
 pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     // 1. apt upgrade first (the base Debian packages).
-    println!("Updating zyvun OS (apt-get upgrade) ...");
+    println!("Updating zyvon OS (apt-get upgrade) ...");
     let code = run_apt(&["upgrade", "-y"])?;
 
-    // 2. Then the zyvun release layer, if a newer release exists.
+    // 2. Then the zyvon release layer, if a newer release exists.
     // The manifest is fetched once and reused for both the version check
     // and the payload download, so a manifest swap mid-update can't race.
     let site = site_url(state.as_ref());
@@ -176,17 +176,17 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     match newer {
         Some((latest, current)) => {
             println!();
-            println!("Upgrading zyvun OS {current} -> {latest} ...");
+            println!("Upgrading zyvon OS {current} -> {latest} ...");
             let r = apply_release(&latest, &site, manifest.as_ref());
             if code == 0 {
                 if let Err(e) = r {
-                    eprintln!("warning: zyvun release upgrade failed: {e}");
-                    eprintln!("       apt packages were updated; re-run `sudo zyvun-update --apply` to retry the release upgrade.");
+                    eprintln!("warning: zyvon release upgrade failed: {e}");
+                    eprintln!("       apt packages were updated; re-run `sudo zyvon-update --apply` to retry the release upgrade.");
                     return Ok(0);
                 }
-                println!("✅ zyvun OS updated to {latest}. Reboot to finish.");
+                println!("✅ zyvon OS updated to {latest}. Reboot to finish.");
             } else if let Err(e) = r {
-                eprintln!("zyvun release upgrade failed: {e}");
+                eprintln!("zyvon release upgrade failed: {e}");
             }
         }
         None => {
@@ -204,9 +204,9 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
                 eprintln!("⚠️  The installed version reads '{current}', which doesn't match the");
                 eprintln!("   {manifest_ver} release edition. /etc/os-release was probably overwritten");
                 eprintln!("   by a Debian package (base-files).");
-                eprintln!("   Fix it with:  sudo zyvun-update --fix-identity");
+                eprintln!("   Fix it with:  sudo zyvon-update --fix-identity");
             } else if code == 0 {
-                println!("✅ zyvun OS updated. Reboot if the kernel was upgraded.");
+                println!("✅ zyvon OS updated. Reboot if the kernel was upgraded.");
             }
         }
     }
@@ -239,10 +239,10 @@ fn apply_update_payload(
     site: &str,
     manifest: &serde_json::Value,
 ) -> io::Result<()> {
-    let tarball = "/var/tmp/zyvun-update.tar.zst";
+    let tarball = "/var/tmp/zyvon-update.tar.zst";
     let expected_sha = manifest["update_sha256"].as_str().unwrap_or("").to_string();
 
-    println!("Downloading zyvun OS {version} update payload ...");
+    println!("Downloading zyvon OS {version} update payload ...");
     // The server serves per-edition payloads: the major version is the
     // edition, and /api/os/update?edition=N reads the matching manifest.
     let edition = crate::common::distro_version()
@@ -329,25 +329,29 @@ fn apply_update_payload(
 fn finish_release_layer() {
     proc::run_capture_combined(
         "sh",
-        &["-c", "chmod +x /usr/local/bin/pacman /usr/local/bin/pkx /usr/local/bin/zyvun* /usr/local/bin/promptli* /usr/local/bin/locakhost 2>/dev/null || true; \
+        &["-c", "chmod +x /usr/local/bin/pacman /usr/local/bin/pkx /usr/local/bin/zyvon* /usr/local/bin/zyvun* /usr/local/bin/promptli* /usr/local/bin/locakhost 2>/dev/null || true; \
                    ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1); \
                    if [ -n \"$ALPM\" ] && [ ! -e \"${ALPM%.so.*}.so\" ] && [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then \
                        ln -sf \"$ALPM\" /usr/lib/x86_64-linux-gnu/libalpm.so; \
                    fi; \
-                   mkdir -p /var/lib/pacman/local /var/lib/pacman/sync"],
+                   mkdir -p /var/lib/pacman/local /var/lib/pacman/sync; \
+                   [ -x /usr/local/bin/pacman ] && /usr/local/bin/pacman --zyvon-selfheal >/dev/null 2>&1 || true"],
     );
+    // ^ the pacman wrapper's selfheal installs the native-AUR integration
+    //   (makepkg shim, apt hooks, libalpm local db + zyvon-debian sync repo,
+    //   Debian makepkg git.sh fix) on machines updated from older releases.
 
-    // Forced core tools: pkx and zyvun-v must exist after EVERY update.
+    // Forced core tools: pkx and zyvon-v must exist after EVERY update.
     // If the payload lacked them (old machine, partial download), warn
     // loudly instead of silently leaving the user without a package manager.
     proc::run_capture_combined(
         "sh",
         &[
             "-c",
-            "for t in /usr/local/bin/pkx /usr/local/bin/zyvun-v; do \
+            "for t in /usr/local/bin/pkx /usr/local/bin/zyvon-v; do \
                  [ -x \"$t\" ] || echo \"WARNING: $t missing after update\"; \
              done; \
-             [ -x /usr/local/bin/zyvun-os-release-restore ] && /usr/local/bin/zyvun-os-release-restore || true",
+             [ -x /usr/local/bin/zyvon-os-release-restore ] && /usr/local/bin/zyvon-os-release-restore || true",
         ],
     );
 
@@ -367,19 +371,19 @@ fn finish_release_layer() {
         ],
     );
 
-    // Boot branding: force GRUB_DISTRIBUTOR to zyvun OS (installs made
+    // Boot branding: force GRUB_DISTRIBUTOR to zyvon OS (installs made
     // from older media can carry a baked-in Debian value), drop the
     // " GNU/Linux" suffix 10_linux appends to menu entries, and regenerate
-    // grub.cfg so the next boot shows zyvun — never Debian.
+    // grub.cfg so the next boot shows zyvon — never Debian.
     proc::run_capture_combined(
         "sh",
         &[
             "-c",
             r#"GRUBF=/etc/default/grub
                if grep -q '^GRUB_DISTRIBUTOR=' "$GRUBF" 2>/dev/null; then
-                   sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvun OS"|' "$GRUBF"
+                   sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvon OS"|' "$GRUBF"
                else
-                   echo 'GRUB_DISTRIBUTOR="zyvun OS"' >> "$GRUBF"
+                   echo 'GRUB_DISTRIBUTOR="zyvon OS"' >> "$GRUBF"
                fi
                if [ -f /etc/grub.d/10_linux ]; then
                    sed -i 's|OS="${GRUB_DISTRIBUTOR} GNU/Linux"|OS="${GRUB_DISTRIBUTOR}"|' /etc/grub.d/10_linux
@@ -389,14 +393,14 @@ fn finish_release_layer() {
     );
 }
 
-/// Legacy path: download the full ISO and unsquashfs the zyvun-owned
+/// Legacy path: download the full ISO and unsquashfs the zyvon-owned
 /// paths. Used only when the manifest has no update payload (releases
 /// before 1.32.0).
 fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
-    let iso = "/var/tmp/zyvun-update.iso";
-    let mnt = "/var/tmp/zyvun-update-mnt";
+    let iso = "/var/tmp/zyvon-update.iso";
+    let mnt = "/var/tmp/zyvon-update-mnt";
 
-    println!("Downloading zyvun OS {version} ISO (no update payload for this release) ...");
+    println!("Downloading zyvon OS {version} ISO (no update payload for this release) ...");
     let iso_path = format!("{}/api/os/iso", site);
     let dl = proc::run_capture_combined(
         "sh",
@@ -409,36 +413,42 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "ISO download failed"));
     }
 
-    println!("Extracting zyvun layer from ISO ...");
+    println!("Extracting zyvon layer from ISO ...");
     proc::run_capture_combined("sh", &["-c", &format!("mkdir -p {mnt} && mount -o loop,ro {iso} {mnt} 2>/dev/null || true")]);
     let sq = format!("{mnt}/live/filesystem.squashfs");
     if !std::path::Path::new(&sq).is_file() {
-        proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvun-update-mnt 2>/dev/null || true"]);
+        proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvon-update-mnt 2>/dev/null || true"]);
         return Err(io::Error::new(io::ErrorKind::NotFound, "filesystem.squashfs not found in ISO"));
     }
 
-    // Unsquash the zyvun-owned paths into / (overwrites in place).
+    // Unsquash the zyvon-owned paths into / (overwrites in place).
     // /etc/os-release is handled separately below so the fast/norm mode
     // suffix survives the upgrade.
-    let paths = "opt/zyvun opt/promptli etc/fastfetch etc/skel etc/zsh \
-                 etc/zyvun/autostart.d etc/promptli/autostart.d \
+    let paths = "opt/zyvon opt/zyvun opt/promptli etc/fastfetch etc/skel etc/zsh \
+                 etc/zyvon/autostart.d etc/zyvun/autostart.d etc/promptli/autostart.d \
+                 etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh \
                  etc/profile.d/zyvun-version.sh etc/profile.d/zyvun-path.sh \
                  etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh \
-                 etc/zyvun/zyvun-os-release etc/zyvun/promptli-os-release \
-                 etc/apt/apt.conf.d/99zyvun-os-release \
-                 usr/lib/systemd/system/zyvun-os-release.service \
-                 etc/systemd/system/multi-user.target.wants/zyvun-os-release.service \
+                 etc/zyvon/zyvon-os-release etc/zyvon/promptli-os-release \
+                 etc/zyvun/zyvun-os-release \
+                 etc/apt/apt.conf.d/99zyvon-os-release \
+                 usr/lib/systemd/system/zyvon-os-release.service \
+                 etc/systemd/system/multi-user.target.wants/zyvon-os-release.service \
                  usr/local/bin/pacman \
-                 usr/local/bin/zyvun usr/local/bin/zyvun-term usr/local/bin/zyvun-kb \
-                 usr/local/bin/zyvun-fast usr/local/bin/zyvun-norm \
-                 usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
-                 usr/local/bin/zyvun-install usr/local/bin/zyvun-update \
-                 usr/local/bin/zyvun-getty \
+                 usr/local/bin/zyvon usr/local/bin/zyvon-term usr/local/bin/zyvon-kb \
+                 usr/local/bin/zyvon-fast usr/local/bin/zyvon-norm \
+                 usr/local/bin/zyvon-v usr/local/bin/zyvon-os-release-restore \
+                 usr/local/bin/zyvon-install usr/local/bin/zyvon-update \
+                 usr/local/bin/zyvon-getty \
                  usr/local/bin/promptli usr/local/bin/promptli-term usr/local/bin/promptli-kb \
                  usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
                  usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
                  usr/local/bin/promptli-install usr/local/bin/promptli-update \
                  usr/local/bin/promptli-getty usr/local/bin/locakhost \
+                 usr/local/bin/zyvun usr/local/bin/zyvun-term usr/local/bin/zyvun-kb \
+                 usr/local/bin/zyvun-fast usr/local/bin/zyvun-norm \
+                 usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
+                 usr/local/bin/zyvun-install usr/local/bin/zyvun-update usr/local/bin/zyvun-getty \
                  usr/local/bin/pkx usr/local/bin/mist usr/share/makedeb/makedeb-rs \
                  boot lib/modules \
                  usr/local/bin/starship usr/share/oh-my-zsh";
@@ -451,27 +461,27 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
     }
 
     // Update the version in /etc/os-release while preserving the fast/norm
-    // mode suffix (zyvun-fast/norm append it INSIDE the quotes of
+    // mode suffix (zyvon-fast/norm append it INSIDE the quotes of
     // PRETTY_NAME and VERSION).
     let _ = proc::run_capture_combined(
         "sh",
         &[
             "-c",
             &format!(
-                "unsquashfs -f -no-progress -d /tmp/zyvun-osrel {sq} etc/os-release 2>/dev/null && \
+                "unsquashfs -f -no-progress -d /tmp/zyvon-osrel {sq} etc/os-release 2>/dev/null && \
                  MODE=$(sed -n 's/^PRETTY_NAME=\".* \\(fast\\|norm\\)\"$/\\1/p' /etc/os-release | tail -1); \
-                 cp -f /tmp/zyvun-osrel/etc/os-release /etc/os-release; \
+                 cp -f /tmp/zyvon-osrel/etc/os-release /etc/os-release; \
                  if [ -n \"$MODE\" ]; then \
                    sed -i -E 's|^(PRETTY_NAME=\"[^\"]*)|\\1 '\"$MODE\"'|; s|^(VERSION=\"[^\"]*)|\\1 '\"$MODE\"'|' /etc/os-release; \
                  fi; \
-                 rm -rf /tmp/zyvun-osrel"
+                 rm -rf /tmp/zyvon-osrel"
             ),
         ],
     );
 
     finish_release_layer();
 
-    proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvun-update-mnt 2>/dev/null || true"]);
+    proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvon-update-mnt 2>/dev/null || true"]);
     let _ = std::fs::remove_file(iso);
     let _ = std::fs::remove_dir(mnt);
     Ok(())

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ================================================================
-#  zyvun OS — Native x86_64 Builder
+#  zyvon OS — Native x86_64 Builder
 #  Run this on a Debian/Ubuntu x86_64 machine.
 #  All QEMU workarounds removed since we are native.
 # ================================================================
@@ -10,7 +10,15 @@ set -euo pipefail
 # kernels), 2 = server (dash, sshd, nothing else), 3 = stable user (stable
 # kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
 # features/big changes; patch counts every bug fix, however small.
-VERSION="${VERSION:-1.34.0}"
+# VERSION: env wins; otherwise the VERSION file of the checked-out edition
+# branch (1.x … 4.x each carry one). main has none on purpose.
+if [ -z "${VERSION:-}" ] && [ -f "$(dirname "$0")/VERSION" ]; then
+    VERSION=$(tr -d ' \n' < "$(dirname "$0")/VERSION")
+fi
+if [ -z "${VERSION:-}" ]; then
+    echo "error: set VERSION=<edition>.<minor>.<patch> or build from an edition branch (1.x, 2.x, 3.x, 4.x)" >&2
+    exit 2
+fi
 EDITION="${VERSION%%.*}"
 case "$EDITION" in
     2) EDITION_NAME="Server" ;;
@@ -25,29 +33,45 @@ case "$EDITION" in
     4) DEFAULT_SHELL=/usr/bin/fish ;;
     *) DEFAULT_SHELL=/usr/bin/zsh ;;
 esac
-ISO_NAME="zyvun-os-${VERSION}-amd64"
+ISO_NAME="zyvon-os-${VERSION}-amd64"
+# Editions 1 (Fun) and 4 (Fast) ship the zyvon 7.x kernel: default to the
+# prebuilt .deb in output/kernel/ unless PROMPTLI_KERNEL_DEB is set (set it
+# to "" to build with Debian's kernel instead).
+if [ -z "${PROMPTLI_KERNEL_DEB+set}" ]; then
+    case "$EDITION" in
+        1|4)
+            # The baseline (-march=x86-64) build; other .debs there are older
+            # or CPU-specific experiments.
+            _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.5-promptli.2_7.3.5-2_amd64.deb}"
+            [ -f "$_kdeb" ] || _kdeb=""
+            if [ -n "$_kdeb" ]; then
+                PROMPTLI_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
+                echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")"
+            fi ;;
+    esac
+fi
 # Set to 1 when PROMPTLI_KERNEL_DEB bundles a custom kernel — the update
 # payload then also ships /boot + /lib/modules so pacman -Syu upgrades it.
 PROMPTLI_KERNEL_SHIPPED=0
 
 echo "================================================"
-echo "  zyvun OS — Native x86_64 ISO Builder"
+echo "  zyvon OS — Native x86_64 ISO Builder"
 echo "================================================"
 echo ""
 echo "This script will:"
 echo "  1. Install build dependencies (live-build etc.)"
 echo "  2. Build a custom, minimal Debian live ISO (edition ${EDITION}: ${EDITION_NAME}; no WM/DE):"
 echo "     - locakHost web server (terminal: just type 'locakhost')"
-echo "     - Rust TUI installer (zyvun-install); updates via pkx update / pacman -Syu"
+echo "     - Rust TUI installer (zyvon-install); updates via pkx update / pacman -Syu"
 echo "     - pkx: one package installer for apt + AUR (ships in every edition)"
-echo "  3. Output: zyvun-os-${VERSION}-amd64.iso"
+echo "  3. Output: zyvon-os-${VERSION}-amd64.iso"
 echo ""
 
 # NOTE: /tmp on this host is a tmpfs mounted with 'nodev', which breaks
 # device-node creation inside the chroot (debootstrap/dpkg need /dev/null,
 # /dev/pts, etc.). Build under a real filesystem (/ is ext4) instead.
-BUILD_DIR="/var/tmp/zyvun-build-${VERSION}"
-OUTPUT_DIR="${PROMPTLI_OUTPUT_DIR:-$HOME/zyvun-os-output}"
+BUILD_DIR="/var/tmp/zyvon-build-${VERSION}"
+OUTPUT_DIR="${PROMPTLI_OUTPUT_DIR:-$HOME/zyvon-os-output}"
 
 # Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
 # when OUTPUT_DIR points at the directory the live website serves (its
@@ -106,18 +130,18 @@ lb config noauto \
     --archive-areas "main contrib non-free non-free-firmware" \
     --bootappend-live "boot=live quiet" \
     --debian-installer none \
-    --iso-application "zyvun OS" \
-    --iso-publisher "zyvun" \
-    --iso-volume "zyvun OS ${VERSION}" \
+    --iso-application "zyvon OS" \
+    --iso-publisher "zyvon" \
+    --iso-volume "zyvon OS ${VERSION}" \
     --linux-flavours amd64 \
     --memtest none \
     --binary-images iso-hybrid
 
-# ── Bootloader: no menu, zyvun branding ───────────────
+# ── Bootloader: no menu, zyvon branding ───────────────
 # Override the live-build templates so the ISO boots straight into
-# zyvun OS with zero delay — no "Debian GNU/Linux … Live system /
+# zyvon OS with zero delay — no "Debian GNU/Linux … Live system /
 # fail-safe / Utilities" menu on either BIOS (isolinux) or UEFI (GRUB).
-echo "[*] Customizing bootloader (no menu, zyvun branding)..."
+echo "[*] Customizing bootloader (no menu, zyvon branding)..."
 mkdir -p config/bootloaders/isolinux config/bootloaders/syslinux_common config/bootloaders/grub-pc
 
 cat > config/bootloaders/isolinux/isolinux.cfg << 'X'
@@ -130,14 +154,14 @@ X
 
 cat > config/bootloaders/syslinux_common/live.cfg.in << X
 label live
-	menu label ^zyvun OS ${VERSION}
+	menu label ^zyvon OS ${VERSION}
 	menu default
 	linux @LINUX@
 	initrd @INITRD@
 	append @APPEND_LIVE@
 
 label live-failsafe
-	menu label zyvun OS ${VERSION} (fail-safe mode)
+	menu label zyvon OS ${VERSION} (fail-safe mode)
 	linux @LINUX@
 	initrd @INITRD@
 	append @APPEND_LIVE_FAILSAFE@
@@ -147,7 +171,7 @@ cat > config/bootloaders/grub-pc/grub.cfg << X
 set default=0
 set timeout=0
 
-menuentry "zyvun OS ${VERSION}" {
+menuentry "zyvon OS ${VERSION}" {
 	linux	@KERNEL_LIVE@ @APPEND_LIVE@
 	initrd	@INITRD_LIVE@
 }
@@ -163,12 +187,12 @@ echo "[*] Setting package list (edition $EDITION: $EDITION_NAME)..."
 
 # Core packages EVERY edition gets: base system, boot, initramfs, console,
 # disk tooling, bootloader, AUR support (pacman/makedeb toolchain — the one
-# thing zyvun never ships without), networking basics, and sshd (a
+# thing zyvon never ships without), networking basics, and sshd (a
 # server-first distro must be reachable).
 PKG_BASE="linux-image-amd64 live-boot live-tools
 systemd-sysv systemd-resolved systemd-timesyncd sudo adduser openssh-server
 initramfs-tools busybox kmod e2fsprogs pciutils usbutils kbd console-setup
-iproute2 curl wget git ca-certificates less rsync vim htop unzip
+iproute2 curl wget git ca-certificates less rsync vim htop unzip jq
 parted fdisk util-linux dosfstools squashfs-tools gdisk cryptsetup
 grub-pc-bin grub-efi-amd64 grub-efi-amd64-bin efibootmgr os-prober
 pacman-package-manager gnupg
@@ -185,7 +209,7 @@ case "$EDITION" in
         ;;
     4)
         # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
-        # minimal), zyvun-fast pre-applied for a 2-second boot.
+        # minimal), zyvon-fast pre-applied for a 2-second boot.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 p7zip-full
 wpasupplicant iw wireless-tools
@@ -210,18 +234,18 @@ python3 python3-pip python3-venv"
 esac
 
 {
-    echo "# zyvun OS ${VERSION} (${EDITION_NAME} edition) — no WM, no DE, no Xorg."
+    echo "# zyvon OS ${VERSION} (${EDITION_NAME} edition) — no WM, no DE, no Xorg."
     echo "$PKG_BASE"
     echo "$PKG_EXTRA"
-} > config/package-lists/zyvun.list.chroot
+} > config/package-lists/zyvon.list.chroot
 
 # ── Create project files ─────────────────────────────────
-echo "[*] Creating zyvun project files..."
+echo "[*] Creating zyvon project files..."
 
-PROJECT_DIR="$BUILD_DIR/zyvun-project"
+PROJECT_DIR="$BUILD_DIR/zyvon-project"
 mkdir -p "$PROJECT_DIR"/tools
 
-# No GUI assistant: zyvun OS is terminal-first and minimal.
+# No GUI assistant: zyvon OS is terminal-first and minimal.
 
 
 # --- locakHost ---
@@ -266,29 +290,29 @@ INCLUDES="$BUILD_DIR/config/includes.chroot"
 rm -rf "$INCLUDES"
 mkdir -p "$INCLUDES"
 
-# /opt/zyvun (no GUI assets — zyvun OS has no desktop environment)
+# /opt/zyvon (no GUI assets — zyvon OS has no desktop environment)
 if [ "$EDITION" != 2 ]; then
     # locakhost needs python3, which the Server edition deliberately
     # ships without — skip it there.
-    mkdir -p "$INCLUDES/opt/zyvun"/tools
-    cp "$PROJECT_DIR/tools/locakhost.py" "$INCLUDES/opt/zyvun/tools/"
+    mkdir -p "$INCLUDES/opt/zyvon"/tools
+    cp "$PROJECT_DIR/tools/locakhost.py" "$INCLUDES/opt/zyvon/tools/"
 fi
 
-# CLI wrappers: type 'zyvun' or 'locakhost' in terminal
+# CLI wrappers: type 'zyvon' or 'locakhost' in terminal
 mkdir -p "$INCLUDES/usr/local/bin"
-cat > "$INCLUDES/usr/local/bin/zyvun" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun"
+cat > "$INCLUDES/usr/local/bin/zyvon" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon"
 #!/bin/sh
-# Quick pointer to the zyvun tooling.
-echo "zyvun OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
+# Quick pointer to the zyvon tooling.
+echo "zyvon OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
 X
 if [ "$EDITION" != 2 ]; then
 cat > "$INCLUDES/usr/local/bin/locakhost" << 'X'; chmod +x "$INCLUDES/usr/local/bin/locakhost"
 #!/bin/sh
-exec python3 /opt/zyvun/tools/locakhost.py "$@"
+exec python3 /opt/zyvon/tools/locakhost.py "$@"
 X
 fi
 
-# ── zyvun-fast / zyvun-norm: bloat mode switch ──────
+# ── zyvon-fast / zyvon-norm: bloat mode switch ──────
 # FAST mode strips almost everything non-essential (python tools, zsh,
 # fbterm, docs, extra packages) but ALWAYS keeps AUR support (pacman/makedeb/
 # mist), the installer/updater, and networking. zsh is replaced with bash;
@@ -296,20 +320,20 @@ fi
 # but its optional timers/services are masked for a faster, lighter boot.
 # NORM mode restores everything — packages from the internet, tools
 # from the live ISO or a fresh ISO download from the website.
-cat > "$INCLUDES/usr/local/bin/zyvun-fast" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-fast"
+cat > "$INCLUDES/usr/local/bin/zyvon-fast" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-fast"
 #!/bin/sh
-# zyvun OS — FAST mode: remove almost everything non-essential.
+# zyvon OS — FAST mode: remove almost everything non-essential.
 # Keeps: kernel, bootloader, pacman/AUR (makedeb, mist), installer/updater,
 # networking, fastfetch. Replaces zsh with bash.
 set -eu
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
-if [ -e /etc/zyvun/fast ]; then
-    echo "Already in FAST mode. Restore with: zyvun-norm"
+if [ -e /etc/zyvon/fast ]; then
+    echo "Already in FAST mode. Restore with: zyvon-norm"
     exit 0
 fi
 
-echo "zyvun OS → FAST mode (removing zsh, python tools, docs ...)"
+echo "zyvon OS → FAST mode (removing zsh, python tools, docs ...)"
 
 # AUR support + installer must never be removed by the purge/autoremove.
 # (pkx lives in /usr/local/bin — a plain file, never touched by apt purge.)
@@ -328,16 +352,16 @@ apt-get autoremove -y --purge -qq 2>/dev/null || true
 apt-get clean -qq 2>/dev/null || true
 
 # 2. Remove the AI assistant + python-based extras.
-rm -rf /opt/zyvun/tools /opt/zyvun/zyvun-wallpaper.py
+rm -rf /opt/zyvon/tools /opt/zyvon/zyvon-wallpaper.py
 rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
-rm -f /usr/local/bin/zyvun /usr/local/bin/locakhost /usr/local/bin/zyvun-term
+rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost /usr/local/bin/zyvon-term
 rm -f /etc/skel/.fbtermrc /root/.fbtermrc 2>/dev/null
 
 # 3. zsh → bash. Use usermod (NOT chsh): once zsh is purged it vanishes
 #    from /etc/shells while root's shell is still zsh, which makes PAM's
 #    pam_shells reject chsh with "Authentication failure". usermod edits
 #    /etc/passwd directly and never touches PAM.
-usermod -s /bin/bash zyvun 2>/dev/null || true
+usermod -s /bin/bash zyvon 2>/dev/null || true
 usermod -s /bin/bash root 2>/dev/null || true
 sed -i 's|^SHELL=.*|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null || true
 
@@ -355,11 +379,11 @@ if dpkg -s wpasupplicant >/dev/null 2>&1; then
 fi
 # One getty only (tty1), no fbterm — plain console login.
 mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvun.conf
+printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 rm -rf /etc/systemd/system/getty@tty1.service.d
 # Tighter journald caps.
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nRuntimeMaxUse=4M\nRuntimeMaxFileSize=2M\nSystemMaxUse=16M\n' > /etc/systemd/journald.conf.d/zyvun.conf
+printf '[Journal]\nRuntimeMaxUse=4M\nRuntimeMaxFileSize=2M\nSystemMaxUse=16M\n' > /etc/systemd/journald.conf.d/zyvon.conf
 
 # 5. Record the mode so fastfetch shows it (via os-release PRETTY_NAME).
 # Idempotent, and repairs any previously-broken (duplicated) suffix state.
@@ -368,30 +392,30 @@ for KEY in PRETTY_NAME VERSION; do
     BASE=${BASE%% fast}; BASE=${BASE%% norm}
     sed -i -E "s|^${KEY}=.*$|${KEY}=\"${BASE} fast\"|" /etc/os-release
 done
-touch /etc/zyvun/fast
-rm -f /etc/zyvun/norm
+touch /etc/zyvon/fast
+rm -f /etc/zyvon/norm
 
 echo ""
 echo "✅ FAST mode active — zsh, python tools, docs removed;"
 echo "   pacman/AUR kept; systemd services masked; one plain getty."
-echo "   Reboot for full effect. Restore with: zyvun-norm"
+echo "   Reboot for full effect. Restore with: zyvon-norm"
 X
 
-cat > "$INCLUDES/usr/local/bin/zyvun-norm" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-norm"
+cat > "$INCLUDES/usr/local/bin/zyvon-norm" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-norm"
 #!/bin/sh
-# zyvun OS — NORM mode: restore everything zyvun-fast removed.
+# zyvon OS — NORM mode: restore everything zyvon-fast removed.
 # Packages come from the internet (apt); tools come from the live
 # ISO when booted from it, otherwise a fresh ISO is downloaded from the
 # website.
 set -eu
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
-if [ ! -e /etc/zyvun/fast ]; then
+if [ ! -e /etc/zyvon/fast ]; then
     echo "Already in NORM mode."
     exit 0
 fi
 
-echo "zyvun OS → NORM mode (restoring zsh, tools ...)"
+echo "zyvon OS → NORM mode (restoring zsh, tools ...)"
 
 # 1. Reinstall packages from the internet.
 apt-get update -qq
@@ -406,9 +430,9 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 SQS=""
 [ -f /run/live/medium/live/filesystem.squashfs ] && SQS=/run/live/medium/live/filesystem.squashfs
 if [ -z "$SQS" ]; then
-    ISO=/var/tmp/zyvun-restore.iso
+    ISO=/var/tmp/zyvon-restore.iso
     MNT=/var/tmp/pl-iso-mnt
-    echo "Downloading zyvun OS ISO to restore tools ..."
+    echo "Downloading zyvon OS ISO to restore tools ..."
     curl -fL --retry 2 -o "$ISO" "https://webnotes.work/api/os/iso" \
         || wget -O "$ISO" "https://webnotes.work/api/os/iso" || true
     if [ -s "$ISO" ]; then
@@ -419,19 +443,19 @@ if [ -z "$SQS" ]; then
 fi
 if [ -n "$SQS" ]; then
     unsquashfs -f -no-progress -d / "$SQS" \
-        opt/zyvun/tools \
-        usr/local/bin/locakhost usr/local/bin/zyvun \
-        usr/local/bin/zyvun-term usr/local/bin/zyvun-kb \
+        opt/zyvon/tools \
+        usr/local/bin/locakhost usr/local/bin/zyvon \
+        usr/local/bin/zyvon-term usr/local/bin/zyvon-kb \
         usr/local/bin/starship usr/share/oh-my-zsh 2>/dev/null || true
     chmod +x /usr/local/bin/locakhost \
-        /usr/local/bin/zyvun /usr/local/bin/zyvun-term \
-        /usr/local/bin/zyvun-kb /usr/local/bin/starship 2>/dev/null || true
+        /usr/local/bin/zyvon /usr/local/bin/zyvon-term \
+        /usr/local/bin/zyvon-kb /usr/local/bin/starship 2>/dev/null || true
 fi
 umount /var/tmp/pl-iso-mnt 2>/dev/null || true
-rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvun-restore.iso
+rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
 
-# 3. bash → zsh (usermod, same PAM-proof approach as zyvun-fast).
-usermod -s /usr/bin/zsh zyvun 2>/dev/null || true
+# 3. bash → zsh (usermod, same PAM-proof approach as zyvon-fast).
+usermod -s /usr/bin/zsh zyvon 2>/dev/null || true
 usermod -s /usr/bin/zsh root 2>/dev/null || true
 sed -i 's|^SHELL=.*|SHELL=/usr/bin/zsh|' /etc/default/useradd 2>/dev/null || true
 
@@ -441,7 +465,7 @@ for unit in apt-daily.timer apt-daily-upgrade.timer; do
     rm -f "/etc/systemd/system/$unit"
 done
 # Re-apply the build's default mask set so a man-db/etc. reinstall cannot
-# enable timers that zyvun keeps masked (also silences the
+# enable timers that zyvon keeps masked (also silences the
 # deb-systemd-helper "preset failed" noise during the installs above).
 for unit in systemd-networkd-wait-online.service NetworkManager-wait-online.service \
             ModemManager.service man-db.timer fstrim.timer cron.service \
@@ -454,19 +478,19 @@ if dpkg -s wpasupplicant >/dev/null 2>&1; then
     rm -f /etc/systemd/system/wpa_supplicant.service
 fi
 mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvun.conf
+printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/zyvun-getty.conf << 'DROP'
+cat > /etc/systemd/system/getty@tty1.service.d/zyvon-getty.conf << 'DROP'
 [Service]
 ExecStart=
-ExecStart=-/usr/local/bin/zyvun-getty %I
+ExecStart=-/usr/local/bin/zyvon-getty %I
 DROP
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvun.conf
+printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvon.conf
 
 # 5. Mode marker + os-release (idempotent; repairs broken suffixes).
-rm -f /etc/zyvun/fast
-touch /etc/zyvun/norm
+rm -f /etc/zyvon/fast
+touch /etc/zyvon/norm
 for KEY in PRETTY_NAME VERSION; do
     BASE=$(sed -n -E "s/^${KEY}=\"([^\"]*)\".*/\\1/p" /etc/os-release)
     BASE=${BASE%% fast}; BASE=${BASE%% norm}
@@ -479,425 +503,27 @@ echo "   fastfetch now shows '(norm)'. Reboot for full effect."
 X
 
 # pacman: translation wrapper — Debian packages via apt, AUR packages built
-# with makedeb. /usr/local/bin wins over /usr/bin/pacman on PATH.
-cat > "$INCLUDES/usr/local/bin/pacman" << 'X'; chmod +x "$INCLUDES/usr/local/bin/pacman"
-#!/bin/sh
-# pacman wrapper for zyvun OS (Debian-based).
-#   -S pkg   install: Debian package if it exists, otherwise build from AUR
-#   -Syu     apt update + upgrade
-#   -Ss q    search Debian repos
-#   -Q       list installed packages
-#   -R pkg   remove a package
-set -e
-
-# Debian package name(s) for a common Arch dependency (echoes nothing when
-# the raw name already exists in Debian or no mapping is known).
-map_aur_dep() {
-    case "$1" in
-        go)      echo "golang-go" ;;
-        python)  echo "python3" ;;
-        pip)     echo "python3-pip" ;;
-        ninja)   echo "ninja-build" ;;
-        rust)    echo "rustc cargo" ;;
-        rustup)  echo "rustup" ;;
-        glibc)   echo "libc6-dev" ;;
-        zlib)    echo "zlib1g-dev" ;;
-        xz)      echo "xz-utils" ;;
-        libgl)   echo "libgl1" ;;
-        libx11)  echo "libx11-6" ;;
-        libxext) echo "libxext6" ;;
-        expat)   echo "libexpat1" ;;
-        openssl) echo "openssl" ;;
-        *)       echo "" ;;
-    esac
-}
-
-# Record a package as AUR-installed (foreign to apt) so `pacman -Qm`
-# (yay's "foreign packages" query) can answer honestly.
-record_aur_pkg() {
-    mkdir -p /var/lib/zyvun
-    grep -qx "$1" /var/lib/zyvun/aur-pkgs 2>/dev/null || echo "$1" >> /var/lib/zyvun/aur-pkgs
-    mkdir -p /var/lib/promptli
-    grep -qx "$1" /var/lib/promptli/aur-pkgs 2>/dev/null || echo "$1" >> /var/lib/promptli/aur-pkgs
-}
-
-# Rewrite a .deb's control so an Arch architecture label matches Debian.
-# Some AUR toolchains produce `Architecture: x86_64`, which dpkg refuses on
-# Debian ("package architecture (x86_64) does not match system (amd64)")
-# and the install silently stops. Prints the installable .deb path.
-fix_deb_arch() {
-    _deb="$1"
-    _arch=$(dpkg-deb -f "$_deb" Architecture 2>/dev/null | head -1)
-    case "$_arch" in
-        x86_64) _new=amd64 ;;
-        any)    _new=all ;;
-        *)      echo "$_deb"; return 0 ;;
-    esac
-    _out="${_deb%.deb}.fixed.deb"
-    _dir=$(mktemp -d 2>/dev/null) || { echo "$_deb"; return 0; }
-    if ! dpkg-deb -R "$_deb" "$_dir" >/dev/null 2>&1; then
-        rm -rf "$_dir"; echo "$_deb"; return 0
-    fi
-    sed -i "s/^Architecture:.*/Architecture: $_new/" "$_dir/DEBIAN/control" 2>/dev/null
-    dpkg-deb --build --root-owner-group "$_dir" "$_out" >/dev/null 2>&1
-    rm -rf "$_dir"
-    if [ -f "$_out" ]; then echo "$_out"; else echo "$_deb"; fi
-}
-
-# Extract a PKGBUILD array (depends/makedepends/checkdepends) into plain
-# names without version constraints.
-parse_pkgbuild_arr() {
-    awk -v key="$1" '
-        $0 ~ ("^[[:space:]]*" key "=") {
-            f=1
-            line=$0
-            sub(("^[[:space:]]*" key "="), "", line)
-            print line
-            if (line ~ /\)/) exit
-            next
-        }
-        f {
-            print
-            if ($0 ~ /\)/) exit
-        }
-    ' PKGBUILD \
-        | tr -d '()"' | tr -d "'" | tr ' \t' '\n' \
-        | grep -v '^$' | sed 's/>=.*//;s/<=.*//;s/>.*//;s/<.*//;s/=.*//'
-}
-
-# Install a PKGBUILD's depends/makedepends/checkdepends via apt (makedeb -s
-# only reliably syncs `depends`, and AUR packages like yay list build tools
-# in makedepends). Arch names are mapped to Debian ones where needed.
-install_aur_deps() {
-    for dep in $(parse_pkgbuild_arr depends) \
-               $(parse_pkgbuild_arr makedepends) \
-               $(parse_pkgbuild_arr checkdepends); do
-        [ -n "$dep" ] || continue
-        if apt-cache show "$dep" >/dev/null 2>&1; then
-            apt-get install -y -qq "$dep" || true
-        else
-            alt=$(map_aur_dep "$dep")
-            [ -n "$alt" ] && apt-get install -y -qq $alt || true
-        fi
-    done
-}
-
-# Strip Arch version constraints (pacman>=7.1 -> pacman) and report whether
-# a dep is a soname dep (libssl.so) that maps to a system library.
-normalize_dep() {
-    printf '%s\n' "$1" | sed 's/[<>=].*//'
-}
-is_soname_dep() {
-    case "$1" in *.so|*.so.*) return 0 ;; *) return 1 ;; esac
-}
-# A soname dep is satisfied when the linker knows the library.
-soname_present() {
-    LD=$(command -v ldconfig 2>/dev/null || echo /sbin/ldconfig)
-    "$LD" -p 2>/dev/null | grep -q "$(basename "$1" | sed 's/\.so.*/.so/')"
-}
-
-NEED_ROOT=1
-# Global flags (--noconfirm etc.) may come BEFORE the operation
-# (makepkg prepends PACMAN_OPTS). Strip them so $1 is the operation.
-while [ "$1" = "--noconfirm" ] || [ "$1" = "--disable-download-timeout" ] || [ "$1" = "--noprogressbar" ]; do
-    shift
-done
-case "$1" in
-    -Q*|-Ss*|-Si*|-T*|-V|--version|-h|--help|help|"") NEED_ROOT=0 ;;
-esac
-[ "$(id -u)" = 0 ] || { [ $NEED_ROOT = 0 ] || exec sudo -E "$0" "$@"; }
-
-case "$1" in
-    -V|--version)
-        echo "pacman (zyvun OS wrapper) $(. /etc/os-release 2>/dev/null; echo "$VERSION_ID")"
-        echo "Debian/apt frontend with AUR support via makedeb"
-        ;;
-    -S)
-        shift
-        skip_next=""
-        for pkg in "$@"; do
-            # yay/paru pass pacman flags here; they are accepted and
-            # ignored (--needed: apt-get install of an installed package is
-            # already a no-op; --asdeps: recorded below). --config takes a
-            # value that must be skipped too.
-            if [ "$skip_next" = 1 ]; then skip_next=""; continue; fi
-            case "$pkg" in
-                --config|--root|--dbpath|--cachedir) skip_next=1; continue ;;
-                --asdeps|--needed|--noconfirm|--noprogressbar|--disable-download-timeout|--overwrite=*|--) continue ;;
-            esac
-            # Normalize Arch dep names: strip version constraints and skip
-            # soname deps (virtual — the library ships with its package).
-            pkg=$(normalize_dep "$pkg")
-            if is_soname_dep "$pkg"; then
-                soname_present "$pkg" || echo "  [!] unsatisfied soname dep: $pkg (no matching library)" >&2
-                continue
-            fi
-            if apt-cache show "$pkg" >/dev/null 2>&1; then
-                apt-get install -y "$pkg"
-            else
-                echo "-> '$pkg' is not in the Debian repos - building from AUR..."
-                tmp="/tmp/aur-$pkg"
-                rm -rf "$tmp"
-                # AUR rate-limits per IP (HTTP 429) and git can fail transiently —
-                # retry a few times with backoff instead of failing outright.
-                for attempt in 1 2 3; do
-                    git clone --depth 1 "https://aur.archlinux.org/$pkg.git" "$tmp" 2>/dev/null && break
-                    echo "  [!] AUR clone attempt $attempt failed - retrying in 10s..."
-                    rm -rf "$tmp"
-                    sleep 10
-                done
-                [ -d "$tmp/.git" ] || { echo "  [!] AUR clone failed after 3 attempts: $pkg" >&2; continue; }
-                # A valid AUR repo must have a PKGBUILD at its root. Without
-                # this check, a broken/partial clone (or a wrong name) fails
-                # later inside makepkg with a confusing
-                # "PKGBUILD does not exist" error.
-                if [ ! -f "$tmp/PKGBUILD" ]; then
-                    echo "  [!] AUR repo for '$pkg' has no PKGBUILD — wrong package name or AUR returned an empty repo" >&2
-                    rm -rf "$tmp"
-                    continue
-                fi
-                # Install deps first (makedeb -s only syncs `depends`;
-                # AUR packages like yay list build tools in makedepends).
-                (cd "$tmp" && install_aur_deps)
-                # makepkg/makedeb refuse to run as root — always drop to a
-                # non-root user for the build. Prefer the invoking user when
-                # we came through sudo; fall back to zyvun for root logins
-                # (a root login must NOT run makedeb itself - it would refuse
-                # and AUR installs would break). makedeb -s sudo's for deps.
-                build_user="${SUDO_USER:-}"
-                if [ "$(id -u)" = 0 ]; then
-                    [ -n "$build_user" ] || build_user=zyvun
-                    if ! id "$build_user" >/dev/null 2>&1; then
-                        build_user=zyvun
-                    fi
-                    chown -R "$build_user" "$tmp"
-                    runuser -u "$build_user" -- sh -c "cd '$tmp' && makedeb -si --no-confirm"
-                else
-                    (cd "$tmp" && makedeb -si --no-confirm)
-                fi
-                # Guarantee "installed = runnable": makedeb's own install
-                # step can fail after a successful build (its makedeb-rs
-                # aborts on some consoles), leaving a built .deb that was
-                # never installed. Install any built .debs directly as a
-                # fallback, then verify the package is actually present.
-                if ! dpkg -s "$pkg" >/dev/null 2>&1; then
-                    for DEB in "$tmp"/*.deb; do
-                        [ -f "$DEB" ] || continue
-                        FIXED=$(fix_deb_arch "$DEB")
-                        dpkg -i "$FIXED" 2>/dev/null \
-                            || dpkg -i --force-depends "$FIXED" 2>/dev/null \
-                            || dpkg -i --force-architecture --force-depends "$FIXED" 2>/dev/null \
-                            || true
-                    done
-                fi
-                if dpkg -s "$pkg" >/dev/null 2>&1; then
-                    record_aur_pkg "$pkg"
-                    command -v "$pkg" >/dev/null 2>&1 || \
-                        echo "  [!] '$pkg' installed but no '$pkg' binary on PATH" >&2
-                else
-                    echo "  [!] install failed for '$pkg' (no deb produced?)" >&2
-                fi
-            fi
-        done
-        ;;
-    -U)
-        # Install locally built Arch packages (.pkg.tar.zst, makepkg output).
-        # This is what makes AUR helpers (yay/paru) work natively: they build
-        # with makepkg and hand the result to `pacman -U`. The archive is
-        # converted on the fly to a .deb and installed via dpkg.
-        shift
-        skip_next=""
-        for f in "$@"; do
-            if [ "$skip_next" = 1 ]; then skip_next=""; continue; fi
-            case "$f" in
-                --config|--root|--dbpath|--cachedir) skip_next=1; continue ;;
-                --asdeps|--needed|--noconfirm|--noprogressbar|--disable-download-timeout|--overwrite=*|--) continue ;;
-            esac
-            [ -f "$f" ] || { echo "error: package not found: $f" >&2; continue; }
-            pkginfo=$(bsdtar -xOf "$f" .PKGINFO 2>/dev/null || true)
-            pkgname=$(printf '%s\n' "$pkginfo" | sed -n 's/^pkgname = //p' | head -1)
-            [ -n "$pkgname" ] || { echo "error: '$f' is not an Arch package" >&2; continue; }
-            pkgver=$(printf '%s\n' "$pkginfo" | sed -n 's/^pkgver = //p' | head -1)
-            pkgdesc=$(printf '%s\n' "$pkginfo" | sed -n 's/^pkgdesc = //p' | head -1)
-            pkgarch=$(printf '%s\n' "$pkginfo" | sed -n 's/^arch = //p' | head -1)
-            case "$pkgarch" in x86_64) pkgarch=amd64 ;; any) pkgarch=all ;; esac
-            deps=""
-            for d in $(printf '%s\n' "$pkginfo" | sed -n 's/^depend = //p' | sed 's/[<>=].*//' | tr '\n' ' '); do
-                if apt-cache show "$d" >/dev/null 2>&1 || dpkg -s "$d" >/dev/null 2>&1; then
-                    deps="$deps $d"
-                else
-                    alt=$(map_aur_dep "$d")
-                    if [ -n "$alt" ]; then
-                        deps="$deps $alt"
-                    else
-                        echo "  [!] $pkgname: skipping unresolvable dep '$d'" >&2
-                    fi
-                fi
-            done
-            tmp="/tmp/pacman-u-$pkgname"
-            rm -rf "$tmp"; mkdir -p "$tmp"
-            bsdtar -xf "$f" -C "$tmp" 2>/dev/null || { echo "error: extract failed: $f" >&2; continue; }
-            rm -f "$tmp/.PKGINFO" "$tmp/.MTREE" "$tmp/.INSTALL" "$tmp/.BUILDINFO" 2>/dev/null || true
-            mkdir -p "$tmp/DEBIAN"
-            {
-                echo "Package: $pkgname"
-                echo "Version: $pkgver"
-                echo "Architecture: ${pkgarch:-all}"
-                echo "Maintainer: zyvun OS <os@webnotes.work>"
-                echo "Description: ${pkgdesc:-AUR package $pkgname}"
-                [ -n "$deps" ] && echo "Depends:${deps}"
-            } > "$tmp/DEBIAN/control"
-            chmod 755 "$tmp/DEBIAN/control" 2>/dev/null || true
-            dpkg-deb --build --root-owner-group "$tmp" "/tmp/$pkgname.deb" >/dev/null 2>&1
-            FIXED=$(fix_deb_arch "/tmp/$pkgname.deb")
-            if dpkg -i "$FIXED" 2>/dev/null \
-                || dpkg -i --force-architecture --force-depends "$FIXED" 2>/dev/null; then
-                record_aur_pkg "$pkgname"
-            else
-                echo "error: install failed for $pkgname" >&2
-            fi
-            rm -rf "$tmp" "/tmp/$pkgname.deb" "${FIXED:-/dev/null}" 2>/dev/null || true
-        done
-        ;;
-    -T)
-        # Print the packages among the arguments that are NOT installed
-        # (yay uses this to check which dependencies are missing).
-        # Real pacman exits 127 when any are missing — makepkg's dependency
-        # resolver checks that exit code, so match it. Version constraints
-        # are stripped (pacman>=7.1 -> pacman); soname deps (libssl.so) are
-        # checked against the linker cache.
-        shift
-        missing=0
-        for p in "$@"; do
-            case "$p" in -*) continue ;; esac
-            [ -n "$p" ] || continue
-            p=$(normalize_dep "$p")
-            if is_soname_dep "$p"; then
-                if ! soname_present "$p"; then
-                    echo "$p"
-                    missing=1
-                fi
-                continue
-            fi
-            if ! dpkg -s "$p" >/dev/null 2>&1; then
-                echo "$p"
-                missing=1
-            fi
-        done
-        [ $missing = 0 ] || exit 127
-        ;;
-    -D)
-        # Dependency marking (--asdeps/--asexplicit) — not tracked on the
-        # apt side; accept silently so helpers keep working.
-        exit 0
-        ;;
-    -Sy)
-        apt-get update
-        ;;
-    -Su)
-        apt-get upgrade
-        ;;
-    -Syu|-Suy)
-        # Full system update: apt packages AND the zyvun release layer,
-        # via zyvun-update --apply (which checks /api/os/latest).
-        if command -v zyvun-update >/dev/null 2>&1; then
-            exec zyvun-update --apply
-        elif command -v promptli-update >/dev/null 2>&1; then
-            exec promptli-update --apply
-        fi
-        apt-get update && apt-get upgrade
-        ;;
-    -Ss)
-        apt-cache search "$2"
-        ;;
-    -Si)
-        apt-cache show "$2"
-        ;;
-    -Q)
-        dpkg -l | grep '^ii'
-        ;;
-    -Qq)
-        dpkg-query -W -f='${Package}\n' 2>/dev/null
-        ;;
-    -Qm)
-        # Foreign (AUR-built) packages.
-        cat /var/lib/zyvun/aur-pkgs 2>/dev/null
-        ;;
-    -Qi)
-        shift
-        # AUR helpers sometimes probe with an empty package name; answer
-        # nothing and succeed so their exit codes stay clean.
-        [ -n "${1:-}" ] || exit 0
-        dpkg -s "$1" 2>/dev/null || { echo "error: package '$1' was not found" >&2; exit 1; }
-        ;;
-    -Qo)
-        shift
-        [ -n "${1:-}" ] || exit 0
-        dpkg -S "$1" 2>/dev/null || { echo "error: No package owns $1" >&2; exit 1; }
-        ;;
-    -Qs)
-        dpkg -l | grep "${2:-}"
-        ;;
-    -R|-Rns|-Rs|-Rdd)
-        shift
-        apt-get remove "$@"
-        ;;
-    -Sc)
-        apt-get clean
-        ;;
-    -h|--help|help|"")
-        cat << 'HELP'
-pacman (zyvun OS wrapper)
-
-zyvun OS is Debian-based, so packages install through apt. AUR packages
-are built from PKGBUILDs with makedeb — or natively with makepkg + yay
-(`pacman -U` converts makepkg's .pkg.tar.zst to a .deb on install).
-
-  pacman -S <pkg>     install (Debian repo first, then AUR build)
-  pacman -U <file>    install a locally built .pkg.tar.zst (yay/paru)
-  pacman -V           show version
-  pacman -Sy          apt update
-  pacman -Su          apt upgrade
-  pacman -Syu         apt update + upgrade (+ zyvun release layer)
-  pacman -Ss <query>  search
-  pacman -Si <pkg>    show package details
-  pacman -Q           list installed packages
-  pacman -Qq          list installed package names
-  pacman -Qm          list AUR-built packages
-  pacman -Qi <pkg>    show installed package details
-  pacman -Qo <file>   which package owns a file
-  pacman -Qs <query>  search installed packages
-  pacman -T <pkg...>  print which of these packages are missing
-  pacman -R <pkg>     remove
-  pacman -Sc          clear the apt cache
-
-For direct apt use: apt install <pkg>.
-HELP
-        ;;
-    *)
-        echo "unknown operation '$1' - run: pacman --help" >&2
-        exit 1
-        ;;
-esac
-X
+# with the real makepkg (and converted to .deb). The wrapper lives in
+# tools/pacman-wrapper so it can be syntax-checked and tested on its own.
+install -m 0755 "$SCRIPT_DIR_REPO/tools/pacman-wrapper" "$INCLUDES/usr/local/bin/pacman"
 
 # ── Rust installer + updater ────────────────────────────────
-# The installer is built from zyvun-installer/ (Cargo) and installed as:
-#   /usr/local/bin/zyvun-install   (TUI installer)
-#   /usr/local/bin/zyvun-update    (hardlink/copy — dispatches via argv[0])
+# The installer is built from zyvon-installer/ (Cargo) and installed as:
+#   /usr/local/bin/zyvon-install   (TUI installer)
+#   /usr/local/bin/zyvon-update    (hardlink/copy — dispatches via argv[0])
 #
 # Source: prefer the newest of (repo-root checked binary, cargo release
 # build); allow explicit override via env. Choosing the stale of the two
 # would silently ship an old installer — use mtime to pick.
-INSTALLER_SRC="${PROMPTLI_INSTALLER_BIN:-$SCRIPT_DIR_REPO/zyvun-install}"
-CARGO_INSTALLER="$SCRIPT_DIR_REPO/zyvun-installer/target/release/zyvun-install"
+INSTALLER_SRC="${PROMPTLI_INSTALLER_BIN:-$SCRIPT_DIR_REPO/zyvon-install}"
+CARGO_INSTALLER="$SCRIPT_DIR_REPO/zyvon-installer/target/release/zyvon-install"
 if [ -f "$CARGO_INSTALLER" ] && { [ ! -f "$INSTALLER_SRC" ] || [ "$CARGO_INSTALLER" -nt "$INSTALLER_SRC" ]; }; then
     INSTALLER_SRC="$CARGO_INSTALLER"
 fi
 if [ -f "$INSTALLER_SRC" ]; then
-    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/zyvun-install"
-    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/zyvun-update"
-    chmod +x "$INCLUDES/usr/local/bin/zyvun-install" "$INCLUDES/usr/local/bin/zyvun-update"
+    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/zyvon-install"
+    cp "$INSTALLER_SRC" "$INCLUDES/usr/local/bin/zyvon-update"
+    chmod +x "$INCLUDES/usr/local/bin/zyvon-install" "$INCLUDES/usr/local/bin/zyvon-update"
     echo "[✓] Bundled Rust installer from $INSTALLER_SRC"
 else
     echo "[!] Warning: installer binary not found at $INSTALLER_SRC (run cargo build --release first)"
@@ -916,13 +542,13 @@ fi
 
 # ── Vendored packages (makedeb .deb for AUR support) ────
 if [ -d "$SCRIPT_DIR_REPO/vendor" ]; then
-    mkdir -p "$INCLUDES/opt/zyvun/vendor"
-    cp -r "$SCRIPT_DIR_REPO/vendor/." "$INCLUDES/opt/zyvun/vendor/"
+    mkdir -p "$INCLUDES/opt/zyvon/vendor"
+    cp -r "$SCRIPT_DIR_REPO/vendor/." "$INCLUDES/opt/zyvon/vendor/"
     echo "[✓] Bundled vendor/ (makedeb etc.)"
 fi
 
 # ── Optional custom performance kernel (kernel/build_kernel.sh) ──
-# Opt-in: PROMPTLI_KERNEL_DEB=/path/linux-image-*-zyvun_*.deb
+# Opt-in: PROMPTLI_KERNEL_DEB=/path/linux-image-*-zyvon_*.deb
 # The chroot hook installs it and drops Debian's kernel so the ISO ships
 # exactly one kernel (the custom one).
 if [ -n "${PROMPTLI_KERNEL_DEB:-}" ]; then
@@ -930,96 +556,98 @@ if [ -n "${PROMPTLI_KERNEL_DEB:-}" ]; then
         echo "error: PROMPTLI_KERNEL_DEB not found: $PROMPTLI_KERNEL_DEB" >&2
         exit 1
     fi
-    mkdir -p "$INCLUDES/opt/zyvun/vendor"
-    cp "$PROMPTLI_KERNEL_DEB" "$INCLUDES/opt/zyvun/vendor/zyvun-kernel.deb"
+    mkdir -p "$INCLUDES/opt/zyvon/vendor"
+    cp "$PROMPTLI_KERNEL_DEB" "$INCLUDES/opt/zyvon/vendor/zyvon-kernel.deb"
     PROMPTLI_KERNEL_SHIPPED=1
     echo "[✓] Custom kernel bundled: $(basename "$PROMPTLI_KERNEL_DEB")"
 fi
 
-# ── OS identity: zyvun OS, not "Debian" ────────────────
+# ── OS identity: zyvon OS, not "Debian" ────────────────
 mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib/os-release"
 cat > "$INCLUDES/etc/os-release" << X
-PRETTY_NAME="zyvun OS ${VERSION} (${EDITION_NAME})"
-NAME="zyvun OS"
+PRETTY_NAME="zyvon OS ${VERSION} (${EDITION_NAME})"
+NAME="zyvon OS"
 VERSION_ID="${VERSION}"
 VERSION="${VERSION} (${EDITION_NAME})"
 VERSION_CODENAME=l1-433
-ID=zyvun
+ID=zyvon
 ID_LIKE=debian
 VARIANT="${EDITION_NAME}"
 VARIANT_ID=edition-${EDITION}
 HOME_URL="https://webnotes.work/os"
 SUPPORT_URL="https://webnotes.work/os"
 BUG_REPORT_URL="https://github.com/c4mandry/PromptLi_os/issues"
-LOGO=zyvun
+LOGO=zyvon
 ANSI_COLOR="38;2;187;154;247"
 X
 ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
 
 # ── Branding guard: Debian's base-files rewrites /etc/os-release back to
-# "Debian GNU/Linux 13" on every apt upgrade. Keep a pristine zyvun copy
+# "Debian GNU/Linux 13" on every apt upgrade. Keep a pristine zyvon copy
 # and restore it whenever the ID check fails (apt hook + boot-time oneshot).
-mkdir -p "$INCLUDES/etc/zyvun" "$INCLUDES/etc/apt/apt.conf.d" \
+mkdir -p "$INCLUDES/etc/zyvon" "$INCLUDES/etc/apt/apt.conf.d" \
          "$INCLUDES/usr/lib/systemd/system" "$INCLUDES/etc/systemd/system/multi-user.target.wants"
-cp "$INCLUDES/etc/os-release" "$INCLUDES/etc/zyvun/zyvun-os-release"
-cat > "$INCLUDES/usr/local/bin/zyvun-os-release-restore" << 'X'
+cp "$INCLUDES/etc/os-release" "$INCLUDES/etc/zyvon/zyvon-os-release"
+cat > "$INCLUDES/usr/local/bin/zyvon-os-release-restore" << 'X'
 #!/bin/sh
-# Re-assert zyvun branding if something replaced /etc/os-release
+# Re-assert zyvon branding if something replaced /etc/os-release
 # (Debian's base-files package does exactly that on apt upgrades).
 # Keeps any fast/norm mode marker the user has set.
-if grep -q '^ID=zyvun$' /etc/os-release 2>/dev/null; then
+if grep -q '^ID=zyvon$' /etc/os-release 2>/dev/null; then
     exit 0
 fi
 mode=""
 # Current marker location, plus the legacy promptli one for machines that
 # updated from a pre-rename release.
-[ -e /etc/zyvun/fast ] || [ -e /etc/promptli/fast ] && mode=" fast"
-[ -e /etc/zyvun/norm ] || [ -e /etc/promptli/norm ] && mode=" norm"
-cp /etc/zyvun/zyvun-os-release /etc/os-release
+[ -e /etc/zyvon/fast ] || [ -e /etc/promptli/fast ] && mode=" fast"
+[ -e /etc/zyvon/norm ] || [ -e /etc/promptli/norm ] && mode=" norm"
+cp /etc/zyvon/zyvon-os-release /etc/os-release
 if [ -n "$mode" ]; then
     sed -i -E "s/^(PRETTY_NAME|VERSION)=\"([^\"]*)\"/\1=\"\2${mode}\"/" /etc/os-release
 fi
 X
-chmod +x "$INCLUDES/usr/local/bin/zyvun-os-release-restore"
-cat > "$INCLUDES/etc/apt/apt.conf.d/99zyvun-os-release" << 'X'
-DPkg::Post-Invoke {"/usr/local/bin/zyvun-os-release-restore || true";};
+chmod +x "$INCLUDES/usr/local/bin/zyvon-os-release-restore"
+cat > "$INCLUDES/etc/apt/apt.conf.d/99zyvon-os-release" << 'X'
+DPkg::Post-Invoke {"/usr/local/bin/zyvon-os-release-restore || true";};
 X
-cat > "$INCLUDES/usr/lib/systemd/system/zyvun-os-release.service" << 'X'
+cat > "$INCLUDES/usr/lib/systemd/system/zyvon-os-release.service" << 'X'
 [Unit]
-Description=Restore zyvun OS branding in /etc/os-release
+Description=Restore zyvon OS branding in /etc/os-release
 After=local-fs.target
 Before=systemd-user-sessions.service getty.target
-ConditionPathExists=/etc/zyvun/zyvun-os-release
+ConditionPathExists=/etc/zyvon/zyvon-os-release
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/zyvun-os-release-restore
+ExecStart=/usr/local/bin/zyvon-os-release-restore
 
 [Install]
 WantedBy=multi-user.target
 X
-ln -sf /usr/lib/systemd/system/zyvun-os-release.service \
-       "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvun-os-release.service"
+ln -sf /usr/lib/systemd/system/zyvon-os-release.service \
+       "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-os-release.service"
 
 # ── Console login notice (MOTD + /etc/issue) ─────────────
 SHELL_NAME=$(basename "$DEFAULT_SHELL")
 mkdir -p "$INCLUDES/etc"
 cat > "$INCLUDES/etc/motd" << X
 
-  zyvun OS ${VERSION} (${EDITION_NAME}) - minimal server-focused Debian
+  zyvon OS ${VERSION} (${EDITION_NAME}) - minimal server-focused Debian
 
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx update
-  Installer:  zyvun-install   Shell:   ${SHELL_NAME}
-  Terminal:   zyvun-term     Docs:    https://webnotes.work/os
+  Installer:  zyvon-install   Shell:   ${SHELL_NAME}
+  Terminal:   zyvon-term     Docs:    https://webnotes.work/os
 
 X
-# Export the version for the Rust installer/updater (reads ZYVUN_VERSION).
+# Export the version for the Rust installer/updater (reads ZYVON_VERSION;
+# the legacy ZYVUN_VERSION / PROMPTLI_VERSION names are kept for tools
+# carried over by machines updating from pre-rename releases).
 mkdir -p "$INCLUDES/etc/profile.d"
-printf 'export ZYVUN_VERSION=%s\n' "$VERSION" > "$INCLUDES/etc/profile.d/zyvun-version.sh"
+printf 'export ZYVON_VERSION=%s\nexport ZYVUN_VERSION=%s\nexport PROMPTLI_VERSION=%s\n' "$VERSION" "$VERSION" "$VERSION" > "$INCLUDES/etc/profile.d/zyvon-version.sh"
 # Admin tools on the PATH for every shell (bash included in FAST mode),
 # Arch-style: /usr/sbin and friends are part of the normal user PATH.
-cat > "$INCLUDES/etc/profile.d/zyvun-path.sh" << 'X'
+cat > "$INCLUDES/etc/profile.d/zyvon-path.sh" << 'X'
 case ":$PATH:" in
     *:/usr/local/sbin:*) ;;
     *) PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;;
@@ -1031,13 +659,13 @@ cat > "$INCLUDES/etc/issue" << 'X'
 
 X
 
-# ── zyvun-v: every zyvun component and its version, one command ──
-cat > "$INCLUDES/usr/local/bin/zyvun-v" << 'X'
+# ── zyvon-v: every zyvon component and its version, one command ──
+cat > "$INCLUDES/usr/local/bin/zyvon-v" << 'X'
 #!/bin/sh
-# zyvun-v — show every zyvun OS component and its version.
+# zyvon-v — show every zyvon OS component and its version.
 . /etc/os-release 2>/dev/null
 
-printf 'zyvun OS %s\n' "${PRETTY_NAME:-unknown}"
+printf 'zyvon OS %s\n' "${PRETTY_NAME:-unknown}"
 printf '  OS       : %s (%s)\n' "${VERSION_ID:-unknown}" "${VARIANT:-unknown}"
 printf '  Codename : %s\n' "${VERSION_CODENAME:-unknown}"
 printf '  Kernel   : %s\n' "$(uname -r)"
@@ -1047,7 +675,7 @@ if command -v pacman >/dev/null 2>&1; then
 else
     printf '  pacman   : not installed\n'
 fi
-printf '  installer: zyvun-install %s\n' "${VERSION_ID:-unknown}"
+printf '  installer: zyvon-install %s\n' "${VERSION_ID:-unknown}"
 if command -v duxdm >/dev/null 2>&1; then
     DUX=$(duxdm --version 2>/dev/null | head -1)
     printf '  duxdm    : %s\n' "${DUX:-unknown}"
@@ -1062,20 +690,20 @@ else
     printf '  shell    : dash\n'
 fi
 X
-chmod +x "$INCLUDES/usr/local/bin/zyvun-v"
+chmod +x "$INCLUDES/usr/local/bin/zyvon-v"
 
 # ── Bootloader identity on installed systems ─────────────
 # A literal GRUB_DISTRIBUTOR (not Debian's os-release subshell) so
 # update-grub never produces a "Debian GNU/Linux" menu title, and a
 # patched 10_linux (see the customize hook) drops the " GNU/Linux"
 # suffix from menu entries: the installed menu reads
-# "zyvun OS, with Linux <version>".
+# "zyvon OS, with Linux <version>".
 mkdir -p "$INCLUDES/etc/default"
 cat > "$INCLUDES/etc/default/grub" << 'X'
-# zyvun OS GRUB defaults.
+# zyvon OS GRUB defaults.
 GRUB_DEFAULT=0
 GRUB_TIMEOUT=5
-GRUB_DISTRIBUTOR="zyvun OS"
+GRUB_DISTRIBUTOR="zyvon OS"
 GRUB_CMDLINE_LINUX_DEFAULT="quiet"
 GRUB_CMDLINE_LINUX=""
 X
@@ -1085,7 +713,7 @@ X
 # the kernel self-protection project (KSPP) recommendations plus BBR/zswap
 # tuning. See kernel/SECURITY-AUDIT.md.
 mkdir -p "$INCLUDES/etc/sysctl.d"
-cat > "$INCLUDES/etc/sysctl.d/90-zyvun.conf" << 'X'
+cat > "$INCLUDES/etc/sysctl.d/90-zyvon.conf" << 'X'
 # ── Kernel hardening ──
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
@@ -1116,10 +744,10 @@ X
 # ── Shells: zsh setup (editions 1/3), fish (edition 4), nothing (2) ──
 if [ "$EDITION" = 1 ] || [ "$EDITION" = 3 ]; then
 
-# ── fastfetch: custom zyvun logo + identity ───────────
+# ── fastfetch: custom zyvon logo + identity ───────────
 mkdir -p "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
-// zyvun OS fastfetch config — custom logo + clean output.
+// zyvon OS fastfetch config — custom logo + clean output.
 // Monochrome logo: pin color 1 to the terminal default and disable bold
 // (brightColor) — the art renders in plain foreground color. The logo width
 // is capped so the info block sits NEXT to it (horizontal) even on an
@@ -1156,14 +784,14 @@ cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 X
 cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/config.jsonc"
 
-# ── zsh: Robert's config (envaouros2026) + zyvun additions ──
+# ── zsh: Robert's config (envaouros2026) + zyvon additions ──
 # Oh My Zsh + agnoster (black & white override) + starship on real terminals;
 # the plain Linux console (TERM=linux) falls back to a clean ASCII prompt so
 # powerline glyphs never render as boxes at the physical login screen.
 mkdir -p "$INCLUDES/etc/zsh" "$INCLUDES/etc/skel"
 cat > "$INCLUDES/etc/zsh/zshrc" << 'X'
-# zyvun OS — zsh config from c4mandry/envaouros2026 (Oh My Zsh + agnoster
-# B&W + starship), with zyvun additions (sbin PATH, autostart, fzf/zoxide)
+# zyvon OS — zsh config from c4mandry/envaouros2026 (Oh My Zsh + agnoster
+# B&W + starship), with zyvon additions (sbin PATH, autostart, fzf/zoxide)
 # and a TERM=linux fallback prompt for the plain console.
 
 # --- PERFORMANCE OPTIMIZATIONS ---
@@ -1181,7 +809,7 @@ fi
 
 # --- PATH CONFIGURATION ---
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
-# zyvun: admin tools on the PATH (guarded against duplicates).
+# zyvon: admin tools on the PATH (guarded against duplicates).
 case ":$PATH:" in
     *:/usr/local/sbin:*) ;;
     *) export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;;
@@ -1258,19 +886,19 @@ alias reload="source ~/.zshrc"
 # --- SOURCE GLOBAL ALIASES LAST ---
 [ -f ~/.zsh_aliases ] && source ~/.zsh_aliases
 
-# --- zyvun autostart (sourced once per login shell) ---
-# Drop executable scripts in /etc/zyvun/autostart.d/ (system-wide) or
-# ~/.config/zyvun/autostart.d/ (user) — they run in zsh login shells.
+# --- zyvon autostart (sourced once per login shell) ---
+# Drop executable scripts in /etc/zyvon/autostart.d/ (system-wide) or
+# ~/.config/zyvon/autostart.d/ (user) — they run in zsh login shells.
 # (fastfetch runs from here; the envaouros2026 bare `fastfetch` call is
 # covered by this to avoid double-printing.)
 if [[ -o login && -z "$PROMPTLI_AUTOSTART_RAN" ]]; then
     export PROMPTLI_AUTOSTART_RAN=1
-    for f in /etc/zyvun/autostart.d/*(N.x) ~/.config/zyvun/autostart.d/*(N.x); do
+    for f in /etc/zyvon/autostart.d/*(N.x) ~/.config/zyvon/autostart.d/*(N.x); do
         source "$f"
     done
 fi
 
-# --- fzf + zoxide (zyvun extras) ---
+# --- fzf + zoxide (zyvon extras) ---
 if command -v zoxide >/dev/null 2>&1; then
     eval "$(zoxide init zsh)"
 fi
@@ -1352,8 +980,8 @@ elif [ "$EDITION" = 4 ]; then
 
 # Edition 4: fish config — plain, fast, with a console-friendly prompt.
 mkdir -p "$INCLUDES/etc/fish/conf.d" "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
-cat > "$INCLUDES/etc/fish/conf.d/zyvun.fish" << 'X'
-# zyvun OS (Fast edition) — fish config.
+cat > "$INCLUDES/etc/fish/conf.d/zyvon.fish" << 'X'
+# zyvon OS (Fast edition) — fish config.
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 function fish_prompt
     set -l last_status $status
@@ -1366,10 +994,10 @@ function fish_prompt
     echo -n '> '
 end
 
-# zyvun autostart on login shells (fastfetch prints the system info).
+# zyvon autostart on login shells (fastfetch prints the system info).
 if status is-login; and not set -q PROMPTLI_AUTOSTART_RAN
     set -gx PROMPTLI_AUTOSTART_RAN 1
-    for f in /etc/zyvun/autostart.d/*.sh
+    for f in /etc/zyvon/autostart.d/*.sh
         test -x $f; and sh $f
     end
 end
@@ -1380,7 +1008,7 @@ alias ll='ls -l'
 alias la='ls -la'
 alias reload='exec fish'
 X
-# Fastfetch with the zyvun logo (monochrome, terminal default color).
+# Fastfetch with the zyvon logo (monochrome, terminal default color).
 # The SAME canonical art as the zsh config — never alter the logo.
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 {
@@ -1399,12 +1027,12 @@ cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/
 fi
 
 
-# ── zyvun-term: plain-console enhancer ────────────────
+# ── zyvon-term: plain-console enhancer ────────────────
 # fbterm is NOT used anywhere: its keyboard input is broken on modern
-# kernels. zyvun-term switches the console to UTF-8 + a Unicode font.
-cat > "$INCLUDES/usr/local/bin/zyvun-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-term"
+# kernels. zyvon-term switches the console to UTF-8 + a Unicode font.
+cat > "$INCLUDES/usr/local/bin/zyvon-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-term"
 #!/bin/sh
-# zyvun OS — console enhancer: UTF-8 mode + a Unicode-capable font on the
+# zyvon OS — console enhancer: UTF-8 mode + a Unicode-capable font on the
 # plain Linux console, so the logo and Unicode render properly. fbterm is
 # deliberately NOT used: its keyboard input is broken on modern kernels.
 if [ "$(id -u)" != 0 ]; then
@@ -1420,16 +1048,16 @@ fi
 echo "Console: UTF-8 mode, Unicode font active."
 X
 
-# ── zyvun-kb: switch console keymap AFTER login ────────
+# ── zyvon-kb: switch console keymap AFTER login ────────
 # The password prompt always runs on the US/POSIX layout (predictable). This
 # switches the live console to a localized layout once you're in — so local
 # characters work without ever risking a scrambled password prompt.
-cat > "$INCLUDES/usr/local/bin/zyvun-kb" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvun-kb"
+cat > "$INCLUDES/usr/local/bin/zyvon-kb" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-kb"
 #!/bin/sh
-# zyvun OS — set the console keymap (after login).
-#   zyvun-kb et      → Estonian
-#   zyvun-kb us      → US (default, back to the login layout)
-#   zyvun-kb         → show current layout
+# zyvon OS — set the console keymap (after login).
+#   zyvon-kb et      → Estonian
+#   zyvon-kb us      → US (default, back to the login layout)
+#   zyvon-kb         → show current layout
 set -e
 if [ "$(id -u)" != 0 ]; then exec sudo -E "$0" "$@"; fi
 K="${1:-}"
@@ -1459,9 +1087,9 @@ echo "Console keymap → $K"
 X
 
 # ── Autostart config system ──────────────────────────────
-mkdir -p "$INCLUDES/etc/zyvun/autostart.d" "$INCLUDES/etc/skel/.config/zyvun/autostart.d"
-cat > "$INCLUDES/etc/zyvun/autostart.d/10-welcome.sh" << 'X'
-# zyvun autostart — runs in interactive login shells (zsh/fish).
+mkdir -p "$INCLUDES/etc/zyvon/autostart.d" "$INCLUDES/etc/skel/.config/zyvon/autostart.d"
+cat > "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh" << 'X'
+# zyvon autostart — runs in interactive login shells (zsh/fish).
 # POSIX syntax so it works both sourced from zsh and run via sh from fish.
 case "$-" in
     *i*) : ;;
@@ -1469,54 +1097,54 @@ case "$-" in
 esac
 command -v fastfetch >/dev/null 2>&1 && fastfetch
 X
-chmod +x "$INCLUDES/etc/zyvun/autostart.d/10-welcome.sh"
+chmod +x "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh"
 
 # Apply the user's chosen (post-login) keymap on the local console only,
-# if one was recorded by the installer at /etc/zyvun/keymap. The login
+# if one was recorded by the installer at /etc/zyvon/keymap. The login
 # console stays on US so the password prompt is always predictable.
-cat > "$INCLUDES/etc/zyvun/autostart.d/15-keymap.sh" << 'X'
+cat > "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh" << 'X'
 case "$-" in
     *i*) : ;;
     *) return 0 2>/dev/null || exit 0 ;;
 esac
-K=$(grep -m1 . /etc/zyvun/keymap 2>/dev/null || true)
+K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null || true)
 if [ -n "$K" ] && [ "$K" != us ]; then
-    tty | grep -q '^/dev/tty' && command -v zyvun-kb >/dev/null 2>&1 \
-        && sudo -n zyvun-kb "$K" >/dev/null 2>&1 || true
+    tty | grep -q '^/dev/tty' && command -v zyvon-kb >/dev/null 2>&1 \
+        && sudo -n zyvon-kb "$K" >/dev/null 2>&1 || true
 fi
 X
-chmod +x "$INCLUDES/etc/zyvun/autostart.d/15-keymap.sh"
+chmod +x "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh"
 
 # ── First-boot setup service ────────────────────────────────
-cat > "$INCLUDES/opt/zyvun/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvun/setup.sh"
+cat > "$INCLUDES/opt/zyvon/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvon/setup.sh"
 #!/bin/sh
-# zyvun first-boot setup: user, default shell, AUR tooling.
+# zyvon first-boot setup: user, default shell, AUR tooling.
 # Shell follows the edition: 2 -> dash, 4 -> fish, 1/3 -> zsh.
 SHELL_BIN=/usr/bin/zsh
 case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
     edition-2) SHELL_BIN=/bin/dash ;;
     edition-4) SHELL_BIN=/usr/bin/fish ;;
 esac
-if ! id zyvun >/dev/null 2>&1; then
-    useradd -m -s "$SHELL_BIN" -G sudo,netdev,video zyvun
-    echo "zyvun:zyvun" | chpasswd
+if ! id zyvon >/dev/null 2>&1; then
+    useradd -m -s "$SHELL_BIN" -G sudo,netdev,video zyvon
+    echo "zyvon:zyvon" | chpasswd
 fi
 # Always sync /etc/skel into the user + root homes (zshrc, ...)
 # in case the live overlay or a pre-existing home is missing them.
-cp -r /etc/skel/. /home/zyvun/ 2>/dev/null || true
-chown -R zyvun:zyvun /home/zyvun 2>/dev/null || true
+cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
+chown -R zyvon:zyvon /home/zyvon 2>/dev/null || true
 cp -f /etc/skel/.zshrc /root/.zshrc 2>/dev/null || true
 chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # A zsh history file with NUL bytes or megabyte-long lines (e.g. garbage
 # from a serial-console session) makes zsh print "corrupt history file" on
 # every shell start. Reset it defensively instead of leaving a broken state.
-ZH=/home/zyvun/.zsh_history
+ZH=/home/zyvon/.zsh_history
 if [ -f "$ZH" ] && [ -s "$ZH" ]; then
     if od -An -t x1 "$ZH" 2>/dev/null | grep -q ' 00' || awk 'length($0)>1048576{exit 1}' "$ZH"; then
         awk 'length($0)<=1048576' "$ZH" > "$ZH.tmp" 2>/dev/null
         tr -d '\000' < "$ZH.tmp" > "$ZH" 2>/dev/null
         rm -f "$ZH.tmp"
-        chown zyvun:zyvun "$ZH" 2>/dev/null || true
+        chown zyvon:zyvon "$ZH" 2>/dev/null || true
     fi
 fi
 # No extra Python deps are needed at first boot.
@@ -1532,8 +1160,8 @@ mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 # (vendor/mist/mist) so AUR tooling works even when the makedeb repo is
 # down; the repo install is only an upgrade path.
 if ! command -v mist >/dev/null 2>&1; then
-    if [ -f /opt/zyvun/vendor/mist/mist ]; then
-        cp -f /opt/zyvun/vendor/mist/mist /usr/local/bin/mist
+    if [ -f /opt/zyvon/vendor/mist/mist ]; then
+        cp -f /opt/zyvon/vendor/mist/mist /usr/local/bin/mist
         chmod +x /usr/local/bin/mist
     fi
 fi
@@ -1553,29 +1181,29 @@ if command -v mist >/dev/null 2>&1; then
 else
     echo "  [ok] AUR available via: pacman -S <aur-package> (makedeb)"
 fi
-systemctl disable zyvun-setup.service 2>/dev/null || true
+systemctl disable zyvon-setup.service 2>/dev/null || true
 X
 
 # Systemd service
 mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
-cat > "$INCLUDES/etc/systemd/system/zyvun-setup.service" << 'X'
+cat > "$INCLUDES/etc/systemd/system/zyvon-setup.service" << 'X'
 [Unit]
-Description=zyvun first boot setup
+Description=zyvon first boot setup
 After=network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/opt/zyvun/setup.sh
+ExecStart=/opt/zyvon/setup.sh
 [Install]
 WantedBy=multi-user.target
 X
-ln -sf /etc/systemd/system/zyvun-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvun-setup.service"
+ln -sf /etc/systemd/system/zyvon-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-setup.service"
 
 # Hostname + hosts (no live-config: we set both ourselves)
-echo "zyvun" > "$INCLUDES/etc/hostname"
+echo "zyvon" > "$INCLUDES/etc/hostname"
 cat > "$INCLUDES/etc/hosts" << 'X'
 127.0.0.1	localhost
-127.0.1.1	zyvun
+127.0.1.1	zyvon
 
 # The following lines are desirable for IPv6 capable hosts
 ::1		localhost ip6-localhost ip6-loopback
@@ -1585,9 +1213,9 @@ X
 
 # ── Hooks ───────────────────────────────────────────────
 mkdir -p config/hooks/normal
-cat > config/hooks/normal/9999-zyvun-customize.hook.chroot << 'HOOK'
+cat > config/hooks/normal/9999-zyvon-customize.hook.chroot << 'HOOK'
 #!/bin/bash
-echo "⚡ Customizing zyvun OS..."
+echo "⚡ Customizing zyvon OS..."
 
 # ── Console keymap: make console-setup own it ─────────────
 # On Debian, the *console* keymap is derived from /etc/default/keyboard via
@@ -1602,7 +1230,7 @@ echo "  [*] Setting console keymap (us at login, localized after login)..."
 mkdir -p /etc/default
 # The LOGIN console must be a predictable, dead-key-free layout (US/POSIX)
 # so the password prompt can never be scrambled by a half-applied regional
-# keymap. Users switch to their local layout after login via `zyvun-kb`.
+# keymap. Users switch to their local layout after login via `zyvon-kb`.
 # (A regional keymap at the login prompt is a classic "password should work
 # but comes back wrong" trap — e.g. AltGr dead keys and shifted symbols
 # landing differently than expected.)
@@ -1638,7 +1266,7 @@ fi
 # exists with the ALPM_DB_VERSION marker (9 for pacman 7.x).
 mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 [ -f /var/lib/pacman/local/ALPM_DB_VERSION ] || echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
-VENDOR_DEB=$(find /opt/zyvun/vendor/makedeb -name '*.deb' 2>/dev/null | head -1)
+VENDOR_DEB=$(find /opt/zyvon/vendor/makedeb -name '*.deb' 2>/dev/null | head -1)
 if [ -n "$VENDOR_DEB" ] && ! command -v makedeb >/dev/null 2>&1; then
     # --force-overwrite: Debian's makepkg (a pacman dep) also ships
     # /etc/makepkg.conf; makedeb's version is a compatible superset.
@@ -1648,7 +1276,7 @@ fi
 # The vendored .deb is a bullseye build whose makedeb-rs links
 # libapt-pkg.so.6.0 — trixie ships .7.0. Replace it with a binary built
 # from source against trixie's apt (vendor/makedeb/makedeb-rs).
-VENDOR_RS=/opt/zyvun/vendor/makedeb/makedeb-rs
+VENDOR_RS=/opt/zyvon/vendor/makedeb/makedeb-rs
 if [ -f "$VENDOR_RS" ] && [ -f /usr/share/makedeb/makedeb-rs ]; then
     cp -f "$VENDOR_RS" /usr/share/makedeb/makedeb-rs
     chmod +x /usr/share/makedeb/makedeb-rs
@@ -1657,8 +1285,8 @@ fi
 # Install the vendored mist binary (built from source against trixie's apt
 # so it links libapt-pkg.so.7.0). The repo install below is only an upgrade
 # path for when proget.makedeb.org is online.
-if ! command -v mist >/dev/null 2>&1 && [ -f /opt/zyvun/vendor/mist/mist ]; then
-    cp -f /opt/zyvun/vendor/mist/mist /usr/local/bin/mist
+if ! command -v mist >/dev/null 2>&1 && [ -f /opt/zyvon/vendor/mist/mist ]; then
+    cp -f /opt/zyvon/vendor/mist/mist /usr/local/bin/mist
     chmod +x /usr/local/bin/mist
     echo "  [✓] mist installed from vendored trixie build"
 fi
@@ -1692,7 +1320,7 @@ fi
 echo "  [*] Applying boot-speed + RAM tweaks..."
 # systemctl needs dbus, which doesn't exist inside a build chroot — masking
 # is just a symlink to /dev/null, so do that directly.
-# NOTE: apt-daily.timer / apt-daily-upgrade.timer are KEPT enabled — zyvun
+# NOTE: apt-daily.timer / apt-daily-upgrade.timer are KEPT enabled — zyvon
 # OS updates through apt, so background update checks are desired.
 for unit in systemd-networkd-wait-online.service \
             NetworkManager-wait-online.service \
@@ -1706,16 +1334,16 @@ for unit in systemd-networkd-wait-online.service \
 done
 # Raise systemd's default timeout (older/slow disks) and keep quiet boot.
 mkdir -p /etc/systemd/system.conf.d
-printf '[Manager]\nDefaultTimeoutStartSec=45s\nDefaultTimeoutStopSec=20s\n' > /etc/systemd/system.conf.d/zyvun.conf
+printf '[Manager]\nDefaultTimeoutStartSec=45s\nDefaultTimeoutStopSec=20s\n' > /etc/systemd/system.conf.d/zyvon.conf
 
 # Cap journald's RAM usage (live sessions run journald in tmpfs).
 mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvun.conf
+printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvon.conf
 
 # Keep all six virtual terminals (getty is ~3MB each, but users expect
 # Ctrl+Alt+F1..F6 to work — an earlier 2-getty experiment was reverted).
 mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvun.conf
+printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 
 # ── Networking: systemd-networkd + resolved (no NM/dbus bloat) ──
 echo "  [*] Enabling systemd-networkd + resolved..."
@@ -1770,7 +1398,7 @@ printf 'KEYMAP=us\nFONT=Uni2-Terminus16\n' > /etc/vconsole.conf
 # /etc/tmpfiles.d file with the SAME name shadows it entirely.
 mkdir -p /etc/tmpfiles.d
 cat > /etc/tmpfiles.d/debian.conf << 'TC'
-# zyvun: shadows Debian's debian.conf — keeps the console keymap instead
+# zyvon: shadows Debian's debian.conf — keeps the console keymap instead
 # of re-symlinking /etc/vconsole.conf to /etc/default/keyboard.
 L /run/shm - - - - /dev/shm
 d /run/sendsigs.omit.d 0755 root root -
@@ -1804,7 +1432,7 @@ ln -sf /lib/systemd/system/systemd-resolved.service /etc/systemd/system/multi-us
 ln -sf /lib/systemd/system/systemd-resolved.socket /etc/systemd/system/sockets.target.wants/systemd-resolved.socket
 
 # ── No display managers on a server distro ─────────────────
-# zyvun OS boots to a console TTY only; purge any display manager that
+# zyvon OS boots to a console TTY only; purge any display manager that
 # could sneak in through dependency chains (lightdm, gdm3, sddm, xdm).
 echo "  [*] Purging display managers..."
 DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq \
@@ -1830,7 +1458,7 @@ ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 # (before resolved/networkd come up) so tools that read resolv.conf
 # directly see the stub. libnss-resolve already handles most lookups.
 mkdir -p /etc/systemd/system/sysinit.target.wants
-cat > /etc/systemd/system/zyvun-resolvconf.service << 'SVC'
+cat > /etc/systemd/system/zyvon-resolvconf.service << 'SVC'
 [Unit]
 Description=Link /etc/resolv.conf to systemd-resolved stub
 DefaultDependencies=no
@@ -1845,11 +1473,11 @@ RemainAfterExit=yes
 [Install]
 WantedBy=sysinit.target
 SVC
-ln -sf /etc/systemd/system/zyvun-resolvconf.service /etc/systemd/system/sysinit.target.wants/zyvun-resolvconf.service
+ln -sf /etc/systemd/system/zyvon-resolvconf.service /etc/systemd/system/sysinit.target.wants/zyvon-resolvconf.service
 
 # ── NO autologin ──────────────────────────────────────────
 # live-config ships a systemd generator that auto-logs the live user in on
-# tty1-6. zyvun OS is a server distro — always ask for credentials.
+# tty1-6. zyvon OS is a server distro — always ask for credentials.
 echo "  [*] Removing live-config tty autologin generator..."
 rm -f /lib/systemd/system-generators/live-config-getty-generator
 
@@ -1864,11 +1492,11 @@ printf '[Service]\nEnvironment=TERM=linux\n' > /etc/systemd/system/serial-getty@
 # tty1 always logs in via the plain Linux console. fbterm's keyboard input
 # is broken on modern kernels (keystrokes scramble into wrong Unicode), so
 # it must never sit in front of the login prompt. The console runs in UTF-8
-# mode with a Unicode-capable font so the zyvun logo renders correctly.
+# mode with a Unicode-capable font so the zyvon logo renders correctly.
 echo "  [*] tty1 -> plain console (UTF-8, unicode font, cursor on)..."
-cat > /usr/local/bin/zyvun-getty << 'GTY'
+cat > /usr/local/bin/zyvon-getty << 'GTY'
 #!/bin/sh
-# zyvun tty1 launcher: plain agetty. A login prompt must ALWAYS work,
+# zyvon tty1 launcher: plain agetty. A login prompt must ALWAYS work,
 # so no fancy framebuffer terminal sits in front of it. (fbterm input is
 # broken on modern kernels — use the plain console instead.)
 TTY="${1:-tty1}"
@@ -1877,14 +1505,14 @@ TTY="${1:-tty1}"
 printf '\033[?25;12h' > "/dev/$TTY" 2>/dev/null || true
 exec /sbin/agetty --noclear --login-program /bin/login "$TTY" 115200 linux
 GTY
-chmod +x /usr/local/bin/zyvun-getty
+chmod +x /usr/local/bin/zyvon-getty
 # Legacy name from the promptli era (kept as a symlink for old scripts).
-ln -sf zyvun-getty /usr/local/bin/promptli-getty
+ln -sf zyvon-getty /usr/local/bin/promptli-getty
 mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat > /etc/systemd/system/getty@tty1.service.d/zyvun-getty.conf << 'DROP'
+cat > /etc/systemd/system/getty@tty1.service.d/zyvon-getty.conf << 'DROP'
 [Service]
 ExecStart=
-ExecStart=-/usr/local/bin/zyvun-getty %I
+ExecStart=-/usr/local/bin/zyvon-getty %I
 DROP
 
 # ── Console mouse (gpm) + cursor blink ──
@@ -1893,11 +1521,11 @@ DROP
 echo "  [*] Enabling console mouse (gpm) + cursor blink..."
 if command -v gpm >/dev/null 2>&1; then
     cat > /etc/default/gpm << 'GPMDEF'
-# zyvun OS: console mouse daemon, enabled on every VT.
+# zyvon OS: console mouse daemon, enabled on every VT.
 ENABLED=true
 GPMDEF
     cat > /etc/gpm.conf << 'GPMCONF'
-# zyvun OS console mouse. /dev/input/mice is built into the zyvun
+# zyvon OS console mouse. /dev/input/mice is built into the zyvon
 # kernel (CONFIG_INPUT_MOUSEDEV=y), so PS/2 and USB mice both work.
 device=/dev/input/mice
 type=autops2
@@ -1911,9 +1539,9 @@ else
 fi
 # fbcon cursor blink (soft cursor on the framebuffer console); the getty
 # wrapper also turns the cursor on per-VT.
-cat > /etc/systemd/system/zyvun-cursor.service << 'SVC'
+cat > /etc/systemd/system/zyvon-cursor.service << 'SVC'
 [Unit]
-Description=zyvun console cursor blink
+Description=zyvon console cursor blink
 After=systemd-vconsole-setup.service
 [Service]
 Type=oneshot
@@ -1921,76 +1549,82 @@ ExecStart=/bin/sh -c 'echo 1 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/nul
 [Install]
 WantedBy=multi-user.target
 SVC
-ln -sf /etc/systemd/system/zyvun-cursor.service \
-       /etc/systemd/system/multi-user.target.wants/zyvun-cursor.service
+ln -sf /etc/systemd/system/zyvon-cursor.service \
+       /etc/systemd/system/multi-user.target.wants/zyvon-cursor.service
 
 # ── Default user: created at build time (not first boot) ──
-echo "  [*] Creating default user 'zyvun'..."
-if ! id zyvun >/dev/null 2>&1; then
-    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video zyvun
-    echo 'zyvun:zyvun' | chpasswd
-    cp -r /etc/skel/. /home/zyvun/ 2>/dev/null || true
-    chown -R zyvun:zyvun /home/zyvun
+echo "  [*] Creating default user 'zyvon'..."
+if ! id zyvon >/dev/null 2>&1; then
+    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video zyvon
+    echo 'zyvon:zyvon' | chpasswd
+    cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
+    chown -R zyvon:zyvon /home/zyvon
 fi
 chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
 # ── Optional custom kernel (opt-in via PROMPTLI_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
 # Debian's linux-image so the ISO ships exactly one kernel.
-if [ -f /opt/zyvun/vendor/zyvun-kernel.deb ]; then
-    echo "  [*] Installing custom zyvun performance kernel..."
+if [ -f /opt/zyvon/vendor/zyvon-kernel.deb ]; then
+    echo "  [*] Installing custom zyvon performance kernel..."
     apt-mark manual initramfs-tools 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive dpkg -i /opt/zyvun/vendor/zyvun-kernel.deb \
+    DEBIAN_FRONTEND=noninteractive dpkg -i /opt/zyvon/vendor/zyvon-kernel.deb \
         || DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq 2>/dev/null || true
-    if ls /boot/vmlinuz-*-zyvun* >/dev/null 2>&1; then
-        echo "  [✓] Custom kernel installed: $(ls /boot/vmlinuz-*-zyvun* | head -1)"
-        # Drop every non-zyvun kernel image so the ISO ships exactly one.
-        DEBIAN_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -v 'zyvun' | grep -v '^linux-image-amd64$' || true)
+    if ls /boot/vmlinuz-*-zyvon* >/dev/null 2>&1; then
+        echo "  [✓] Custom kernel installed: $(ls /boot/vmlinuz-*-zyvon* | head -1)"
+        # Drop every non-zyvon kernel image so the ISO ships exactly one.
+        DEBIAN_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -v 'zyvon' | grep -v '^linux-image-amd64$' || true)
         DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq linux-image-amd64 $DEBIAN_KERNELS 2>/dev/null || true
         apt-get autoremove -y -qq 2>/dev/null || true
         apt-mark manual initramfs-tools 2>/dev/null || true
-        update-initramfs -c -k "$(ls /lib/modules | grep zyvun | head -1)" >/dev/null 2>&1 || true
+        update-initramfs -c -k "$(ls /lib/modules | grep zyvon | head -1)" >/dev/null 2>&1 || true
     else
         echo "  [!] Custom kernel did not install — keeping Debian's kernel"
     fi
-    rm -f /opt/zyvun/vendor/zyvun-kernel.deb
+    rm -f /opt/zyvon/vendor/zyvon-kernel.deb
 fi
 
 # ── Permissions ─────────────────────────────────────────
 echo "  [*] Fixing permissions..."
-chown -R root:root /opt/zyvun
-chmod +x /usr/local/bin/zyvun /usr/local/bin/locakhost
-chmod +x /usr/local/bin/pacman /usr/local/bin/zyvun-term
-chmod +x /usr/local/bin/zyvun-kb
-chmod +x /usr/local/bin/zyvun-fast /usr/local/bin/zyvun-norm
-chmod +x /opt/zyvun/setup.sh
+chown -R root:root /opt/zyvon
+chmod +x /usr/local/bin/zyvon /usr/local/bin/locakhost
+chmod +x /usr/local/bin/pacman /usr/local/bin/zyvon-term
+# Native AUR integration: makepkg shim, apt hooks that keep the libalpm
+# databases (local + zyvon-debian sync repo) in sync, the Debian makepkg
+# git.sh fix, pacman.conf repo entry — then build both databases now.
+/usr/local/bin/pacman --zyvon-selfheal >/dev/null 2>&1 || echo "  [!] pacman selfheal failed"
+/usr/local/bin/pacman --zyvon-alpm-repo >/dev/null 2>&1 || true
+[ -x /usr/local/bin/makepkg ] && echo "  [✓] AUR integration (makepkg shim, alpm db, zyvon-debian repo)"
+chmod +x /usr/local/bin/zyvon-kb
+chmod +x /usr/local/bin/zyvon-fast /usr/local/bin/zyvon-norm
+chmod +x /opt/zyvon/setup.sh
 
 # ── GRUB menu branding ──────────────────────────────────
 # 10_linux appends " GNU/Linux" to any distributor that doesn't already
 # end in it. Drop the suffix so installed systems show
-# "zyvun OS, with Linux <version>" instead of
-# "zyvun OS GNU/Linux, with ..." / Debian's default text.
+# "zyvon OS, with Linux <version>" instead of
+# "zyvon OS GNU/Linux, with ..." / Debian's default text.
 echo "  [*] Branding GRUB menu entries (10_linux)..."
 if [ -f /etc/grub.d/10_linux ]; then
     sed -i 's|OS="${GRUB_DISTRIBUTOR} GNU/Linux"|OS="${GRUB_DISTRIBUTOR}"|' /etc/grub.d/10_linux
-    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvun OS"|' /etc/default/grub 2>/dev/null || \
-        echo 'GRUB_DISTRIBUTOR="zyvun OS"' >> /etc/default/grub
+    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvon OS"|' /etc/default/grub 2>/dev/null || \
+        echo 'GRUB_DISTRIBUTOR="zyvon OS"' >> /etc/default/grub
 fi
 echo "✅ Done."
 HOOK
 
 # ── Edition-specific chroot config (appended with expansion) ──
-cat >> config/hooks/normal/9999-zyvun-customize.hook.chroot << EOF
+cat >> config/hooks/normal/9999-zyvon-customize.hook.chroot << EOF
 
 # The quoted part of this hook cannot see \$DEFAULT_SHELL — set the user/root
 # shell here from the expanded value (per edition).
 DEFAULT_SHELL="$DEFAULT_SHELL"
 grep -qx "\$DEFAULT_SHELL" /etc/shells || echo "\$DEFAULT_SHELL" >> /etc/shells
-usermod -s "\$DEFAULT_SHELL" zyvun 2>/dev/null || true
+usermod -s "\$DEFAULT_SHELL" zyvon 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
 # Edition 4 (Fast): fast boot profile — short systemd timeouts.
-# fish stays the shell; zyvun-fast is NOT pre-applied (it would replace
+# fish stays the shell; zyvon-fast is NOT pre-applied (it would replace
 # fish with bash). Nothing is masked: bluez ships in this edition and only
 # starts on demand anyway, so masking would break bluetooth for no boot gain.
 if [ "$EDITION" = 4 ]; then
@@ -2024,13 +1658,13 @@ if [ "$EDITION" = 2 ]; then
     echo "[✓] Edition 2 sshd enabled"
 fi
 EOF
-chmod +x config/hooks/normal/9999-zyvun-customize.hook.chroot
+chmod +x config/hooks/normal/9999-zyvon-customize.hook.chroot
 
 # ── Fix GRUB kernel path for non-Debian kernel names ────────
 # live-build computes the GRUB kernel path as
 #   DEFAULT_KERNEL="$(basename chroot/boot/vmlinuz-*${DEFAULT_FLAVOUR})"
 # with flavour "amd64". A custom kernel whose release does not end in
-# "-amd64" (e.g. 6.12.115-zyvun) leaves the glob LITERAL, producing
+# "-amd64" (e.g. 6.12.115-zyvon) leaves the glob LITERAL, producing
 #   linux /live/vmlinuz-*amd64
 # in /boot/grub/grub.cfg — GRUB does not expand globs, so UEFI boots fail with
 # "file ... not found" / "you need to boot the kernel first". BIOS (isolinux)
@@ -2039,7 +1673,7 @@ chmod +x config/hooks/normal/9999-zyvun-customize.hook.chroot
 # This binary hook runs AFTER the boot configs are generated (live-build order:
 # binary_grub_cfg -> binary_syslinux -> binary_hooks -> binary_iso) and
 # rewrites them to the real file names found in the ISO staging tree.
-cat > config/hooks/normal/9998-zyvun-bootcfg.binary << 'X'; chmod +x config/hooks/normal/9998-zyvun-bootcfg.binary
+cat > config/hooks/normal/9998-zyvon-bootcfg.binary << 'X'; chmod +x config/hooks/normal/9998-zyvon-bootcfg.binary
 #!/bin/sh
 # Runs with cwd = <build>/binary (live-build hook convention).
 set -e
@@ -2065,22 +1699,32 @@ echo ""
 echo "[*] Building ISO (this takes 10-20 minutes)..."
 echo ""
 
-# ── Legacy promptli-* command names (compat symlinks) ──────
-# zyvun OS renamed every promptli-* tool to zyvun-*. Machines that update
-# from a promptli release still have scripts, autostart entries and muscle
-# memory on the old names — keep them working as symlinks to the new ones.
-# Runs here (not earlier) so every zyvun-* tool already exists in INCLUDES.
+# ── Legacy command names (compat symlinks) ──────
+# zyvon OS renamed every promptli-* tool to zyvon-*. Machines that update
+# from a promptli or zyvun release still have scripts, autostart entries
+# and muscle memory on the old names — keep them working as symlinks.
+# Runs here (not earlier) so every zyvon-* tool already exists in INCLUDES.
 for pair in \
-    "zyvun-install:promptli-install" \
-    "zyvun-update:promptli-update" \
-    "zyvun-v:promptli-v" \
-    "zyvun-term:promptli-term" \
-    "zyvun-kb:promptli-kb" \
-    "zyvun-fast:promptli-fast" \
-    "zyvun-norm:promptli-norm" \
-    "zyvun-getty:promptli-getty" \
-    "zyvun-os-release-restore:promptli-os-release-restore" \
-    "zyvun:promptli"; do
+    "zyvon-install:promptli-install" \
+    "zyvon-update:promptli-update" \
+    "zyvon-v:promptli-v" \
+    "zyvon-term:promptli-term" \
+    "zyvon-kb:promptli-kb" \
+    "zyvon-fast:promptli-fast" \
+    "zyvon-norm:promptli-norm" \
+    "zyvon-getty:promptli-getty" \
+    "zyvon-os-release-restore:promptli-os-release-restore" \
+    "zyvon:promptli" \
+    "zyvon-install:zyvun-install" \
+    "zyvon-update:zyvun-update" \
+    "zyvon-v:zyvun-v" \
+    "zyvon-term:zyvun-term" \
+    "zyvon-kb:zyvun-kb" \
+    "zyvon-fast:zyvun-fast" \
+    "zyvon-norm:zyvun-norm" \
+    "zyvon-getty:zyvun-getty" \
+    "zyvon-os-release-restore:zyvun-os-release-restore" \
+    "zyvon:zyvun"; do
     new="${pair%%:*}"; old="${pair##*:}"
     [ -e "$INCLUDES/usr/local/bin/$new" ] || continue
     ln -sf "$new" "$INCLUDES/usr/local/bin/$old"
@@ -2099,33 +1743,42 @@ else
 fi
 
 # ── Update payload ──────────────────────────────────────
-# The self-updater (zyvun-update --apply) downloads this SMALL tarball
-# instead of the full ~1.2 GB ISO. It contains only the zyvun-owned paths
+# The self-updater (zyvon-update --apply) downloads this SMALL tarball
+# instead of the full ~1.2 GB ISO. It contains only the zyvon-owned paths
 # (config, /usr/local/bin scripts, makedeb/mist, oh-my-zsh, os-release) plus —
 # only when this release ships a kernel — /boot and /lib/modules. This turns
 # an 18-minute release update into seconds on normal connections.
-UPDATE_NAME="zyvun-update-${VERSION}-amd64.tar.zst"
+UPDATE_NAME="zyvon-update-${VERSION}-amd64.tar.zst"
 UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
 # the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
-UPDATE_PATHS="opt/zyvun etc/zyvun/autostart.d \
-  etc/profile.d/zyvun-version.sh etc/profile.d/zyvun-path.sh etc/os-release \
-  etc/zyvun/zyvun-os-release etc/apt/apt.conf.d/99zyvun-os-release \
+UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d \
+  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
+  etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
-  usr/local/bin/pacman usr/local/bin/zyvun usr/local/bin/zyvun-term \
+  usr/local/bin/pacman usr/local/bin/zyvon usr/local/bin/zyvon-term \
+  usr/local/bin/zyvon-kb usr/local/bin/zyvon-fast usr/local/bin/zyvon-norm \
+  usr/local/bin/zyvon-install usr/local/bin/zyvon-update usr/local/bin/zyvon-getty \
+  usr/local/bin/zyvon-v usr/local/bin/zyvon-os-release-restore \
+  usr/local/bin/zyvun usr/local/bin/zyvun-term \
   usr/local/bin/zyvun-kb usr/local/bin/zyvun-fast usr/local/bin/zyvun-norm \
   usr/local/bin/zyvun-install usr/local/bin/zyvun-update usr/local/bin/zyvun-getty \
   usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
-  usr/lib/systemd/system/zyvun-os-release.service \
-  etc/systemd/system/multi-user.target.wants/zyvun-os-release.service \
+  usr/lib/systemd/system/zyvon-os-release.service \
+  etc/systemd/system/multi-user.target.wants/zyvon-os-release.service \
   usr/local/bin/promptli usr/local/bin/promptli-term \
   usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
   usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
   usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
   usr/local/bin/mist usr/local/bin/pkx \
   usr/share/makedeb/makedeb-rs"
+# AUR integration files: shipped when present (the wrapper also recreates
+# them on its first root run, so an older payload never leaves them stale).
+for _opt in usr/local/bin/makepkg etc/apt/apt.conf.d/99zyvon-alpm usr/share/makepkg/source/git.sh; do
+    [ -e "$BUILD_DIR/chroot/$_opt" ] && UPDATE_PATHS="$UPDATE_PATHS $_opt"
+done
 case "$EDITION" in
     1|3)
         UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/zsh \
@@ -2138,7 +1791,7 @@ esac
 # Kernel paths only ship in the payload when the bundled kernel ACTUALLY
 # changed vs the last published release (compared via the served manifest's
 # kernel_release). Unchanged kernels keep the payload tiny — a release that
-# only touches the zyvun layer updates in seconds. When the comparison
+# only touches the zyvon layer updates in seconds. When the comparison
 # is inconclusive (no previous manifest / no field), ship the kernel paths
 # — never shrink the payload on a guess.
 KERNEL_IN_PAYLOAD="$PROMPTLI_KERNEL_SHIPPED"
@@ -2146,7 +1799,7 @@ KERNEL_RELEASE=""
 if [ "$PROMPTLI_KERNEL_SHIPPED" = 1 ]; then
     # The bundled kernel deb keeps its historical release name (7.3.5-promptli.2) —
     # match either the old or the new LOCALVERSION.
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E 'zyvun|promptli' | head -1 || true)
+    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E 'zyvon|promptli' | head -1 || true)
     # Compare against the same edition's previous manifest: machines on
     # edition 2/3/4 update from latest-2.json / latest-3.json / latest-4.json,
     # so the kernel-in-payload decision must use that edition's own history.
@@ -2167,7 +1820,7 @@ if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
     UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
 fi
 # One-shot GRUB rebrand hook, shipped ONLY in the update payload.
-# Existing machines run an older zyvun-update binary that only
+# Existing machines run an older zyvon-update binary that only
 # regenerates grub.cfg when the kernel changes — but it ALWAYS rebuilds
 # the initramfs, and mkinitramfs executes /etc/initramfs-tools/hooks/*.
 # This hook therefore rebrands the installed GRUB menu on the FIRST
@@ -2176,13 +1829,13 @@ fi
 mkdir -p "$BUILD_DIR/chroot/etc/initramfs-tools/hooks"
 cat > "$BUILD_DIR/chroot/etc/initramfs-tools/hooks/zz-grub-rebrand" << 'X'
 #!/bin/sh
-# One-shot: set GRUB_DISTRIBUTOR=zyvun OS, drop the " GNU/Linux"
+# One-shot: set GRUB_DISTRIBUTOR=zyvon OS, drop the " GNU/Linux"
 # suffix 10_linux appends, regenerate grub.cfg, then remove this hook.
 GRUBF=/etc/default/grub
 if grep -q '^GRUB_DISTRIBUTOR=' "$GRUBF" 2>/dev/null; then
-    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvun OS"|' "$GRUBF"
+    sed -i -E 's|^GRUB_DISTRIBUTOR=.*|GRUB_DISTRIBUTOR="zyvon OS"|' "$GRUBF"
 else
-    echo 'GRUB_DISTRIBUTOR="zyvun OS"' >> "$GRUBF"
+    echo 'GRUB_DISTRIBUTOR="zyvon OS"' >> "$GRUBF"
 fi
 if [ -f /etc/grub.d/10_linux ]; then
     sed -i 's|OS="${GRUB_DISTRIBUTOR} GNU/Linux"|OS="${GRUB_DISTRIBUTOR}"|' /etc/grub.d/10_linux
@@ -2197,20 +1850,31 @@ if [ -d "$BUILD_DIR/chroot" ]; then
     # Belt-and-braces: every legacy promptli-* symlink must exist before the
     # tar below (a missing one would abort the payload — a shipped bug once).
     for pair in \
-        "zyvun-install:promptli-install" \
-        "zyvun-update:promptli-update" \
-        "zyvun-v:promptli-v" \
-        "zyvun-term:promptli-term" \
-        "zyvun-kb:promptli-kb" \
-        "zyvun-fast:promptli-fast" \
-        "zyvun-norm:promptli-norm" \
-        "zyvun-getty:promptli-getty" \
-        "zyvun-os-release-restore:promptli-os-release-restore" \
-        "zyvun:promptli"; do
-        new="${pair%%:*}"; old="${pair##*:}"
-        [ -e "$BUILD_DIR/chroot/usr/local/bin/$new" ] || continue
-        ln -sf "$new" "$BUILD_DIR/chroot/usr/local/bin/$old"
-    done
+        "zyvon-install:promptli-install" \
+        "zyvon-update:promptli-update" \
+        "zyvon-v:promptli-v" \
+        "zyvon-term:promptli-term" \
+        "zyvon-kb:promptli-kb" \
+        "zyvon-fast:promptli-fast" \
+        "zyvon-norm:promptli-norm" \
+        "zyvon-getty:promptli-getty" \
+        "zyvon-os-release-restore:promptli-os-release-restore" \
+        "zyvon:promptli" \
+        "zyvon-install:zyvun-install" \
+        "zyvon-update:zyvun-update" \
+        "zyvon-v:zyvun-v" \
+        "zyvon-term:zyvun-term" \
+        "zyvon-kb:zyvun-kb" \
+        "zyvon-fast:zyvun-fast" \
+        "zyvon-norm:zyvun-norm" \
+        "zyvon-getty:zyvun-getty" \
+        "zyvon-os-release-restore:zyvun-os-release-restore" \
+        "zyvon:zyvun"; do
+        _new="${pair%%:*}"; _old="${pair##*:}"
+        [ -e "$BUILD_DIR/chroot/usr/local/bin/$_new" ] || continue
+        ln -sf "$_new" "$BUILD_DIR/chroot/usr/local/bin/$_old"
+done
+
     echo "[*] Building update payload $UPDATE_NAME ..."
     # shellcheck disable=SC2086
     tar --zstd -cf "$UPDATE_PATH" -C "$BUILD_DIR/chroot" $UPDATE_PATHS
@@ -2225,12 +1889,16 @@ fi
 # matches the freshly built ISO + update payload (sha256 + size recomputed).
 ISO_PATH="$OUTPUT_DIR/$ISO_NAME.iso"
 if [ -f "$ISO_PATH" ]; then
+    case "$EDITION" in
+        1|4) KERNEL_NOTE="Kernel ${KERNEL_RELEASE:-7.x} (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU" ;;
+        *)   KERNEL_NOTE="Debian 13 stable kernel (${KERNEL_RELEASE:-linux-image-amd64}) with the full driver set" ;;
+    esac
     ISO_SHA=$(sha256sum "$ISO_PATH" | cut -d' ' -f1)
     ISO_SIZE=$(stat -c %s "$ISO_PATH")
     ISO_DATE=$(date -u +%Y-%m-%d)
     cat > "$OUTPUT_DIR/latest.json" << JSON
 {
-  "name": "zyvun OS",
+  "name": "zyvon OS",
   "version": "${VERSION}",
   "codename": "L1-433",
   "base": "Debian 13 (trixie)",
@@ -2249,30 +1917,25 @@ if [ -f "$ISO_PATH" ]; then
   "edition": ${EDITION},
   "edition_name": "${EDITION_NAME}",
   "release_notes": [
-    "pkx 0.2.0 — pacman-style flags: -S/-i install, -Sy/-iy refresh+install, -Syu/-iyu full update, -Ss/-Qs/-Si/-Qi/-R/-Rns/-Qm/-U/-V (--help lists everything)",
-    "pkx is now FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
-    "zyvun-v — one command that prints every zyvun component and its version (OS, edition, kernel, pkx, pacman, installer, duxdm, shell)",
-    "os-release branding guard: Debian's base-files can no longer silently rebrand the system — an apt hook + boot service restore the zyvun identity (fastfetch always shows zyvun OS)",
-    "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x Fast (fish + fast boot)",
-    "Installer --ssh flag: ends up with a reachable box (enabled by default on the Server edition)",
-    "Bare-minimum core, always installed: initramfs-tools + busybox, kmod, e2fsprogs, pciutils/usbutils, firmware-linux-free, and Intel/AMD CPU microcode",
-    "TINY updates between kernel releases: the payload skips /boot + /lib/modules when the kernel hasn't changed",
-    "FAST UPDATES: zyvun-update downloads a small update payload (tar.zst) instead of the full ISO",
-    "Kernel 7.3.5 at -march=x86-64 (baseline): runs on EVERY 64-bit x86 CPU",
-    "AUR installs retry git clones 3x with backoff — survives AUR rate-limiting (HTTP 429)",
-    "Minimal, bloat-free base — no window manager, no desktop environment",
-    "pacman works: Debian packages via apt, AUR packages built with makedeb; yay/paru work natively",
-    "Plain Linux console with a Unicode font (zyvun-term enhances it)",
-    "Custom fastfetch identity with the zyvun OS logo",
-    "Rust TUI installer (zyvun-install); updates via pkx update / pacman -Syu",
-    "zyvun-fast / zyvun-norm — stripped server build vs full build (fastfetch shows the mode)",
-    "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)",
-    "Fast, quiet boot with low idle RAM (capped journald)",
-    "locakHost local web server"
+    "NATIVE AUR: pacman -S <pkg> resolves the whole AUR dependency tree (AUR RPC + .SRCINFO, split packages, provides), builds every AUR dependency first, and installs each result as a real .deb",
+    "Arch dependencies map to Debian packages automatically — runtime libraries AND the -dev headers needed to compile (gtk3, openssl, python-*, perl-*, sonames, …), plus Arch's implicit base-devel toolchain",
+    "Converted packages carry real Depends (dpkg-shlibdeps), Provides/Conflicts/Replaces, valid Debian names/versions, conffiles, and maintainer scripts that run the Arch install functions and pacman hook equivalents (sysusers, tmpfiles, systemd, icon/mime/desktop caches)",
+    "yay, paru and makepkg -si work unmodified: a libalpm local database mirrors dpkg, a zyvon-debian sync repo exposes every Debian package to AUR helpers, and a makepkg shim installs build headers",
+    "AUR upgrades for real: pacman -Syu / pkx -Syu compare installed vs AUR versions and rebuild only outdated packages (pacman -Sua, -Qua; --devel for -git packages)",
+    "Fixed Debian 13's makepkg git source bug (git clone ---mirror) — every -git AUR package failed before",
+    "Go and Rust AUR packages build: Go fetches the toolchain a module needs, Rust uses rustup when no toolchain is installed; Python packages install where Debian's python3 finds them",
+    "pacman -Ss / -Si search and show Debian AND the AUR; pkx 0.7.0 routes Arch names (python-foo, gtk3, …) through the same resolver",
+    "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
+    "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
+    "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
+    "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; kernel files only ship when the kernel changed",
+    "$KERNEL_NOTE",
+    "Minimal, bloat-free base — no window manager, no desktop environment; Rust TUI installer (zyvon-install)",
+    "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)"
   ],
   "default_credentials": {
-    "user": "zyvun",
-    "password": "zyvun"
+    "user": "zyvon",
+    "password": "zyvon"
   }
 }
 JSON
@@ -2297,7 +1960,7 @@ chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DI
 
 echo ""
 echo "================================================"
-echo "  ✅ zyvun OS built successfully!"
+echo "  ✅ zyvon OS built successfully!"
 echo "  📀 $OUTPUT_DIR/$ISO_NAME.iso"
 echo "  📏 $(du -h "$OUTPUT_DIR/$ISO_NAME.iso" | cut -f1)"
 echo "================================================"

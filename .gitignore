@@ -1,4 +1,4 @@
-# promptLi OS — gitignore
+# zyvon OS — gitignore
 
 # Extracted Debian DVD (3.7 GB)
 uzip/
@@ -10,9 +10,15 @@ zyvun-os/build/output/
 # ISO + release artifacts (large / generated at build time)
 output/
 
-# Compiled Rust installer binary (build from zyvun-installer/)
-zyvun-install
-zyvun-installer/target/
+# Compiled Rust binaries (build from zyvon-installer/ and pkx/; releases
+# carry the binaries — they never go into git)
+zyvon-install
+promptli-install
+zyvon-installer/target/
+pkx/target
+
+# local screenshots / scratch
+/s1.png
 
 # Python
 __pycache__/
@@ -23,4 +29,3 @@ __pycache__/
 .DS_Store
 # pytest cache
 .pytest_cache/
-pkx/target

@@ -1,7 +1,7 @@
-//! pkx — the one fast package installer for zyvun OS.
+//! pkx — the one fast package installer for zyvon OS.
 //!
 //! One command for everything: Debian packages (apt), AUR packages
-//! (built with makedeb through the zyvun pacman wrapper, which is what
+//! (built with makepkg into native .debs by the zyvon pacman wrapper, which is what
 //! makes `yay`/`paru` work natively too), and — as a last resort — the
 //! prebuilt Chaotic-AUR repo. Search covers Debian + AUR in parallel, then
 //! falls back to Chaotic-AUR and the other Debian suites on
@@ -20,21 +20,22 @@
 
 use std::env;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::process::{exit, Command, Stdio};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const AUR_PKGS: &str = "/var/lib/zyvun/aur-pkgs";
+const AUR_PKGS: &str = "/var/lib/zyvon/aur-pkgs";
 /// Legacy location from pre-rename releases (still read, merged).
 const AUR_PKGS_LEGACY: &str = "/var/lib/promptli/aur-pkgs";
 
 fn usage() {
     println!(
-        "pkx {VERSION} — one fast package installer for zyvun OS\n\
+        "pkx {VERSION} — one fast package installer for zyvon OS\n\
 \n\
 Everything installs through one command, tried in this order:\n\
   1. apt       Debian packages (main + whatever suites are enabled)\n\
-  2. pacman    AUR packages, built with makedeb (yay/paru work natively too)\n\
+  2. pacman    AUR packages + their AUR deps, built with makepkg (yay/paru work too)\n\
   3. deb-get   third-party Debian packages (GitHub releases, vendor repos;\n\
                deb-get itself is installed on the fly when needed)\n\
   4. yay       prebuilt Chaotic-AUR packages (converted to .deb on install)\n\
@@ -45,7 +46,7 @@ Pacman-style flags (single dash, combinable):\n\
   -S, -i <pkg...>        install (steps 1→4 above)\n\
   -Sy, -iy <pkg...>      refresh the package lists, then install\n\
   -Syu, -iyu, -yu        full update: refresh lists, upgrade packages,\n\
-                         rebuild AUR packages (+ install <pkg...> if given)\n\
+                         upgrade outdated AUR packages (+ install <pkg...>)\n\
   -y                     refresh the package lists only\n\
   -u, -Su                upgrade installed packages (no list refresh)\n\
   -Ss, -s <query>        search: apt + AUR in parallel; when both miss:\n\
@@ -70,7 +71,7 @@ Examples:\n\
                             doesn't have it\n\
   pkx search \"video editor\"   searches everything, in the order above\n\
   pkx -Syu                  full system update (same as apt upgrade +\n\
-                            pacman -Syu, plus AUR rebuilds)\n\
+                            pacman -Syu, plus AUR upgrades)\n\
   pkx -Qs zsh               which installed packages mention zsh\n\
   pkx -Qi bash              everything dpkg knows about bash\n\
   pkx -Rns zoom             remove zoom, its config, and now-unused deps\n\
@@ -122,6 +123,144 @@ unsafe extern "C" {
 const SIGPIPE: i32 = 13;
 const SIG_DFL: usize = 0;
 
+fn is_root() -> bool {
+    unsafe { libc_geteuid() == 0 }
+}
+
+/// Re-exec the whole command under sudo once, at entry, instead of letting
+/// every backend spawn its own sudo (which prompts repeatedly and loses
+/// environment/exit-code fidelity).
+fn reexec_root() -> ! {
+    let exe = env::current_exe().unwrap_or_else(|_| "pkx".into());
+    let args: Vec<String> = env::args().skip(1).collect();
+    let err = Command::new("sudo").arg("-E").arg(&exe).args(&args).exec();
+    eprintln!("pkx: root is required and sudo failed: {err}");
+    eprintln!("pkx: log in as root or add your user to the sudo group");
+    exit(1);
+}
+
+fn root_for(op: &str) {
+    let needs_root = matches!(
+        op,
+        "install" | "install-refresh" | "full-update" | "refresh" | "upgrade"
+            | "remove" | "purge" | "clean" | "local-install"
+    );
+    if needs_root && !is_root() {
+        reexec_root();
+    }
+}
+
+/// Search every PATH entry without executing the binary.
+fn find_in_path(bin: &str) -> bool {
+    if bin.is_empty() || bin.contains('/') {
+        return false;
+    }
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// apt-get with the flags that make non-interactive installs survivable:
+/// wait for a busy dpkg lock, keep existing conffiles, no prompts.
+fn apt(argv: &[&str]) -> i32 {
+    let mut args: Vec<&str> = vec![
+        "-o",
+        "DPkg::Lock::Timeout=300",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        "-y",
+    ];
+    args.extend_from_slice(argv);
+    match Command::new("apt-get")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("APT_LISTCHANGES_FRONTEND", "none")
+        .args(&args)
+        .status()
+    {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("pkx: failed to run apt-get: {e}");
+            -1
+        }
+    }
+}
+
+fn apt_update() -> i32 {
+    apt(&["update"])
+}
+
+/// Install the tools a backend needs. Returns false when apt could not
+/// provide one of them; the caller then reports a precise backend error.
+fn ensure_tools(tools: &[(&str, &str)]) -> bool {
+    let mut missing: Vec<&str> = Vec::new();
+    for (bin, pkg) in tools {
+        if !find_in_path(bin) {
+            missing.push(pkg);
+        }
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        return true;
+    }
+    println!("[prep] installing {}", missing.join(" "));
+    let mut args = vec!["install"];
+    args.extend(missing.iter().copied());
+    apt(&args) == 0
+}
+
+/// Repair an interrupted dpkg run and make sure apt actually has lists.
+/// Without this, a half-configured package makes every later install fail
+/// and an empty /var/lib/apt/lists makes every package look like "not in
+/// Debian", wrongly sending everything to the AUR.
+fn preflight() {
+    let broken = Command::new("dpkg")
+        .arg("--audit")
+        .output()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false);
+    if broken {
+        println!("[prep] repairing an interrupted dpkg state…");
+        let _ = run(&["dpkg", "--configure", "-a"], false);
+        let _ = apt(&["install", "-f"]);
+    }
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut has_lists = false;
+    if let Ok(rd) = std::fs::read_dir("/var/lib/apt/lists") {
+        for entry in rd.filter_map(Result::ok) {
+            if entry.file_name().to_string_lossy().contains("Packages") {
+                has_lists = true;
+                if let Ok(md) = entry.metadata() {
+                    if let Ok(modified) = md.modified() {
+                        newest = Some(match newest {
+                            Some(prev) if prev > modified => prev,
+                            _ => modified,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Stale lists make a package look absent from Debian, which used to
+    // send installs down the AUR path for no reason. Refresh after a week.
+    let stale = newest
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .map(|age| age.as_secs() > 7 * 24 * 60 * 60)
+        .unwrap_or(true);
+    if !has_lists || stale {
+        println!("[prep] apt lists are missing or stale — refreshing…");
+        let _ = apt_update();
+    }
+}
+
 /// Run a command and capture stdout (UTF-8 lossy). (status, stdout)
 fn capture(argv: &[&str]) -> (i32, String) {
     match Command::new(argv[0]).args(&argv[1..]).output() {
@@ -136,9 +275,9 @@ fn capture(argv: &[&str]) -> (i32, String) {
     }
 }
 
-/// Is the AUR backend available? Only the zyvun pacman wrapper counts —
+/// Is the AUR backend available? Only the zyvon pacman wrapper counts —
 /// a real Arch pacman on a Debian base would fail with empty repositories
-/// (its -V banner names the zyvun OS wrapper; the wrapper also lives at
+/// (its -V banner names the zyvon OS wrapper; the wrapper also lives at
 /// /usr/local/bin, ahead of the real /usr/bin/pacman on PATH).
 fn aur_backend() -> Option<String> {
     let candidates = ["/usr/local/bin/pacman", "pacman"];
@@ -147,7 +286,10 @@ fn aur_backend() -> Option<String> {
             continue;
         };
         let banner = String::from_utf8_lossy(&out.stdout);
-        if banner.contains("zyvun OS wrapper") || banner.contains("promptLi OS wrapper") {
+        if banner.contains("zyvon OS wrapper")
+            || banner.contains("zyvun OS wrapper")
+            || banner.contains("promptLi OS wrapper")
+        {
             return Some(c.to_string());
         }
     }
@@ -165,13 +307,20 @@ fn pkg_in_apt(pkg: &str) -> bool {
 }
 
 fn pkg_installed(pkg: &str) -> bool {
-    Command::new("dpkg")
-        .args(["-s", pkg])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    if pkg.is_empty() || pkg.contains('/') {
+        return false;
+    }
+    if let Ok(out) = Command::new("dpkg-query")
+        .args(["-W", "-f=${Status}", pkg])
+        .output()
+    {
+        if String::from_utf8_lossy(&out.stdout).contains("install ok installed") {
+            return true;
+        }
+    }
+    // Helpers ship as <name>-bin (yay-bin provides yay); a runnable binary
+    // means the user already has what they asked for.
+    find_in_path(pkg)
 }
 
 fn aur_installed() -> Vec<String> {
@@ -292,15 +441,27 @@ fn json_fields(json: &str, names: &[&str]) -> Vec<Vec<String>> {
 }
 
 fn cmd_search(args: &[String]) {
-    if args.is_empty() {
+    let is_flag = |a: &str| a.len() > 1 && a.starts_with('-');
+    let apt_flags: Vec<String> = args.iter().filter(|a| is_flag(a)).cloned().collect();
+    let terms: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !is_flag(a))
+        .collect();
+    if terms.is_empty() {
         eprintln!("pkx: search needs a query");
         exit(2);
     }
-    let q = args.join(" ");
+    let q = terms.join(" ");
     // apt and AUR in parallel — two threads, whichever finishes first prints first.
-    let q_apt = q.clone();
+    let apt_argv: Vec<String> = vec!["apt-cache".to_string(), "search".to_string()]
+        .into_iter()
+        .chain(apt_flags.iter().cloned())
+        .chain([q.clone()])
+        .collect();
     let apt_handle = std::thread::spawn(move || {
-        let (_, out) = capture(&["apt-cache", "search", "--names-only", &q_apt]);
+        let argv: Vec<&str> = apt_argv.iter().map(String::as_str).collect();
+        let (_, out) = capture(&argv);
         out
     });
     let q_aur = q.clone();
@@ -397,98 +558,147 @@ fn cmd_install(args: &[String]) {
 }
 
 /// Install, optionally refreshing the package lists first (`pkx -Sy pkg`).
+/// apt-get install flags pkx understands well enough to forward.
+const APT_INSTALL_FLAGS: [&str; 18] = [
+    "--no-install-recommends",
+    "--install-recommends",
+    "--no-install-suggests",
+    "--install-suggests",
+    "--no-upgrade",
+    "--only-upgrade",
+    "--reinstall",
+    "--allow-downgrades",
+    "--download-only",
+    "--mark-auto",
+    "--fix-broken",
+    "-f",
+    "--dry-run",
+    "--simulate",
+    "-s",
+    "-q",
+    "-qq",
+    "--quiet",
+];
+
 fn cmd_install_flags(args: &[String], refresh: bool) {
-    if args.is_empty() {
+    // Flags (single-dash or --long) go to the backends; everything else is
+    // a package name. apt receives only flags it understands, the pacman
+    // wrapper receives everything (it ignores what it doesn't need).
+    let is_flag = |a: &str| a.len() > 1 && a.starts_with('-');
+    let flags: Vec<&str> = args.iter().map(String::as_str).filter(|a| is_flag(a)).collect();
+    let apt_flags: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| APT_INSTALL_FLAGS.contains(a))
+        .collect();
+    let pkgs: Vec<&String> = args.iter().filter(|a| !is_flag(a)).collect();
+    if pkgs.is_empty() {
         eprintln!("pkx: install needs at least one package name");
         exit(2);
     }
-    if refresh && run(&["apt-get", "update"], true) != 0 {
-        eprintln!("pkx: apt update failed");
-        exit(1);
+    preflight();
+    if refresh && apt_update() != 0 {
+        eprintln!("pkx: apt update failed — continuing with the existing lists");
     }
     let mut failed = false;
-    for pkg in args {
+    for pkg in pkgs {
         if pkg_installed(pkg) {
             println!("[ok] {pkg} is already installed");
             continue;
         }
+        let mut ok = false;
+
+        // 1. apt (Debian repositories).
         if pkg_in_apt(pkg) {
             println!("[apt] installing {pkg}…");
-            if run(&["apt-get", "install", "-y", pkg], true) != 0 {
-                eprintln!("pkx: apt failed to install {pkg}");
-                failed = true;
+            let mut argv: Vec<&str> = vec!["install"];
+            argv.extend(&apt_flags);
+            argv.push(pkg);
+            if apt(&argv) == 0 && pkg_installed(pkg) {
+                ok = true;
+            } else {
+                eprintln!("pkx: apt could not install {pkg} — trying other sources");
             }
-        } else {
-            // Not in Debian. Order: AUR (build), then Chaotic-AUR
-            // (prebuilt) as the last resort. When the AUR RPC is
-            // unreachable, fall back to a direct build attempt — a
-            // transient network failure must not change behavior.
-            match aur_exists(pkg) {
-                Some(true) | None => {
-                    if let Some(pacman_bin) = aur_backend() {
-                        // Not in Debian: build from the AUR through the
-                        // zyvun pacman wrapper (makedeb). It already
-                        // handles retries, dep mapping, non-root builds
-                        // and the install verification.
-                        println!(
-                            "[AUR] {pkg} is not in the Debian repos — building via pacman/makedeb…"
-                        );
-                        if run(&[&pacman_bin, "-S", "--noconfirm", pkg], true) != 0 {
-                            eprintln!("pkx: AUR build failed for {pkg}");
-                            failed = true;
-                        }
-                    } else {
-                        eprintln!(
-                            "pkx: '{pkg}' not found in Debian and no AUR backend \
-(zyvun pacman wrapper) is installed"
-                        );
-                        failed = true;
+        }
+
+        // 2. The pacman wrapper: Arch names mapped to Debian (python-foo →
+        //    python3-foo, gtk3 → libgtk-3-0t64, …), else the AUR — built with
+        //    makepkg together with its whole AUR dependency tree. pkx keeps
+        //    the Chaotic-AUR step for itself (after deb-get), so the wrapper
+        //    is told to skip it.
+        if !ok {
+            if let Some(pacman_bin) = aur_backend() {
+                if ensure_tools(&[
+                    ("git", "git"),
+                    ("makepkg", "pacman-package-manager"),
+                    ("fakeroot", "fakeroot"),
+                    ("gcc", "build-essential"),
+                    ("curl", "curl"),
+                ]) {
+                    println!("[AUR] installing {pkg}…");
+                    let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
+                    argv.extend(&flags);
+                    argv.push(pkg);
+                    // SAFETY: single-threaded at this point; only this
+                    // process's environment is changed, for the child.
+                    unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
+                    let rc = run(&argv, true);
+                    unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
+                    if rc == 0 {
+                        ok = true;
+                    } else if aur_exists(pkg) == Some(true) {
+                        eprintln!("pkx: AUR build failed for {pkg}");
                     }
                 }
-                Some(false) => {
-                    // 3. deb-get: third-party Debian packages (GitHub
-                    //    releases, vendor repos).
-                    let manifest = debget_manifest();
-                    let in_debget = manifest
-                        .as_deref()
-                        .map(|m| debget_exists(pkg, m))
-                        .unwrap_or(false);
-                    if in_debget {
-                        println!(
-                            "[deb-get] {pkg} is not in Debian or the AUR — \
-installing the third-party Debian package…"
-                        );
-                        if !debget_install(pkg) {
-                            eprintln!("pkx: deb-get install failed for {pkg}");
-                            failed = true;
-                        }
-                    } else {
-                        // 4. yay: the prebuilt Chaotic-AUR repo (last
-                        //    resort).
-                        let hit = chaotic_index()
-                            .as_deref()
-                            .and_then(|html| chaotic_file(pkg, html));
-                        match hit {
-                            Some(file) => {
-                                println!(
-                                    "[chaotic-aur] {pkg} is not in Debian, the AUR or \
-deb-get — installing the prebuilt package…"
-                                );
-                                if !chaotic_install(pkg, &file) {
-                                    eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
-                                    failed = true;
-                                }
-                            }
-                            None => {
-                                eprintln!(
-                                    "pkx: '{pkg}' not found anywhere (apt, AUR, deb-get, Chaotic-AUR)"
-                                );
-                                failed = true;
-                            }
-                        }
-                    }
+            } else {
+                eprintln!("pkx: no AUR backend (zyvon pacman wrapper) is installed");
+            }
+        }
+
+        // 3. deb-get (third-party Debian packages).
+        if !ok {
+            let manifest = debget_manifest();
+            let in_debget = manifest
+                .as_deref()
+                .map(|m| debget_exists(pkg, m))
+                .unwrap_or(false);
+            if in_debget {
+                println!("[deb-get] installing {pkg}…");
+                if ensure_tools(&[("curl", "curl"), ("jq", "jq")])
+                    && debget_install(pkg)
+                    && pkg_installed(pkg)
+                {
+                    ok = true;
+                } else {
+                    eprintln!("pkx: deb-get failed for {pkg}");
                 }
             }
+        }
+
+        // 4. Chaotic-AUR (prebuilt Arch packages, converted to .deb).
+        if !ok {
+            let hit = chaotic_index()
+                .as_deref()
+                .and_then(|html| chaotic_file(pkg, html));
+            if let Some(file) = hit {
+                println!("[chaotic-aur] installing prebuilt {pkg}…");
+                if ensure_tools(&[
+                    ("curl", "curl"),
+                    ("bsdtar", "libarchive-tools"),
+                    ("zstd", "zstd"),
+                ]) && chaotic_install(pkg, &file)
+                    && pkg_installed(pkg)
+                {
+                    ok = true;
+                } else {
+                    eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
+                }
+            }
+        }
+
+        if !ok {
+            eprintln!("pkx: could not install '{pkg}' (apt, AUR, deb-get, Chaotic-AUR)");
+            failed = true;
         }
     }
     if failed {
@@ -501,14 +711,15 @@ fn cmd_remove(args: &[String]) {
         eprintln!("pkx: remove needs at least one package name");
         exit(2);
     }
-    let mut argv: Vec<&str> = vec!["apt-get", "remove", "-y"];
+    let mut argv: Vec<&str> = vec!["remove"];
     argv.extend(args.iter().map(String::as_str));
-    exit(run(&argv, true));
+    exit(apt(&argv));
 }
 
 /// `pkx -y` — refresh the package lists only.
 fn cmd_refresh(_args: &[String]) {
-    if run(&["apt-get", "update"], true) != 0 {
+    preflight();
+    if apt_update() != 0 {
         eprintln!("pkx: apt update failed");
         exit(1);
     }
@@ -517,54 +728,81 @@ fn cmd_refresh(_args: &[String]) {
 
 /// `pkx -u` — upgrade installed packages (no list refresh).
 fn cmd_upgrade(_args: &[String]) {
-    if run(&["apt-get", "upgrade", "-y"], true) != 0 {
+    preflight();
+    if apt(&["upgrade"]) != 0 {
         eprintln!("pkx: apt upgrade failed");
         exit(1);
     }
+    let _ = apt(&["install", "-f"]);
     rebuild_aur();
 }
 
-/// `pkx -Syu [pkg...]` — refresh lists, upgrade everything, refresh AUR
-/// builds, then install any extra packages that were asked for.
+/// `pkx -Syu [pkg...]` — refresh lists, upgrade everything, apply the OS
+/// release layer, refresh AUR builds, then install any extra packages.
 fn cmd_update(args: &[String]) {
-    if run(&["apt-get", "update"], true) != 0 {
+    preflight();
+    let mut rc = 0;
+    if apt_update() != 0 {
         eprintln!("pkx: apt update failed");
-        exit(1);
+        rc = 1;
     }
-    if run(&["apt-get", "upgrade", "-y"], true) != 0 {
+    if apt(&["upgrade"]) != 0 {
         eprintln!("pkx: apt upgrade failed");
-        exit(1);
+        rc = 1;
+    }
+    let _ = apt(&["install", "-f"]);
+    for updater in ["zyvon-update", "promptli-update"] {
+        if find_in_path(updater) {
+            println!("[zyvon] applying the OS release layer…");
+            if run(&[updater, "--apply"], true) != 0 {
+                eprintln!("pkx: OS release layer failed (packages are still updated)");
+            }
+            break;
+        }
     }
     if !args.is_empty() {
         cmd_install(args);
     }
     rebuild_aur();
+    if rc != 0 {
+        exit(rc);
+    }
 }
 
-/// Rebuild AUR-installed packages so they track upstream versions.
+/// Upgrade the AUR packages that have a newer version in the AUR (the
+/// wrapper compares installed vs AUR versions; -git packages need --devel).
 fn rebuild_aur() {
     let pkgs = aur_installed();
     if pkgs.is_empty() {
         println!("[ok] system is up to date (no AUR packages installed)");
         return;
     }
-    println!("[AUR] refreshing {} package(s)…", pkgs.len());
-    if let Some(pacman_bin) = aur_backend() {
-        for pkg in &pkgs {
-            println!("[AUR] rebuilding {pkg}…");
-            let _ = run(&[&pacman_bin, "-S", "--noconfirm", pkg], true);
-        }
+    let Some(pacman_bin) = aur_backend() else {
+        eprintln!(
+            "pkx: {} AUR package(s) recorded but no AUR backend is installed",
+            pkgs.len()
+        );
+        return;
+    };
+    println!("[AUR] checking {} package(s) for updates…", pkgs.len());
+    let mut argv: Vec<&str> = vec![&pacman_bin, "-Sua", "--noconfirm"];
+    if env::args().any(|a| a == "--devel") {
+        argv.push("--devel");
     }
-    println!("[ok] update complete");
+    if run(&argv, true) != 0 {
+        eprintln!("pkx: some AUR packages could not be upgraded (the installed versions are kept)");
+    } else {
+        println!("[ok] update complete");
+    }
 }
 
 fn cmd_clean(_args: &[String]) {
     println!("Removing unneeded packages and cached archives…");
-    if run(&["apt-get", "autoremove", "-y"], true) != 0 {
+    if apt(&["autoremove"]) != 0 {
         eprintln!("pkx: autoremove failed");
         exit(1);
     }
-    if run(&["apt-get", "clean"], true) != 0 {
+    if apt(&["clean"]) != 0 {
         eprintln!("pkx: apt clean failed");
         exit(1);
     }
@@ -693,13 +931,14 @@ fn cmd_remove_purge(args: &[String]) {
         eprintln!("pkx: remove needs at least one package name");
         exit(2);
     }
-    let mut argv: Vec<&str> = vec!["apt-get", "remove", "--purge", "-y"];
+    let mut argv: Vec<&str> = vec!["purge"];
     argv.extend(args.iter().map(String::as_str));
-    if run(&argv, true) != 0 {
+    let rc = apt(&argv);
+    let _ = apt(&["autoremove"]);
+    if rc != 0 {
         eprintln!("pkx: remove failed");
         exit(1);
     }
-    let _ = run(&["apt-get", "autoremove", "-y"], true);
 }
 
 /// `pkx -U <file>` — install a local package file.
@@ -713,17 +952,27 @@ fn cmd_local_install(args: &[String]) {
         eprintln!("pkx: no such file: {file}");
         exit(2);
     }
-    let st = if file.ends_with(".pkg.tar.zst") || file.ends_with(".pkg.tar.xz") {
+    let lower = file.to_lowercase();
+    let is_arch = lower.ends_with(".pkg.tar.zst")
+        || lower.ends_with(".pkg.tar.xz")
+        || lower.ends_with(".pkg.tar");
+    let st = if is_arch {
         match aur_backend() {
             Some(pacman_bin) => run(&[&pacman_bin, "-U", "--noconfirm", file], true),
             None => {
-                eprintln!("pkx: no pacman backend installed for AUR packages");
+                eprintln!("pkx: no pacman backend installed for Arch packages");
                 1
             }
         }
     } else {
-        // .deb or anything apt understands.
-        run(&["apt-get", "install", "-y", file], true)
+        // .deb (or anything apt understands). Prefix a bare filename with
+        // ./ so apt treats it as a path, not a package name.
+        let arg = if file.contains('/') {
+            file.clone()
+        } else {
+            format!("./{file}")
+        };
+        apt(&["install", &arg])
     };
     exit(st);
 }
@@ -820,7 +1069,17 @@ fn chaotic_file(pkg: &str, html: &str) -> Option<String> {
             break;
         };
         let fname = &rest[..j];
-        if fname.ends_with(".pkg.tar.zst") || fname.ends_with(".pkg.tar.xz") {
+        // Require a version digit right after "<pkg>-", so requesting
+        // "yay" can never match "yay-bin-…" or "yay-git-…".
+        let tail = fname
+            .strip_prefix(&format!("{pkg}-"))
+            .unwrap_or("");
+        let versioned = tail
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
+        if versioned && (fname.ends_with(".pkg.tar.zst") || fname.ends_with(".pkg.tar.xz")) {
             return Some(fname.to_string());
         }
         from = i + 1 + j + 1;
@@ -886,7 +1145,7 @@ fn aur_exists(pkg: &str) -> Option<bool> {
 /// Record a package as AUR-side (Chaotic-AUR counts) so `pkx -Qm` and
 /// the AUR refresh in `pkx update` see it.
 fn record_aur(pkg: &str) {
-    if let Err(e) = std::fs::create_dir_all("/var/lib/zyvun") {
+    if let Err(e) = std::fs::create_dir_all("/var/lib/zyvon") {
         eprintln!("pkx: {e}");
         return;
     }
@@ -908,7 +1167,7 @@ fn record_aur(pkg: &str) {
 }
 
 /// Install a prebuilt Chaotic-AUR package: download the .pkg.tar.zst from
-/// the CDN and hand it to the zyvun pacman wrapper (`-U` converts the
+/// the CDN and hand it to the zyvon pacman wrapper (`-U` converts the
 /// Arch package to a .deb on the fly — the same bridge yay uses).
 fn chaotic_install(pkg: &str, file: &str) -> bool {
     let Some(pacman_bin) = aur_backend() else {
@@ -916,17 +1175,24 @@ fn chaotic_install(pkg: &str, file: &str) -> bool {
         return false;
     };
     let url = format!("https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/{file}");
-    let dest = format!("/tmp/{file}");
+    let dest = format!("/var/tmp/{file}");
     println!("[chaotic-aur] downloading {file}…");
-    let ok = run(
-        &["curl", "-sfL", "--max-time", "300", "-o", &dest, &url],
-        true,
-    ) == 0 && run(&[&pacman_bin, "-U", "--noconfirm", &dest], true) == 0;
+    let mut downloaded = false;
+    for _ in 0..3 {
+        if run(&["curl", "-sfL", "--retry", "2", "--max-time", "600", "-o", &dest, &url], true) == 0 {
+            downloaded = true;
+            break;
+        }
+        eprintln!("pkx: Chaotic-AUR download failed — retrying");
+    }
+    let installed = downloaded
+        && run(&[&pacman_bin, "-U", "--noconfirm", &dest], true) == 0
+        && pkg_installed(pkg);
     let _ = std::fs::remove_file(&dest);
-    if ok {
+    if installed {
         record_aur(pkg);
     }
-    ok
+    installed
 }
 
 /// deb-get's package manifest (one package name per line, `#` = disabled).
@@ -985,14 +1251,7 @@ fn debget_exists(pkg: &str, manifest: &str) -> bool {
 /// first from its GitHub release (a small all-arch .deb, installed with
 /// apt so its dependencies resolve), then run `deb-get install <pkg>`.
 fn debget_install(pkg: &str) -> bool {
-    let have_debget = Command::new("deb-get")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !have_debget {
+    if !find_in_path("deb-get") {
         println!("[deb-get] bootstrapping deb-get (third-party .deb installer)…");
         let (st, out) = capture(&[
             "curl",
@@ -1002,23 +1261,38 @@ fn debget_install(pkg: &str) -> bool {
             "https://api.github.com/repos/wimpysworld/deb-get/releases/latest",
         ]);
         if st != 0 || out.is_empty() {
-            eprintln!("pkx: could not reach the deb-get release page");
+            eprintln!("pkx: could not reach the deb-get release page (network?)");
             return false;
         }
         let f = json_fields(&out, &["browser_download_url"]);
-        let Some(url) = f[0].iter().find(|u| u.ends_with("_all.deb")) else {
-            eprintln!("pkx: no deb-get .deb in the latest release");
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
+        let url = f[0]
+            .iter()
+            .find(|u| u.ends_with("_all.deb") || u.ends_with(&format!("_{arch}.deb")));
+        let Some(url) = url else {
+            eprintln!("pkx: no deb-get .deb asset in the latest release");
             return false;
         };
-        let dest = "/tmp/deb-get.deb";
-        if run(&["curl", "-sfL", "--max-time", "120", "-o", dest, url], true) != 0
-            || run(&["apt-get", "install", "-y", dest], true) != 0
-        {
+        let dest = "/var/tmp/deb-get.deb";
+        let mut ok = false;
+        for _ in 0..3 {
+            if run(&["curl", "-sfL", "--retry", "2", "--max-time", "180", "-o", dest, url], true) == 0 {
+                ok = true;
+                break;
+            }
+            eprintln!("pkx: deb-get download failed — retrying");
+        }
+        if !ok || apt(&["install", dest]) != 0 || !find_in_path("deb-get") {
             let _ = std::fs::remove_file(dest);
+            eprintln!("pkx: could not install deb-get itself");
             return false;
         }
         let _ = std::fs::remove_file(dest);
     }
+
+    // deb-get refreshes its own manifest on demand; a failed refresh must
+    // not prevent an install that may still be cached.
+    let _ = run(&["deb-get", "update"], true);
     println!("[deb-get] installing {pkg}…");
     run(&["deb-get", "install", pkg], true) == 0
 }
@@ -1028,16 +1302,16 @@ fn classify(cmd: &str) -> &'static str {
     match cmd {
         "-S" | "-i" | "install" | "i" | "add" => "install",
         "-Sy" | "-iy" => "install-refresh",
-        "-Syu" | "-iyu" | "-yu" | "update" | "upgrade" | "up" => "full-update",
+        "-Syu" | "-iyu" | "-yu" | "up" | "full-upgrade" | "dist-upgrade" => "full-update",
         "-y" | "refresh" => "refresh",
-        "-u" | "-Su" => "upgrade",
+        "-u" | "-Su" | "upgrade" => "upgrade",
         "-Ss" | "-s" | "search" | "find" => "search",
         "-Qs" | "-ls" => "search-installed",
         "-Si" | "info" | "show" | "in" => "info",
         "-Qi" | "-li" => "info-installed",
         "-R" | "-r" | "remove" | "rm" | "del" => "remove",
         "-Rns" | "-rns" | "purge" => "purge",
-        "-Q" | "-l" | "list" | "ls" => "list",
+        "-Q" | "-l" | "installed" => "list",
         "-Qm" | "-lm" => "list-aur",
         "-U" => "local-install",
         "-V" | "-v" | "--version" | "version" => "version",
@@ -1045,6 +1319,68 @@ fn classify(cmd: &str) -> &'static str {
         "clean" | "autoremove" => "clean",
         _ => "unknown",
     }
+}
+
+/// apt-family verbs pkx doesn't special-case run straight through, so any
+/// apt/apt-get/apt-cache/apt-mark command works exactly like before:
+/// `pkx update`, `pkx autopurge`, `pkx policy`, `pkx hold pkg`, …
+fn apt_passthrough(args: &[String]) -> Option<i32> {
+    enum Tool { AptGet, AptCache, Apt, AptMark }
+    let verb = args.first()?.as_str();
+    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let (tool, mut argv): (Tool, Vec<&str>) = match verb {
+        "update" => (Tool::AptGet, vec!["update"]),
+        "full-upgrade" | "dist-upgrade" => (Tool::AptGet, vec!["dist-upgrade"]),
+        "check" => (Tool::AptGet, vec!["check"]),
+        "download" => (Tool::AptGet, vec!["download"]),
+        "source" => (Tool::AptGet, vec!["source"]),
+        "build-dep" => (Tool::AptGet, vec!["build-dep"]),
+        "changelog" => (Tool::AptGet, vec!["changelog"]),
+        "satisfy" | "satisfies" => (Tool::AptGet, vec!["satisfies"]),
+        "autoclean" => (Tool::AptGet, vec!["autoclean"]),
+        "autopurge" => (Tool::AptGet, vec!["autopurge"]),
+        "reinstall" => (Tool::AptGet, vec!["install", "--reinstall"]),
+        "dselect-upgrade" => (Tool::AptGet, vec!["dselect-upgrade"]),
+        "showpkg" | "depends" | "rdepends" | "madison" | "pkgnames" | "dump"
+        | "dumpavail" | "stats" | "unmet" | "dotty" | "xvcg" | "showsrc" => {
+            (Tool::AptCache, vec![verb])
+        }
+        "policy" | "list" | "edit-sources" => (Tool::Apt, vec![verb]),
+        "hold" | "unhold" | "auto" | "manual" | "markauto" | "unmarkauto"
+        | "showauto" | "showmanual" | "showholds" | "minimize-manual" => {
+            (Tool::AptMark, vec![verb])
+        }
+        _ => return None,
+    };
+    argv.extend(rest.iter().copied());
+    let mutating = matches!(
+        verb,
+        "full-upgrade" | "dist-upgrade" | "build-dep" | "satisfy" | "satisfies"
+            | "autopurge" | "reinstall" | "dselect-upgrade" | "hold" | "unhold"
+            | "auto" | "manual" | "markauto" | "unmarkauto"
+    );
+    if mutating && !is_root() {
+        reexec_root();
+    }
+    let code = match tool {
+        Tool::AptGet => apt(&argv),
+        Tool::AptCache => {
+            let mut full = vec!["apt-cache"];
+            full.extend(argv);
+            run(&full, false)
+        }
+        Tool::Apt => {
+            let mut full = vec!["apt"];
+            full.extend(argv);
+            run(&full, false)
+        }
+        Tool::AptMark => {
+            let mut full = vec!["apt-mark"];
+            full.extend(argv);
+            run(&full, true)
+        }
+    };
+    Some(code)
 }
 
 fn main() {
@@ -1061,7 +1397,9 @@ fn main() {
         return;
     }
     let (cmd, rest) = (args[0].as_str(), &args[1..]);
-    match classify(cmd) {
+    let op = classify(cmd);
+    root_for(op);
+    match op {
         "install" => cmd_install(rest),
         "install-refresh" => cmd_install_flags(rest, true),
         "full-update" => cmd_update(rest),
@@ -1080,6 +1418,9 @@ fn main() {
         "help" => usage(),
         "clean" => cmd_clean(rest),
         _ => {
+            if let Some(code) = apt_passthrough(&args) {
+                exit(code);
+            }
             eprintln!("pkx: unknown command '{cmd}'");
             usage();
             exit(2);

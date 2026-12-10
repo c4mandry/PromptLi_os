@@ -71,10 +71,10 @@ fn group_services(group: &str) -> &'static [&'static str] {
 
 /// Fresh installs are NORM mode: drop the marker file and append ` norm`
 /// (inside the quotes) to PRETTY_NAME/VERSION in /etc/os-release so
-/// fastfetch shows "zyvun OS X.Y.Z (L1-433) norm". zyvun-fast swaps
-/// this for ` fast` (and removes the marker); zyvun-norm restores it.
+/// fastfetch shows "zyvon OS X.Y.Z (L1-433) norm". zyvon-fast swaps
+/// this for ` fast` (and removes the marker); zyvon-norm restores it.
 fn mark_norm_mode(root: &Path) {
-    let marker = root.join("etc/zyvun/norm");
+    let marker = root.join("etc/zyvon/norm");
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -123,7 +123,7 @@ pub fn run_install(
     opts: &InstallOptions,
     mut progress: impl FnMut(&str),
 ) -> io::Result<InstallState> {
-    let target_dir = Path::new("/mnt/zyvun-target");
+    let target_dir = Path::new("/mnt/zyvon-target");
 
     progress("Partitioning disk");
     let disk = crate::disk::discover_disks(1024 * 1024 * 1024)?
@@ -220,7 +220,7 @@ pub fn run_install(
             let _ = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open("/tmp/zyvun-install.log")
+                .open("/tmp/zyvon-install.log")
                 .and_then(|mut f| {
                     use std::io::Write;
                     writeln!(f, "warning: enrollment failed: {e}")
@@ -237,7 +237,7 @@ pub fn run_install(
     };
 
     // Write state into the TARGET (so it lands on the installed system).
-    let state_path = target_dir.join("etc/zyvun/install.json");
+    let state_path = target_dir.join("etc/zyvon/install.json");
     if let Some(parent) = state_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -296,16 +296,16 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     }
     // The LOGIN console stays on US/POSIX (predictable, dead-key-free) so the
     // password prompt can never be scrambled by a regional layout. The user's
-    // chosen layout is applied AFTER login (see zyvun-kb), so a mismatch
+    // chosen layout is applied AFTER login (see zyvon-kb), so a mismatch
     // can't lock them out at the password prompt.
     std::fs::write(
         &vconsole,
         "KEYMAP=us\nFONT=Uni2-Terminus16\n",
     )?;
     // Record the user's chosen layout as the post-login default.
-    std::fs::create_dir_all(root.join("etc/zyvun"))?;
+    std::fs::create_dir_all(root.join("etc/zyvon"))?;
     std::fs::write(
-        root.join("etc/zyvun/keymap"),
+        root.join("etc/zyvon/keymap"),
         format!("{keymap}\n"),
     )?;
     let keyboard = "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"us\"\nXKBVARIANT=\"\"\nXKBOPTIONS=\"\"\n".to_string();
@@ -328,7 +328,7 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     std::fs::create_dir_all(root.join("etc/tmpfiles.d"))?;
     std::fs::write(
         root.join("etc/tmpfiles.d/debian.conf"),
-        "# zyvun: shadows Debian's debian.conf — keeps the console keymap\n\
+        "# zyvon: shadows Debian's debian.conf — keeps the console keymap\n\
              # instead of re-symlinking /etc/vconsole.conf to default/keyboard.\n\
              L /run/shm - - - - /dev/shm\n\
              d /run/sendsigs.omit.d 0755 root root -\n\
@@ -351,7 +351,7 @@ fn write_timezone(root: &Path, tz: &str) -> io::Result<()> {
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("/tmp/zyvun-install.log")
+            .open("/tmp/zyvon-install.log")
             .and_then(|mut f| {
                 use std::io::Write;
                 writeln!(f, "warning: unknown timezone {tz} - keeping UTC")
@@ -394,7 +394,7 @@ fn enable_sshd(root: &Path) {
     );
 }
 
-/// Enable the serial console on the installed system — zyvun OS is a
+/// Enable the serial console on the installed system — zyvon OS is a
 /// server distro, so ttyS0 (IPMI/headless/VPS consoles) should work out of
 /// the box, alongside the regular VGA tty.
 fn enable_serial_console(root: &Path) -> io::Result<()> {
@@ -435,9 +435,9 @@ fn enable_serial_console(root: &Path) -> io::Result<()> {
         "GRUB_SERIAL_COMMAND",
         "serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1",
     );
-    // Branding: the menu title must say zyvun OS, never a Debian-era
+    // Branding: the menu title must say zyvon OS, never a Debian-era
     // default left over from an older live medium's /etc/default/grub.
-    ensure(&mut content, "GRUB_DISTRIBUTOR", "zyvun OS");
+    ensure(&mut content, "GRUB_DISTRIBUTOR", "zyvon OS");
 
     std::fs::write(&grub_defaults, content)?;
     Ok(())
@@ -478,9 +478,13 @@ fn create_user(
     root_password: &str,
 ) -> io::Result<()> {
     // Use chroot + useradd + chpasswd. The shell follows the edition.
+    // A fresh zyvon install must not inherit leftover legacy users
+    // (promptli / zyvun) from an older live image.
     let shell = edition_shell();
     let mut script = format!(
-        "useradd -m -s {shell} -G sudo,netdev,video {u} 2>/dev/null || true; \
+        "[ \"$u\" != promptli ] && userdel -r promptli 2>/dev/null || true; \
+         [ \"$u\" != zyvun ] && userdel -r zyvun 2>/dev/null || true; \
+         useradd -m -s {shell} -G sudo,netdev,video {u} 2>/dev/null || true; \
          echo '{u}:{p}' | chpasswd",
         u = username,
         p = password
@@ -518,10 +522,10 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
             // firmware with empty NVRAM can still find the loader.
             let script = "if [ -d /sys/firmware/efi ]; then \
                 grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-                --bootloader-id=zyvun --force-extra-removable --recheck; \
+                --bootloader-id=zyvon --force-extra-removable --recheck; \
               else \
                 grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-                --bootloader-id=zyvun --removable --recheck; \
+                --bootloader-id=zyvon --removable --recheck; \
               fi && update-grub";
             run("chroot", &[root.to_str().unwrap_or(""), "/bin/sh", "-c", script])
         }
@@ -557,7 +561,7 @@ fn physical_disk(part: &str) -> String {
 }
 
 fn install_updater_files(root: &Path) -> io::Result<()> {
-    // zyvun OS updates through the Debian package managers: `apt upgrade`
+    // zyvon OS updates through the Debian package managers: `apt upgrade`
     // and `pacman -Syu` (which the pacman wrapper maps to apt). We do NOT ship
     // a separate ISO-download updater — instead we make sure the standard apt
     // update timers are in place so the system self-updates like any Debian.

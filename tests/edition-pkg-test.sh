@@ -1,0 +1,85 @@
+#!/bin/sh
+# edition-pkg-test.sh <iso> <workdir>
+#
+# Extracts an ISO's rootfs and runs the package matrix inside it with
+# safe-chroot.sh (no host /dev bind mounts). Prints the report and removes
+# the working dir afterwards.
+#
+# Usage: sudo sh edition-pkg-test.sh /path/zyvon-os-X.iso /var/tmp/edtest
+set -eu
+ISO="$1"
+WORK="$2"
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(dirname "$HERE")
+
+[ -f "$ISO" ] || { echo "no iso: $ISO" >&2; exit 2; }
+rm -rf --one-file-system "$WORK" 2>/dev/null || true
+mkdir -p "$WORK/root" "$WORK/mnt"
+
+# If anything below fails, never leave the ISO loop-mounted.
+trap 'umount "$WORK/mnt" 2>/dev/null || true' EXIT
+echo "[*] mounting ISO"
+mount -o loop,ro "$ISO" "$WORK/mnt"
+echo "[*] extracting rootfs (this takes a minute)"
+unsquashfs -q -d "$WORK/root" "$WORK/mnt/live/filesystem.squashfs"
+
+echo "[*] installing the NEW pkx + pacman wrapper from the repo"
+cp "$REPO/pkx/target/release/pkx" "$WORK/root/usr/local/bin/pkx"
+cp "$REPO/tools/pacman-wrapper" "$WORK/root/usr/local/bin/pacman"
+chmod 755 "$WORK/root/usr/local/bin/pkx" "$WORK/root/usr/local/bin/pacman"
+
+echo "[*] blocking service starts inside the chroot"
+mkdir -p "$WORK/root/usr/sbin"
+cat > "$WORK/root/usr/sbin/policy-rc.d" <<'EOF'
+#!/bin/sh
+exit 101
+EOF
+chmod 755 "$WORK/root/usr/sbin/policy-rc.d"
+
+umount "$WORK/mnt" 2>/dev/null || true
+
+echo "[*] running the package matrix"
+# A test-only sudo rule so yay can run as the normal user (removed with the root).
+echo 'zyvon ALL=(ALL) NOPASSWD: ALL' > "$WORK/root/etc/sudoers.d/zz-pkgtest"
+"$HERE/safe-chroot.sh" "$WORK/root" /bin/bash -c '
+export DEBIAN_FRONTEND=noninteractive
+ok() { echo "PASS $1"; }; bad() { echo "FAIL $1"; }
+chk() { if eval "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
+apt-get update -qq >/dev/null 2>&1
+echo ===OS; head -3 /etc/os-release
+echo ===USERS; grep -E "promptli|zyvun" /etc/passwd && bad legacy-users || ok no-legacy-users
+echo ===BINS; for b in zyvon-install zyvon-update zyvon-v pkx pacman makepkg; do chk "bin-$b" "command -v $b"; done
+pkx -V; pacman -V
+echo ===INTEGRATION
+chk alpm-local "test -d /var/lib/pacman/local/ALPM_DB_VERSION -o -f /var/lib/pacman/local/ALPM_DB_VERSION"
+chk alpm-repo "test -s /var/lib/pacman/sync/zyvon-debian.db"
+chk apt-hook "grep -q zyvon-alpm-repo /etc/apt/apt.conf.d/99zyvon-alpm"
+chk makepkg-git-fix "! grep -q -- \" ---mirror \" /usr/share/makepkg/source/git.sh"
+echo ===APT; pkx install sl >/tmp/t.log 2>&1; chk apt-sl "command -v sl || test -x /usr/games/sl"
+echo ===ARCHNAME; pacman -S --noconfirm python-requests >/tmp/t.log 2>&1; chk archname-map "dpkg -s python3-requests"
+echo ===AUR-SIMPLE; pacman -S --noconfirm pfetch >/tmp/t.log 2>&1; chk aur-pfetch "command -v pfetch"
+echo ===AUR-HEADERS; pacman -S --noconfirm peaclock >/tmp/t.log 2>&1; chk aur-cxx-headers "command -v peaclock" || tail -5 /tmp/t.log
+echo ===AUR-VCS; pacman -S --noconfirm cmatrix-git >/tmp/t.log 2>&1; chk aur-git-ncursesw "command -v cmatrix" || tail -5 /tmp/t.log
+echo ===AUR-DEPCHAIN; pacman -S --noconfirm huetui >/tmp/t.log 2>&1; chk aur-dep-chain "command -v huetui && python3 -c \"import py_cui\""
+echo ===YAY; pacman -S --noconfirm yay >/tmp/t.log 2>&1; chk yay-install "command -v yay"
+su - zyvon -c "yay -S --noconfirm --answerdiff None --answerclean None sysz" >/tmp/t.log 2>&1; chk yay-user-debian-dep "command -v sysz && command -v fzf" || tail -8 /tmp/t.log
+echo ===UPGRADE
+sed -i "s/^pkgver = .*/pkgver = 0.1-1/" /var/lib/zyvon/aur-meta/pfetch.PKGINFO
+chk qua-detects "pacman -Qua | grep -q pfetch"
+pacman -Sua --noconfirm >/tmp/t.log 2>&1; chk sua-upgrades "! pacman -Qua | grep -q pfetch"
+echo ===QUERY; pacman -Qm; chk search-aur "pacman -Ss pfetch | grep -q aur/pfetch"
+echo ===DEBGET; pkx install beszel-agent >/tmp/t.log 2>&1; chk debget "command -v beszel-agent"
+echo ===FLAGS; chk ql "pacman -Ql bash | head -1"; chk qe "pacman -Qe | head -1"; pacman -T git; chk T "pacman -T git"; chk policy "pkx policy apt"
+echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
+echo ===DONE
+' > "$WORK/report.log" 2>&1 || rc=$?
+rc=${rc:-0}
+
+echo "=== REPORT ($ISO) rc=$rc ==="
+cat "$WORK/report.log"
+echo "=== END REPORT ==="
+echo "PASS: $(grep -c '^PASS' "$WORK/report.log")  FAIL: $(grep -c '^FAIL' "$WORK/report.log")"
+grep '^FAIL' "$WORK/report.log" && rc=1
+
+"$HERE/safe-rm.sh" "$WORK" 2>/dev/null || true
+exit $rc

@@ -1,4 +1,4 @@
-//! Shared constants and types for the zyvun OS installer + updater.
+//! Shared constants and types for the zyvon OS installer + updater.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,27 +14,28 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
 ];
 
 /// Default website base URL used for enrollment.
-pub const DEFAULT_SITE_URL: &str = "https://webnotes.work";
+pub const DEFAULT_SITE_URL: &str = "https://zyvon.download";
 
 /// The running OS version. Looked up in order of authority:
-///   1. ZYVUN_VERSION env (set at login via /etc/profile.d); the legacy
+///   1. ZYVON_VERSION env (set at login via /etc/profile.d); the legacy
 ///      PROMPTLI_VERSION name is still honored on machines that haven't
 ///      updated since the rename.
-///   2. /etc/profile.d/zyvun-version.sh (or the legacy
+///   2. /etc/profile.d/zyvon-version.sh (or the legacy
 ///      promptli-version.sh) — written at install time and refreshed by
 ///      every release payload. Survives a base-files-clobbered os-release
 ///      and works under sudo (where the env var is stripped).
-///   3. /etc/zyvun/zyvun-os-release — the branded guard copy.
+///   3. /etc/zyvon/zyvon-os-release — the branded guard copy.
 ///   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
 /// Without this chain, a clobbered os-release made the updater compute an
 /// edition like "13" from the Debian version — the edition guard then
 /// blocked ALL updates silently ("pacman -Syu does nothing").
 
-/// Parse `ZYVUN_VERSION=<ver>` (or the legacy `PROMPTLI_VERSION=<ver>`)
+/// Parse `ZYVON_VERSION=<ver>` (or the legacy `ZYVUN_VERSION=` /
+///      `PROMPTLI_VERSION=` names from pre-rename releases)
 /// from a profile.d-style shell file.
 pub fn version_from_profile_sh(content: &str) -> Option<String> {
     for line in content.lines() {
-        for prefix in ["ZYVUN_VERSION=", "PROMPTLI_VERSION="] {
+        for prefix in ["ZYVON_VERSION=", "ZYVUN_VERSION=", "PROMPTLI_VERSION="] {
             if let Some(v) = line.split(prefix).nth(1) {
                 let v = v.trim().trim_end_matches(';').trim_matches('"');
                 if !v.is_empty() {
@@ -47,7 +48,7 @@ pub fn version_from_profile_sh(content: &str) -> Option<String> {
 }
 
 pub fn distro_version() -> String {
-    for env in ["ZYVUN_VERSION", "PROMPTLI_VERSION"] {
+    for env in ["ZYVON_VERSION", "ZYVUN_VERSION", "PROMPTLI_VERSION"] {
         if let Ok(v) = std::env::var(env)
             && !v.trim().is_empty()
         {
@@ -55,10 +56,10 @@ pub fn distro_version() -> String {
         }
     }
     for path in [
-        "/etc/profile.d/zyvun-version.sh",
+        "/etc/profile.d/zyvon-version.sh",
         "/etc/profile.d/promptli-version.sh",
-        "/etc/zyvun/zyvun-os-release",
-        "/etc/zyvun/promptli-os-release",
+        "/etc/zyvon/zyvon-os-release",
+        "/etc/zyvon/promptli-os-release",
         "/etc/os-release",
     ] {
         let Ok(content) = std::fs::read_to_string(path) else {
@@ -107,7 +108,7 @@ pub fn compare_version(a: &str, b: &str) -> std::cmp::Ordering {
 /// Machine state written onto the installed system after a successful install.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallState {
-    /// zyvun OS version that was installed.
+    /// zyvon OS version that was installed.
     pub version: String,
     /// Base URL of the website (enrollment callback host).
     pub site_url: String,
@@ -161,16 +162,16 @@ mod tests {
     #[test]
     fn profile_d_version_parsing() {
         assert_eq!(
-            version_from_profile_sh("export ZYVUN_VERSION=1.35.0\n"),
+            version_from_profile_sh("export ZYVON_VERSION=1.35.0\n"),
             Some("1.35.0".to_string())
         );
         assert_eq!(
-            version_from_profile_sh("export ZYVUN_VERSION=\"2.0.4\";\n"),
+            version_from_profile_sh("export ZYVON_VERSION=\"2.0.4\";\n"),
             Some("2.0.4".to_string())
         );
         assert_eq!(version_from_profile_sh("export PROMPTLI_VERSION=1.35.0\n"), Some("1.35.0".to_string()));
         assert_eq!(version_from_profile_sh("PATH=/usr/bin\n"), None);
-        assert_eq!(version_from_profile_sh("export ZYVUN_VERSION=\n"), None);
+        assert_eq!(version_from_profile_sh("export ZYVON_VERSION=\n"), None);
         assert_eq!(version_from_profile_sh(""), None);
     }
 }

@@ -57,9 +57,9 @@ impl Default for Config {
                 PartitionScheme::Bios
             },
             swap: true,
-            hostname: "zyvun".to_string(),
-            username: "zyvun".to_string(),
-            password: "zyvun".to_string(),
+            hostname: "zyvon".to_string(),
+            username: "zyvon".to_string(),
+            password: "zyvon".to_string(),
             root_password: String::new(),
             keymap: "us".to_string(),
             timezone: "UTC".to_string(),

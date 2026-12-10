@@ -1,0 +1,2004 @@
+#!/bin/sh
+# zyvon OS pacman — a native AUR frontend on a Debian/apt base.
+#
+#   -S pkg        Debian package via apt; otherwise the AUR package is built
+#                 with the real makepkg, together with every AUR dependency it
+#                 needs (resolved recursively through the AUR RPC + .SRCINFO),
+#                 and installed as a proper .deb
+#   -U file       install a built Arch package (.pkg.tar.*) as a .deb
+#   -Syu          apt update+upgrade, zyvon release layer, AUR upgrades
+#   -Sua          upgrade only the AUR packages that are out of date
+#   -Ss/-Si       search / show Debian AND the AUR
+#   -Q*/-R*/-T    query / remove / deptest on top of dpkg
+#
+# How an AUR package becomes a native Debian package:
+#   * dependencies: Arch names are mapped to Debian packages (runtime libs AND
+#     the -dev headers needed to compile); deps Debian does not have are built
+#     from the AUR first, in dependency order
+#   * the built .pkg.tar.* is converted with real Depends (Arch deps mapped +
+#     dpkg-shlibdeps on the ELF files), Provides/Conflicts/Replaces, a valid
+#     Debian name+version, and maintainer scripts that run the Arch
+#     .INSTALL functions plus the libalpm hook equivalents (sysusers,
+#     tmpfiles, systemd, ldconfig, icon/mime/desktop/schema caches)
+#   * a libalpm local database is kept in sync with dpkg, so yay, paru and
+#     makepkg -si see what is installed and work unmodified
+#   * builds run as a non-root user and never call sudo, so they cannot hang
+#     on a password prompt
+#
+# Exit codes: 0 success, 1 operation failed, 2 usage, 127 -T missing deps.
+
+export DEBIAN_FRONTEND=noninteractive
+export APT_LISTCHANGES_FRONTEND=none
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+umask 022
+
+PACMAN_WRAPPER_VERSION="3.0.0"
+AUR_URL="https://aur.archlinux.org"
+ZYVON_STATE=/var/lib/zyvon
+AUR_LIST="$ZYVON_STATE/aur-pkgs"
+AUR_LIST_LEGACY=/var/lib/promptli/aur-pkgs
+AUR_META="$ZYVON_STATE/aur-meta"
+REAL_MAKEPKG=/usr/bin/makepkg
+
+log()  { printf '%s\n' "$*"; }
+warn() { printf '  [!] %s\n' "$*" >&2; }
+
+# ── apt helpers ─────────────────────────────────────────────────────
+# Lock waits: a boot-time unattended-upgrade or another install must not
+# make every subsequent install fail with "Could not get lock".
+APT_OPTS="-o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+apt_do() {
+    _ow=""
+    [ -n "${PACMAN_OVERWRITE:-}" ] && _ow="-o Dpkg::Options::=--force-overwrite"
+    # shellcheck disable=SC2086
+    apt-get $APT_OPTS $_ow -y "$@"
+}
+apt_update() { apt-get $APT_OPTS update; }
+
+# A REAL installable package (apt-cache show succeeds for virtual names too).
+apt_has() {
+    [ -n "${1:-}" ] || return 1
+    _c=$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^  Candidate: //p' | head -1)
+    [ -n "$_c" ] && [ "$_c" != "(none)" ]
+}
+
+# First real package providing a virtual name (installed providers win).
+apt_virtual_provider() {
+    _vp=$(apt-cache showpkg "$1" 2>/dev/null | sed -n '/^Reverse Provides:/,$p' | sed '1d' | awk '{print $1}' | sort -u)
+    [ -n "$_vp" ] || return 1
+    for _p in $_vp; do deb_installed "$_p" && { printf '%s\n' "$_p"; return 0; }; done
+    printf '%s\n' "$_vp" | head -1
+}
+
+deb_installed() {
+    [ -n "${1:-}" ] || return 1
+    case "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" in
+        *" installed") return 0 ;;
+    esac
+    return 1
+}
+
+# ── Debian names and versions for Arch packages ─────────────────────
+# Debian package names: [a-z0-9][a-z0-9+.-]+ (no _ or @ or capitals).
+deb_name() {
+    printf '%s' "$1" | tr 'A-Z_@' 'a-z--' | sed 's/[^a-z0-9.+-]/-/g'
+}
+
+# Arch [epoch:]pkgver-pkgrel → a valid Debian version that sorts the same
+# way for normal releases (underscores and other symbols become dots, a
+# non-numeric start such as the "r123.abc" of VCS packages gets "0~").
+deb_version() {
+    _v="$1"; _ep=""; _rel=""
+    case "$_v" in *:*) _ep="${_v%%:*}:"; _v="${_v#*:}" ;; esac
+    case "$_v" in *-*) _rel="-${_v##*-}"; _v="${_v%-*}" ;; esac
+    _v=$(printf '%s' "$_v" | sed 's/[^A-Za-z0-9.+~]/./g')
+    case "$_v" in [0-9]*) ;; *) _v="0~$_v" ;; esac
+    _rel=$(printf '%s' "$_rel" | sed 's/[^A-Za-z0-9.+~-]/./g')
+    printf '%s%s%s' "$_ep" "$_v" "$_rel"
+}
+
+# pkg_installed <name>: the Debian package (or the converted AUR package)
+# is installed, or a binary of that name is on PATH (yay-bin → yay).
+pkg_installed() {
+    [ -n "${1:-}" ] || return 1
+    deb_installed "$1" && return 0
+    deb_installed "$(deb_name "$1")" && return 0
+    command -v "$1" >/dev/null 2>&1
+}
+
+# ── Arch → Debian dependency map ────────────────────────────────────
+# arch-name | runtime Debian packages | build (-dev) packages      ("-" = none)
+# Mapping wins over a raw apt hit: Debian's "pacman" is the arcade game,
+# not the Arch package manager (pacman-package-manager). Names that do not
+# exist in the running release are skipped; heuristics then take over.
+arch_map_table() {
+    cat <<'MAP'
+pacman|pacman-package-manager|-
+base-devel|build-essential|-
+glibc|libc6|libc6-dev
+lib32-glibc|-|-
+gcc-libs|libgcc-s1 libstdc++6|-
+libgcc|libgcc-s1|-
+libstdc++|libstdc++6|-
+gcc|gcc g++|-
+zlib|zlib1g|zlib1g-dev
+zlib-ng|zlib1g|zlib1g-dev
+bzip2|bzip2 libbz2-1.0|libbz2-dev
+xz|xz-utils liblzma5|liblzma-dev
+zstd|zstd libzstd1|libzstd-dev
+lz4|lz4 liblz4-1|liblz4-dev
+brotli|libbrotli1|libbrotli-dev
+openssl|openssl libssl3t64|libssl-dev
+openssl-1.1|libssl3t64|libssl-dev
+curl|curl libcurl4t64|libcurl4-openssl-dev
+libcurl-gnutls|libcurl3t64-gnutls|libcurl4-gnutls-dev
+libarchive|libarchive13t64|libarchive-dev
+expat|libexpat1|libexpat1-dev
+libxml2|libxml2|libxml2-dev
+libxslt|libxslt1.1|libxslt1-dev
+ncurses|libncursesw6|libncurses-dev
+readline|libreadline8t64|libreadline-dev
+libedit|libedit2|libedit-dev
+sqlite|libsqlite3-0 sqlite3|libsqlite3-dev
+libffi|libffi8|libffi-dev
+fftw|libfftw3-double3 libfftw3-single3|libfftw3-dev
+pcre|libpcre2-8-0|libpcre2-dev
+pcre2|libpcre2-8-0|libpcre2-dev
+file|file libmagic1t64|libmagic-dev
+libpng|libpng16-16t64|libpng-dev
+libjpeg|libjpeg62-turbo|libjpeg-dev
+libjpeg-turbo|libjpeg62-turbo|libjpeg-dev
+libtiff|libtiff6|libtiff-dev
+libwebp|libwebp7|libwebp-dev
+giflib|libgif7|libgif-dev
+freetype2|libfreetype6|libfreetype-dev
+fontconfig|fontconfig libfontconfig1|libfontconfig-dev
+harfbuzz|libharfbuzz0b|libharfbuzz-dev
+cairo|libcairo2|libcairo2-dev
+pango|libpango-1.0-0|libpango1.0-dev
+glib2|libglib2.0-0t64|libglib2.0-dev
+gdk-pixbuf2|libgdk-pixbuf-2.0-0|libgdk-pixbuf-2.0-dev
+gtk3|libgtk-3-0t64|libgtk-3-dev
+gtk4|libgtk-4-1|libgtk-4-dev
+libadwaita|libadwaita-1-0|libadwaita-1-dev
+gtk-layer-shell|libgtk-layer-shell0|libgtk-layer-shell-dev
+vte3|libvte-2.91-0|libvte-2.91-dev
+webkit2gtk-4.1|libwebkit2gtk-4.1-0|libwebkit2gtk-4.1-dev
+libsoup3|libsoup-3.0-0|libsoup-3.0-dev
+libsecret|libsecret-1-0|libsecret-1-dev
+libnotify|libnotify4|libnotify-dev
+libappindicator-gtk3|libayatana-appindicator3-1|libayatana-appindicator3-dev
+at-spi2-core|libatspi2.0-0t64|libatspi2.0-dev
+nss|libnss3|libnss3-dev
+nspr|libnspr4|libnspr4-dev
+cups|libcups2t64|libcups2-dev
+dbus|dbus libdbus-1-3|libdbus-1-dev
+systemd|systemd|libsystemd-dev
+systemd-libs|libsystemd0 libudev1|libsystemd-dev libudev-dev
+util-linux|util-linux|-
+util-linux-libs|libuuid1 libblkid1 libmount1|uuid-dev libblkid-dev libmount-dev
+pam|libpam0g|libpam0g-dev
+libcap|libcap2|libcap-dev
+libseccomp|libseccomp2|libseccomp-dev
+acl|acl libacl1|libacl1-dev
+attr|attr libattr1|libattr1-dev
+libxcrypt|libcrypt1|libcrypt-dev
+libbsd|libbsd0|libbsd-dev
+libusb|libusb-1.0-0|libusb-1.0-0-dev
+hidapi|libhidapi-hidraw0|libhidapi-dev
+libevent|libevent-2.1-7t64|libevent-dev
+libuv|libuv1t64|libuv1-dev
+json-c|libjson-c5|libjson-c-dev
+jansson|libjansson4|libjansson-dev
+libyaml|libyaml-0-2|libyaml-dev
+oniguruma|libonig5|libonig-dev
+icu|libicu76|libicu-dev
+libssh|libssh-4|libssh-dev
+libssh2|libssh2-1t64|libssh2-1-dev
+libgit2|libgit2-1.9|libgit2-dev
+gnutls|libgnutls30t64|libgnutls28-dev
+nettle|libnettle8t64|nettle-dev
+gmp|libgmp10|libgmp-dev
+mpfr|libmpfr6|libmpfr-dev
+libgcrypt|libgcrypt20|libgcrypt20-dev
+libsodium|libsodium23|libsodium-dev
+libidn2|libidn2-0|libidn2-dev
+libpsl|libpsl5t64|libpsl-dev
+c-ares|libc-ares2|libc-ares-dev
+libnghttp2|libnghttp2-14|libnghttp2-dev
+krb5|libkrb5-3 libgssapi-krb5-2|libkrb5-dev
+libldap|libldap2|libldap-dev
+libtirpc|libtirpc3t64|libtirpc-dev
+libelf|libelf1t64|libelf-dev
+libunwind|libunwind8|libunwind-dev
+gc|libgc1|libgc-dev
+talloc|libtalloc2|libtalloc-dev
+lm_sensors|lm-sensors libsensors5|libsensors-dev
+libnl|libnl-3-200 libnl-genl-3-200|libnl-3-dev libnl-genl-3-dev
+libpcap|libpcap0.8t64|libpcap-dev
+libmnl|libmnl0|libmnl-dev
+libnftnl|libnftnl11|libnftnl-dev
+fuse2|fuse libfuse2t64|libfuse-dev
+fuse3|fuse3 libfuse3-4|libfuse3-dev
+pcsclite|libpcsclite1|libpcsclite-dev
+libfido2|libfido2-1|libfido2-dev
+lua|lua5.4 liblua5.4-0|liblua5.4-dev
+lua54|lua5.4 liblua5.4-0|liblua5.4-dev
+lua53|lua5.3 liblua5.3-0|liblua5.3-dev
+lua51|lua5.1 liblua5.1-0|liblua5.1-0-dev
+luajit|luajit libluajit-5.1-2|libluajit-5.1-dev
+libx11|libx11-6|libx11-dev
+libxext|libxext6|libxext-dev
+libxrender|libxrender1|libxrender-dev
+libxrandr|libxrandr2|libxrandr-dev
+libxi|libxi6|libxi-dev
+libxcursor|libxcursor1|libxcursor-dev
+libxinerama|libxinerama1|libxinerama-dev
+libxfixes|libxfixes3|libxfixes-dev
+libxcomposite|libxcomposite1|libxcomposite-dev
+libxdamage|libxdamage1|libxdamage-dev
+libxtst|libxtst6|libxtst-dev
+libxss|libxss1|libxss-dev
+libxft|libxft2|libxft-dev
+libxmu|libxmu6|libxmu-dev
+libxpm|libxpm4|libxpm-dev
+libxt|libxt6t64|libxt-dev
+libxv|libxv1|libxv-dev
+libxres|libxres1|libxres-dev
+libxshmfence|libxshmfence1|libxshmfence-dev
+libxkbfile|libxkbfile1|libxkbfile-dev
+libxkbcommon|libxkbcommon0|libxkbcommon-dev
+libxkbcommon-x11|libxkbcommon-x11-0|libxkbcommon-x11-dev
+libxcb|libxcb1|libxcb1-dev
+xcb-util|libxcb-util1|libxcb-util-dev
+xcb-util-wm|libxcb-icccm4 libxcb-ewmh2|libxcb-icccm4-dev libxcb-ewmh-dev
+xcb-util-keysyms|libxcb-keysyms1|libxcb-keysyms1-dev
+xcb-util-image|libxcb-image0|libxcb-image0-dev
+xcb-util-renderutil|libxcb-render-util0|libxcb-render-util0-dev
+xcb-util-cursor|libxcb-cursor0|libxcb-cursor-dev
+imlib2|libimlib2t64|libimlib2-dev
+startup-notification|libstartup-notification0|libstartup-notification0-dev
+xorg-server|xserver-xorg-core|-
+wayland|libwayland-client0 libwayland-server0|libwayland-dev
+wayland-protocols|wayland-protocols|-
+libdrm|libdrm2|libdrm-dev
+mesa|libgl1-mesa-dri libgbm1|mesa-common-dev libgbm-dev libegl-dev libgl-dev
+libglvnd|libglvnd0 libgl1 libegl1|libglvnd-dev
+libgl|libgl1|libgl-dev
+libegl|libegl1|libegl-dev
+libgles|libgles2|libgles-dev
+libgbm|libgbm1|libgbm-dev
+vulkan-icd-loader|libvulkan1|libvulkan-dev
+libvulkan|libvulkan1|libvulkan-dev
+vulkan-headers|-|libvulkan-dev
+libinput|libinput10|libinput-dev
+pixman|libpixman-1-0|libpixman-1-dev
+libepoxy|libepoxy0|libepoxy-dev
+libva|libva2|libva-dev
+libvdpau|libvdpau1|libvdpau-dev
+sdl2|libsdl2-2.0-0|libsdl2-dev
+sdl2-compat|libsdl2-2.0-0|libsdl2-dev
+alsa-lib|libasound2t64|libasound2-dev
+libpulse|libpulse0|libpulse-dev
+pipewire|pipewire libpipewire-0.3-0t64|libpipewire-0.3-dev
+jack2|libjack-jackd2-0|libjack-jackd2-dev
+jack|libjack-jackd2-0|libjack-jackd2-dev
+opus|libopus0|libopus-dev
+libvorbis|libvorbis0a|libvorbis-dev
+libogg|libogg0|libogg-dev
+flac|libflac14|libflac-dev
+libsndfile|libsndfile1|libsndfile1-dev
+libsamplerate|libsamplerate0|libsamplerate0-dev
+portaudio|libportaudio2|portaudio19-dev
+openal|libopenal1|libopenal-dev
+ffmpeg|ffmpeg|libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavfilter-dev libavdevice-dev
+mpv|mpv libmpv2|libmpv-dev
+gstreamer|libgstreamer1.0-0|libgstreamer1.0-dev
+gst-plugins-base-libs|libgstreamer-plugins-base1.0-0|libgstreamer-plugins-base1.0-dev
+qt5-base|libqt5core5t64 libqt5gui5t64 libqt5widgets5t64|qtbase5-dev
+qt6-base|libqt6core6t64 libqt6gui6 libqt6widgets6|qt6-base-dev
+qt6-declarative|qml6-module-qtquick|qt6-declarative-dev
+boost|-|libboost-all-dev
+boost-libs|-|libboost-all-dev
+fmt|-|libfmt-dev
+spdlog|-|libspdlog-dev
+nlohmann-json|-|nlohmann-json3-dev
+gtest|-|libgtest-dev
+catch2|-|catch2
+polkit|polkitd libpolkit-gobject-1-0|libpolkit-gobject-1-dev
+upower|upower libupower-glib3|libupower-glib-dev
+networkmanager|network-manager libnm0|libnm-dev
+bluez-libs|libbluetooth3|libbluetooth-dev
+libcanberra|libcanberra0|libcanberra-dev
+gobject-introspection|gobject-introspection|libgirepository1.0-dev
+vala|valac|-
+python|python3 python-is-python3|python3-dev
+python3|python3 python-is-python3|python3-dev
+python-pip|python3-pip|-
+python-pillow|python3-pil|-
+python-gobject|python3-gi|-
+python-pyqt5|python3-pyqt5|-
+python-pyqt6|python3-pyqt6|-
+python-opengl|python3-opengl|-
+nodejs|nodejs|-
+npm|npm|-
+yarn|yarnpkg|-
+pnpm|-|-
+go|golang-go|-
+go-tools|golang-go|-
+go-pie|golang-go|-
+java-runtime|default-jre|-
+java-environment|default-jdk|-
+jre-openjdk|default-jre|-
+jdk-openjdk|default-jdk|-
+perl|perl|-
+ruby|ruby|ruby-dev
+php|php-cli|php-dev
+tcl|tcl|tcl-dev
+tk|tk|tk-dev
+cmake|cmake|-
+meson|meson|-
+ninja|ninja-build|-
+pkgconf|pkgconf|-
+pkg-config|pkgconf|-
+gettext|gettext|-
+scdoc|scdoc|-
+asciidoc|asciidoc|-
+pandoc|pandoc|-
+help2man|help2man|-
+doxygen|doxygen|-
+clang|clang|-
+llvm|llvm|llvm-dev
+llvm-libs|-|-
+lld|lld|-
+nasm|nasm|-
+yasm|yasm|-
+sh|dash|-
+which|debianutils|-
+procps-ng|procps|libproc2-dev
+openssh|openssh-client|-
+shadow|passwd|-
+inetutils|inetutils-tools|-
+gnupg|gnupg|-
+ttf-dejavu|fonts-dejavu-core|-
+noto-fonts|fonts-noto-core|-
+noto-fonts-emoji|fonts-noto-color-emoji|-
+hicolor-icon-theme|hicolor-icon-theme|-
+desktop-file-utils|desktop-file-utils|-
+shared-mime-info|shared-mime-info|-
+xdg-utils|xdg-utils|-
+MAP
+}
+
+map_lookup() {   # <arch-name> <column 2=runtime 3=dev>
+    arch_map_table | awk -F'|' -v n="$1" -v c="$2" '$1 == n { print $c; found=1; exit } END { if (!found) print "?" }'
+}
+
+# Keep only the names apt can install (the map may list a name that a
+# newer/older Debian renamed).
+existing_pkgs() {
+    for _e in "$@"; do
+        [ "$_e" = "-" ] && continue
+        apt_has "$_e" && printf '%s\n' "$_e"
+    done
+}
+
+# Arch dependency → Debian runtime package(s). Prints nothing if unknown.
+resolve_runtime() {
+    _rn="$1"
+    _m=$(map_lookup "$_rn" 2)
+    if [ "$_m" != "?" ]; then
+        # shellcheck disable=SC2086
+        _hit=$(existing_pkgs $_m)
+        if [ -n "$_hit" ] || [ "$_m" = "-" ]; then
+            printf '%s\n' "$_hit" | sed '/^$/d'
+            return 0
+        fi
+    fi
+    for _cand in "$_rn" \
+        "$(case "$_rn" in python-*) echo "python3-${_rn#python-}" ;; esac)" \
+        "$(case "$_rn" in perl-*) echo "lib${_rn#perl-}-perl" ;; esac)" \
+        "$(case "$_rn" in nodejs-*) echo "node-${_rn#nodejs-}" ;; esac)" \
+        "$(case "$_rn" in ruby-*) echo "ruby-${_rn#ruby-}" ;; esac)" \
+        "$(case "$_rn" in haskell-*) echo "libghc-${_rn#haskell-}-dev" ;; esac)" \
+        "$(case "$_rn" in ttf-*|otf-*) echo "fonts-${_rn#*-}" ;; esac)"; do
+        [ -n "$_cand" ] || continue
+        if apt_has "$_cand"; then printf '%s\n' "$_cand"; return 0; fi
+    done
+    # User-typed names stop here: "pacman -S foo" must not grab an unrelated
+    # libfoo1 when the AUR has the real foo.
+    [ "${RESOLVE_STRICT:-0}" -eq 1 ] && return 1
+    # Library sonames: Arch "foo"/"libfoo" → Debian "libfoo1", "libfoo-2.0-0", "libfoo3t64".
+    case "$_rn" in lib*) _stem="$_rn" ;; *) _stem="lib$_rn" ;; esac
+    _so=$(apt-cache pkgnames "$_stem" 2>/dev/null \
+        | grep -E "^${_stem}(-?[0-9][0-9.]*(-[0-9]+)?)(t64)?$" | sort -V | tail -1)
+    if [ -n "$_so" ] && apt_has "$_so"; then printf '%s\n' "$_so"; return 0; fi
+    # Virtual Debian name (awk, mail-transport-agent, …).
+    apt_virtual_provider "$_rn" 2>/dev/null && return 0
+    return 1
+}
+
+# Headers for a runtime library, found through its Debian source package.
+dev_from_source() {
+    _lib="$1"
+    case "$_lib" in libc6|libgcc-s1|libstdc++6|libc-bin) return 1 ;; esac
+    _src=$(apt-cache show "$_lib" 2>/dev/null | sed -n 's/^Source: \([^ ]*\).*/\1/p' | head -1)
+    [ -n "$_src" ] || _src="$_lib"
+    _devs=$(apt-cache showsrc "$_src" 2>/dev/null | sed -n 's/^Binary: //p' | head -1 \
+        | tr ',' '\n' | tr -d ' ' | grep -- '-dev$')
+    [ -n "$_devs" ] || return 1
+    _stem=$(printf '%s' "$_lib" | sed -E 's/t64$//; s/-?[0-9][0-9.]*(-[0-9]+)?$//')
+    _pick=$(printf '%s\n' "$_devs" | grep -E "^${_stem}" | head -1)
+    if [ -z "$_pick" ] && [ "$(printf '%s\n' "$_devs" | wc -l)" -eq 1 ]; then
+        _pick="$_devs"
+    fi
+    [ -n "$_pick" ] && apt_has "$_pick" && printf '%s\n' "$_pick"
+}
+
+# Arch dependency → everything needed to COMPILE against it (runtime + -dev).
+resolve_build() {
+    _bn="$1"
+    _rt=$(resolve_runtime "$_bn")
+    _m=$(map_lookup "$_bn" 3)
+    if [ "$_m" != "?" ]; then
+        # shellcheck disable=SC2086
+        _dev=$(existing_pkgs $_m)
+    else
+        _dev=""
+        # Only libraries get headers searched; tools (cmake, git) do not.
+        # The library's own source package is the reliable answer (fftw →
+        # libfftw3-dev, not the unrelated fftw2 "fftw-dev"); name guesses last.
+        if [ -z "$_rt" ] || printf '%s\n' "$_rt" | grep -q '^lib'; then
+            if [ -n "$_rt" ]; then
+                _dev=$(dev_from_source "$(printf '%s\n' "$_rt" | grep '^lib' | head -1)")
+            fi
+            if [ -z "$_dev" ]; then
+                for _cand in "lib${_bn#lib}-dev" "${_bn}-dev"; do
+                    if apt_has "$_cand"; then _dev="$_cand"; break; fi
+                done
+            fi
+        fi
+    fi
+    printf '%s\n%s\n' "$_rt" "$_dev" | sed '/^$/d' | sort -u
+    [ -n "$_rt$_dev" ]
+}
+
+# ── Build user / build environment ──────────────────────────────────
+pick_build_user() {
+    _u="${SUDO_USER:-}"
+    if [ -z "$_u" ] || [ "$_u" = root ] || ! id "$_u" >/dev/null 2>&1; then
+        if id zyvon >/dev/null 2>&1; then
+            _u=zyvon
+        elif id zyvun >/dev/null 2>&1; then
+            _u=zyvun
+        else
+            _u=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 {print $1; exit}')
+        fi
+    fi
+    if [ -z "$_u" ]; then
+        if ! id zyvon-aur >/dev/null 2>&1; then
+            useradd --system --create-home --home-dir "$ZYVON_STATE/aur-home" \
+                --shell /bin/sh zyvon-aur >/dev/null 2>&1 || true
+        fi
+        _u=zyvon-aur
+    fi
+    printf '%s' "$_u"
+}
+
+build_home_of() {
+    _h=$(getent passwd "$1" | cut -d: -f6)
+    [ -n "$_h" ] && [ "$_h" != /nonexistent ] || _h="$ZYVON_STATE/aur-home"
+    mkdir -p "$_h" 2>/dev/null || true
+    chown "$1" "$_h" 2>/dev/null || true
+    printf '%s' "$_h"
+}
+
+# Run a command as the build user. GOTOOLCHAIN=auto lets Go fetch the
+# toolchain a module asks for (Debian pins "local", which breaks AUR Go
+# packages that need a newer Go than the release ships).
+# Arch ABI shims for the linker and pkg-config: on Arch, -lncurses/-lform/
+# -lmenu/-lpanel and ncurses.pc ARE the wide-character libraries (ncursesw);
+# on Debian they are the narrow ones, so Arch-targeted builds fail to link
+# (undefined waddnwstr, …). LIBRARY_PATH/PKG_CONFIG_PATH point here first.
+ARCHCOMPAT=/var/lib/zyvon/archcompat
+archcompat_refresh() {
+    mkdir -p "$ARCHCOMPAT/lib" "$ARCHCOMPAT/pkgconfig" 2>/dev/null || return 0
+    _ml=/usr/lib/x86_64-linux-gnu
+    for _l in ncurses form menu panel ncurses++; do
+        if [ -e "$_ml/lib${_l}w.so" ]; then
+            printf '/* zyvon OS: Arch links -l%s to the wide library */\nINPUT(-l%sw)\n' "$_l" "$_l" > "$ARCHCOMPAT/lib/lib$_l.so"
+        else
+            rm -f "$ARCHCOMPAT/lib/lib$_l.so"
+        fi
+        if [ -f "$_ml/pkgconfig/${_l}w.pc" ]; then
+            sed "s/^Name: .*/Name: $_l/" "$_ml/pkgconfig/${_l}w.pc" > "$ARCHCOMPAT/pkgconfig/$_l.pc"
+        else
+            rm -f "$ARCHCOMPAT/pkgconfig/$_l.pc"
+        fi
+    done
+}
+
+run_builder() {
+    _dir="$1"; shift
+    runuser -u "$BUILD_USER" -- env -i \
+        HOME="$BUILD_HOME" USER="$BUILD_USER" LOGNAME="$BUILD_USER" \
+        TERM="${TERM:-dumb}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+        PATH="$BUILD_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        MAKEFLAGS="-j$(nproc 2>/dev/null || echo 2)" \
+        GOTOOLCHAIN=auto GOFLAGS="-buildvcs=false" DEB_PYTHON_INSTALL_LAYOUT=deb \
+        LIBRARY_PATH="$ARCHCOMPAT/lib" PKG_CONFIG_PATH="$ARCHCOMPAT/pkgconfig" \
+        PKGDEST="$_dir" SRCDEST="$_dir" BUILDDIR="$_dir" LOGDEST="$_dir" SRCPKGDEST="$_dir" \
+        PACKAGER="zyvon OS AUR <aur@zyvon.download>" \
+        ZYVON_MAKEPKG_INNER=1 \
+        sh -c "cd '$_dir' && $*"
+}
+
+# Arch's base-devel group: every PKGBUILD may assume it without listing it
+# (autoreconf, libtoolize, bison, flex, makeinfo, …). Debian equivalents:
+BASE_DEVEL="build-essential g++ autoconf automake autopoint bison debugedit fakeroot file flex gawk gettext groff-base libtool libtool-bin m4 make patch pkgconf texinfo dpkg-dev"
+
+ensure_tools() {
+    _need=""
+    for _c in autoreconf libtoolize libtool bison flex makeinfo m4 pkg-config autopoint gawk; do
+        command -v "$_c" >/dev/null 2>&1 || { _need="$BASE_DEVEL"; break; }
+    done
+    command -v gcc      >/dev/null 2>&1 || _need="$_need build-essential"
+    command -v g++      >/dev/null 2>&1 || _need="$_need g++"
+    command -v make     >/dev/null 2>&1 || _need="$_need build-essential"
+    command -v dpkg-shlibdeps >/dev/null 2>&1 || _need="$_need dpkg-dev"
+    command -v fakeroot >/dev/null 2>&1 || _need="$_need fakeroot"
+    command -v git      >/dev/null 2>&1 || _need="$_need git"
+    [ -x "$REAL_MAKEPKG" ]              || _need="$_need pacman-package-manager"
+    command -v bsdtar   >/dev/null 2>&1 || _need="$_need libarchive-tools"
+    command -v zstd     >/dev/null 2>&1 || _need="$_need zstd"
+    command -v curl     >/dev/null 2>&1 || _need="$_need curl"
+    command -v jq       >/dev/null 2>&1 || _need="$_need jq"
+    command -v gpg      >/dev/null 2>&1 || _need="$_need gnupg"
+    command -v debugedit >/dev/null 2>&1 || _need="$_need debugedit"
+    [ -n "$_need" ] || return 0
+    log ":: installing build tools:$_need"
+    # shellcheck disable=SC2086
+    apt_do install $_need >/dev/null || apt_do install $_need
+}
+
+# ── Work area ───────────────────────────────────────────────────────
+WORK=""
+work_init() {
+    [ -n "$WORK" ] && return 0
+    WORK=$(mktemp -d /var/tmp/zyvon-aur.XXXXXX) || { warn "cannot create a work dir in /var/tmp"; exit 1; }
+    chmod 755 "$WORK"
+    mkdir -p "$WORK/info" "$WORK/build"
+    chown "$BUILD_USER" "$WORK/build" 2>/dev/null || true
+    : > "$WORK/planned"; : > "$WORK/bases"; : > "$WORK/order"; : > "$WORK/wanted"
+    : > "$WORK/apt"; : > "$WORK/flags"
+}
+work_cleanup() {
+    [ -n "$WORK" ] && [ -d "$WORK" ] && [ -z "${PACMAN_KEEP_BUILD:-}" ] && rm -rf --one-file-system "$WORK"
+    WORK=""
+}
+trap 'work_cleanup' EXIT
+trap 'work_cleanup; exit 130' INT TERM HUP
+
+# ── AUR RPC (with 429 backoff) ──────────────────────────────────────
+aur_get() {
+    for _p in 0 3 8 15; do
+        [ "$_p" -gt 0 ] && { warn "AUR request failed — retrying in ${_p}s"; sleep "$_p"; }
+        _out=$(curl -sfL --max-time 30 -A "zyvon-pacman/$PACMAN_WRAPPER_VERSION" "$1" 2>/dev/null) && {
+            printf '%s' "$_out"; return 0; }
+    done
+    return 1
+}
+
+urlenc() { printf '%s' "$1" | jq -sRr @uri; }
+
+# Cache the RPC info record of one package name; returns 1 if the AUR
+# has no package of that exact name.
+aur_info() {
+    local _aif _j
+    _aif="$WORK/info/$1"
+    if [ ! -e "$_aif" ]; then
+        _j=$(aur_get "$AUR_URL/rpc/v5/info?arg[]=$(urlenc "$1")") || { warn "the AUR is unreachable"; return 2; }
+        printf '%s' "$_j" | jq -c '.results[0] // empty' > "$_aif" 2>/dev/null || : > "$_aif"
+    fi
+    [ -s "$_aif" ]
+}
+aur_field() { jq -r --arg k "$2" '.[$k] // empty | if type == "array" then .[] else . end' "$WORK/info/$1" 2>/dev/null; }
+
+# The AUR package that provides <name>: itself, else the most popular
+# package listing it in provides= (e.g. "rust" → none, "libfoo.so" → foo).
+aur_provider() {
+    aur_info "$1" && { printf '%s' "$1"; return 0; }
+    _j=$(aur_get "$AUR_URL/rpc/v5/search/$(urlenc "$1")?by=provides") || return 1
+    _p=$(printf '%s' "$_j" | jq -r --arg n "$1" '
+        [.results[] | select(.OutOfDate == null)] as $r
+        | ([$r[] | select(.Name == $n + "-bin")] + ($r | sort_by(-.NumVotes)))
+        | .[0].Name // empty' 2>/dev/null)
+    [ -n "$_p" ] || return 1
+    aur_info "$_p" >/dev/null 2>&1
+    printf '%s' "$_p"
+}
+
+aur_clone() {
+    _base="$1"; _dir="$2"
+    rm -rf "$_dir"
+    for _i in 1 2 3; do
+        if git clone -q --depth 1 "$AUR_URL/${_base}.git" "$_dir" >/dev/null 2>&1 \
+           && [ -f "$_dir/PKGBUILD" ]; then
+            chown -R "$BUILD_USER" "$_dir" 2>/dev/null || true
+            return 0
+        fi
+        rm -rf "$_dir"
+        warn "AUR clone attempt $_i failed for $_base — retrying"
+        sleep $((_i * 3))
+    done
+    return 1
+}
+
+# ── .SRCINFO ────────────────────────────────────────────────────────
+srcinfo_ensure() {
+    [ -s "$1/.SRCINFO" ] && return 0
+    run_builder "$1" "$REAL_MAKEPKG --printsrcinfo > .SRCINFO" 2>/dev/null
+    [ -s "$1/.SRCINFO" ]
+}
+
+# srcinfo_get <dir> <pkgname> <key>: values of key (and key_x86_64) for a
+# package — a pkgname section overrides the pkgbase value, as in makepkg.
+srcinfo_get() {
+    awk -v want="$2" -v key="$3" '
+        /^pkgbase = / { sec = "" }
+        /^pkgname = / { sec = substr($0, 11) }
+        {
+            line = $0; sub(/^[ \t]+/, "", line)
+            i = index(line, " = "); if (i == 0) next
+            k = substr(line, 1, i - 1); v = substr(line, i + 3)
+            if (k != key && k != key "_x86_64") next
+            if (sec == "") { base[++nb] = v }
+            else if (sec == want) { over = 1; if (v != "") ov[++no] = v }
+        }
+        END {
+            if (over) { for (i = 1; i <= no; i++) print ov[i] }
+            else      { for (i = 1; i <= nb; i++) print base[i] }
+        }' "$1/.SRCINFO"
+}
+srcinfo_pkgnames() { sed -n 's/^pkgname = //p' "$1/.SRCINFO"; }
+
+# ── Dependency planning ─────────────────────────────────────────────
+add_apt() { for _a in "$@"; do grep -qx "$_a" "$WORK/apt" || printf '%s\n' "$_a" >> "$WORK/apt"; done; }
+
+# Is an Arch name satisfied by something the AUR side already installed?
+aur_side_provides() {
+    _n="$1"
+    deb_installed "$(deb_name "$_n")" && return 0
+    for _m in "$AUR_META"/*.PKGINFO; do
+        [ -f "$_m" ] || continue
+        sed -n 's/^provides = //p' "$_m" | sed 's/[<>=].*//' | grep -qx "$_n" || continue
+        _owner=$(sed -n 's/^pkgname = //p' "$_m" | head -1)
+        deb_installed "$(deb_name "$_owner")" && return 0
+    done
+    return 1
+}
+
+# plan_dep <arch-dep> <runtime|build>: decide where a dependency comes from.
+# Debian first (prebuilt, signed), then the AUR (built before its users).
+plan_dep() {
+    local _dn _kind _pk _prov
+    _dn="${1%%[<>=]*}"; _kind="$2"
+    [ -n "$_dn" ] || return 0
+    case "$_dn" in
+        rust|cargo|rustup) echo rust >> "$WORK/flags"; return 0 ;;
+        go|go-tools|go-pie) echo go >> "$WORK/flags" ;;
+        *.so|*.so.[0-9]*)
+            ldconfig -p 2>/dev/null | grep -q "^[[:space:]]*${_dn%%.so*}\.so" && return 0
+            ;;
+    esac
+    if [ "$_kind" = build ]; then
+        _pk=$(resolve_build "$_dn")
+    else
+        _pk=$(resolve_runtime "$_dn")
+    fi
+    if [ -n "$_pk" ]; then
+        # shellcheck disable=SC2086
+        add_apt $_pk
+        return 0
+    fi
+    aur_side_provides "$_dn" && return 0
+    [ "${NO_AUR_DEPS:-0}" -eq 1 ] && { warn "dependency '$_dn' has no Debian package"; return 0; }
+    if _prov=$(aur_provider "$_dn"); then
+        aur_side_provides "$_prov" && return 0
+        log "   $_dn → AUR package $_prov"
+        aur_plan "$_prov" dep
+        return $?
+    fi
+    command -v "$_dn" >/dev/null 2>&1 && return 0
+    warn "dependency '$_dn' is not in Debian or the AUR — building without it"
+    return 0
+}
+
+# aur_plan <pkgname> <explicit|dep>: clone its pkgbase, plan its deps
+# (recursively), then queue the pkgbase — dependencies always come first.
+aur_plan() {
+    local _name _why _base _dir _d
+    _name="$1"; _why="$2"
+    grep -qx "$_name" "$WORK/planned" && return 0
+    aur_info "$_name" || { [ $? -eq 2 ] && return 2; return 1; }
+    printf '%s\n' "$_name" >> "$WORK/planned"
+    _base=$(aur_field "$_name" PackageBase); [ -n "$_base" ] || _base="$_name"
+    printf '%s %s %s\n' "$_base" "$_name" "$_why" >> "$WORK/wanted"
+    grep -qx "$_base" "$WORK/bases" && return 0
+    printf '%s\n' "$_base" >> "$WORK/bases"
+
+    _dir="$WORK/build/$_base"
+    log ":: resolving $_name (AUR${_base:+, base $_base})"
+    aur_clone "$_base" "$_dir" || { warn "could not download $_base from the AUR"; return 1; }
+    srcinfo_ensure "$_dir" || { warn "$_base has no readable .SRCINFO"; return 1; }
+
+    for _d in $(srcinfo_get "$_dir" "$_name" depends); do
+        plan_dep "$_d" build || return 1
+    done
+    for _d in $(srcinfo_get "$_dir" "$_name" makedepends); do
+        plan_dep "$_d" build || return 1
+    done
+    printf '%s\n' "$_base" >> "$WORK/order"
+    return 0
+}
+
+# Rust: rustup when no toolchain is installed (Arch packages assume a
+# current stable compiler; Debian's rustc is pinned per release). An
+# existing Debian cargo is respected and never replaced behind your back.
+ensure_rust() {
+    grep -qx rust "$WORK/flags" || return 0
+    if ! command -v cargo >/dev/null 2>&1; then
+        log ":: installing rustup (Rust toolchain manager)"
+        apt_do install rustup >/dev/null || apt_do install rustup || return 1
+    fi
+    if command -v rustup >/dev/null 2>&1; then
+        run_builder "$BUILD_HOME" "rustup toolchain list 2>/dev/null | grep -q stable || rustup toolchain install stable --profile minimal; rustup default stable >/dev/null" \
+            || warn "rustup could not install the stable toolchain"
+    fi
+    return 0
+}
+
+install_apt_plan() {
+    [ -s "$WORK/apt" ] || return 0
+    _todo=""
+    while IFS= read -r _p; do
+        deb_installed "$_p" || _todo="$_todo $_p"
+    done < "$WORK/apt"
+    [ -n "$_todo" ] || return 0
+    log ":: installing Debian dependencies:$_todo"
+    # shellcheck disable=SC2086
+    if apt_do install $_todo; then
+        # shellcheck disable=SC2086
+        apt-mark auto $_todo >/dev/null 2>&1 || true
+        return 0
+    fi
+    warn "bulk install failed — installing dependencies one by one"
+    _bad=""
+    for _p in $_todo; do
+        apt_do install "$_p" >/dev/null 2>&1 && apt-mark auto "$_p" >/dev/null 2>&1 || _bad="$_bad $_p"
+    done
+    [ -z "$_bad" ] || warn "could not install:$_bad (the build may still work)"
+    return 0
+}
+
+# ── Build ───────────────────────────────────────────────────────────
+import_pgp_keys() {
+    _keys=$(sed -n 's/^[[:space:]]*validpgpkeys = //p' "$1/.SRCINFO" | sort -u)
+    [ -n "$_keys" ] || return 0
+    for _k in $_keys; do
+        run_builder "$1" "gpg --batch --list-keys $_k >/dev/null 2>&1 || gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys $_k >/dev/null 2>&1 || gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys $_k >/dev/null 2>&1" \
+            || warn "could not import PGP key $_k"
+    done
+}
+
+# build_base <pkgbase>: makepkg, then install the wanted packages from it.
+build_base() {
+    local _base _dir _mk _wanted _ok _art _an _why _deb
+    _base="$1"
+    _dir="$WORK/build/$_base"
+    [ -d "$_dir" ] || { aur_clone "$_base" "$_dir" && srcinfo_ensure "$_dir"; } || return 1
+    chown -R "$BUILD_USER" "$_dir" 2>/dev/null || true
+    import_pgp_keys "$_dir"
+
+    archcompat_refresh
+    log ":: building $_base (makepkg as $BUILD_USER)"
+    _mk="$REAL_MAKEPKG --nodeps --nocheck --noconfirm --noprogressbar --force --cleanbuild"
+    if ! run_builder "$_dir" "$_mk"; then
+        warn "makepkg failed for $_base — retrying without PGP verification"
+        if ! run_builder "$_dir" "$_mk --skippgpcheck"; then
+            warn "build failed for $_base"
+            return 1
+        fi
+    fi
+
+    _wanted=$(awk -v b="$_base" '$1 == b { print $2 }' "$WORK/wanted" | sort -u)
+    _ok=0
+    for _art in "$_dir"/*.pkg.tar*; do
+        [ -f "$_art" ] || continue
+        case "$_art" in *.sig) continue ;; esac
+        _an=$(bsdtar -xOf "$_art" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p' | head -1)
+        printf '%s\n' "$_wanted" | grep -qx "$_an" || continue
+        _why=$(awk -v n="$_an" '$2 == n { print $3; exit }' "$WORK/wanted")
+        install_arch_archive "$_art" "$_why" && _ok=1
+    done
+    for _deb in "$_dir"/*.deb; do
+        [ -f "$_deb" ] || continue
+        install_deb_file "$_deb" && _ok=1
+    done
+    [ "$_ok" -eq 1 ] || { warn "$_base built, but none of [$(echo $_wanted)] were produced"; return 1; }
+    return 0
+}
+
+# aur_install <pkgname...>: plan everything, install Debian deps once, then
+# build each pkgbase in dependency order.
+aur_install() {
+    local _rc _t _b _reason
+    work_init
+    _rc=0
+    _reason=explicit; [ "$PACMAN_ASDEPS" -eq 1 ] && _reason=dep
+    for _t in "$@"; do
+        aur_plan "$_t" "$_reason" || { _rc=$?; warn "cannot install '$_t' from the AUR"; return "$_rc"; }
+    done
+    install_apt_plan
+    ensure_rust
+    while IFS= read -r _b; do
+        build_base "$_b" || return 1
+    done < "$WORK/order"
+    return 0
+}
+
+# ── .deb conversion ─────────────────────────────────────────────────
+install_deb_file() {
+    local _deb _dpkg
+    _deb="$1"
+    _dpkg=$(dpkg-deb -f "$_deb" Package 2>/dev/null | head -1)
+    [ -n "$_dpkg" ] || { warn "not a Debian package: $1"; return 1; }
+    case "$_deb" in /*) ;; *) _deb="$PWD/$_deb" ;; esac
+    if ! apt_do install "$_deb"; then
+        # apt can refuse a local .deb when a dependency is missing; dpkg
+        # plus -f install resolves what apt could not.
+        dpkg -i "$_deb" 2>/dev/null
+        apt_do install -f
+        dpkg --configure -a >/dev/null 2>&1 || true
+    fi
+    deb_installed "$_dpkg" && return 0
+    warn "install failed for $_dpkg"
+    return 1
+}
+
+# Shared-library dependencies of the ELF files under <root>, computed by
+# Debian's own dpkg-shlibdeps (accurate versions, t64 names, …).
+shlib_depends() {
+    command -v dpkg-shlibdeps >/dev/null 2>&1 || return 0
+    _root="$1"
+    _elfs=$(find "$_root" -path "$_root/DEBIAN" -prune -o -type f -size +0 -print 2>/dev/null | while IFS= read -r _f; do
+        [ "$(head -c 4 "$_f" 2>/dev/null | tail -c 3)" = ELF ] && printf '%s\n' "$_f"
+    done)
+    [ -n "$_elfs" ] || return 0
+    _libdirs=$(printf '%s\n' "$_elfs" | grep -E '\.so(\.|$)' | xargs -r -n1 dirname | sort -u | sed 's/^/-l/')
+    _t=$(mktemp -d) || return 0
+    mkdir -p "$_t/debian"
+    printf 'Source: zyvon-aur\n\nPackage: zyvon-aur\nArchitecture: any\n' > "$_t/debian/control"
+    # shellcheck disable=SC2086
+    (cd "$_t" && printf '%s\n' "$_elfs" | xargs -r -d '\n' dpkg-shlibdeps -O --ignore-missing-info --warnings=0 $_libdirs -e 2>/dev/null) \
+        | sed -n 's/^shlibs:Depends=//p' | head -1
+    rm -rf "$_t"
+}
+
+# Maintainer script: the Arch .INSTALL functions + libalpm hook equivalents.
+write_maint_scripts() {
+    _root="$1"; _pkg="$2"; _ver="$3"; _install="$4"
+    _hooks=""
+    [ -d "$_root/usr/lib/sysusers.d" ] && _hooks="$_hooks
+command -v systemd-sysusers >/dev/null 2>&1 && systemd-sysusers || true"
+    [ -d "$_root/usr/lib/tmpfiles.d" ] && _hooks="$_hooks
+command -v systemd-tmpfiles >/dev/null 2>&1 && systemd-tmpfiles --create || true"
+    [ -d "$_root/usr/lib/systemd" ] && _hooks="$_hooks
+[ -d /run/systemd/system ] && systemctl daemon-reload >/dev/null 2>&1 || true"
+    [ -d "$_root/usr/lib/udev/rules.d" ] && _hooks="$_hooks
+command -v udevadm >/dev/null 2>&1 && udevadm control --reload >/dev/null 2>&1 || true"
+    [ -d "$_root/usr/share/glib-2.0/schemas" ] && _hooks="$_hooks
+command -v glib-compile-schemas >/dev/null 2>&1 && glib-compile-schemas /usr/share/glib-2.0/schemas || true"
+    [ -d "$_root/usr/share/icons/hicolor" ] && _hooks="$_hooks
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true"
+    [ -d "$_root/usr/share/applications" ] && _hooks="$_hooks
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q || true"
+    [ -d "$_root/usr/share/mime/packages" ] && _hooks="$_hooks
+command -v update-mime-database >/dev/null 2>&1 && update-mime-database /usr/share/mime || true"
+    [ -d "$_root/usr/share/fonts" ] && _hooks="$_hooks
+command -v fc-cache >/dev/null 2>&1 && fc-cache -s >/dev/null 2>&1 || true"
+    [ -d "$_root/usr/share/info" ] && _hooks="$_hooks
+for f in /usr/share/info/*.info*; do [ -f \"\$f\" ] && install-info \"\$f\" /usr/share/info/dir >/dev/null 2>&1; done; true"
+
+    _fn=""
+    [ -n "$_install" ] && [ -f "$_install" ] && _fn=$(cat "$_install")
+
+    for _s in postinst prerm postrm; do
+        case "$_s" in
+            postinst) _call='case "$1" in configure)
+    if [ -n "$2" ]; then type post_upgrade >/dev/null 2>&1 && post_upgrade "$NEWV" "$2"
+    else type post_install >/dev/null 2>&1 && post_install "$NEWV"; fi ;;
+esac'
+                      _extra="ldconfig 2>/dev/null || true$_hooks" ;;
+            prerm)    _call='case "$1" in remove) type pre_remove >/dev/null 2>&1 && pre_remove "$NEWV" ;;
+    upgrade) type pre_upgrade >/dev/null 2>&1 && pre_upgrade "$2" "$NEWV" ;; esac'
+                      _extra="" ;;
+            postrm)   _call='case "$1" in remove|purge) type post_remove >/dev/null 2>&1 && post_remove "$NEWV" ;; esac'
+                      _extra='ldconfig 2>/dev/null || true' ;;
+        esac
+        [ -n "$_fn" ] || [ -n "$_extra" ] || continue
+        {
+            printf '#!/bin/bash\n# generated by the zyvon OS pacman wrapper for %s\nNEWV=%s\n' "$_pkg" "$_ver"
+            if [ -n "$_fn" ]; then
+                printf '(\n%s\n%s\n) >/dev/null 2>&1 || true\n' "$_fn" "$_call"
+            fi
+            printf '%s\nexit 0\n' "$_extra"
+        } > "$_root/DEBIAN/$_s"
+        chmod 0755 "$_root/DEBIAN/$_s"
+    done
+}
+
+# Never let an AUR package's conflicts= remove a core Debian package.
+protected_pkg() {
+    case "$1" in
+        libc6|libc-bin|dpkg|apt|bash|dash|coreutils|systemd|systemd-sysv|init|sudo|base-files|\
+        pacman-package-manager|libgcc-s1|libstdc++6|util-linux|login|passwd|mount|tar|gzip|grep|sed)
+            return 0 ;;
+    esac
+    [ "$(dpkg-query -W -f='${Essential}' "$1" 2>/dev/null)" = yes ] && return 0
+    case "$(dpkg-query -W -f='${Priority}' "$1" 2>/dev/null)" in required|important) return 0 ;; esac
+    return 1
+}
+
+join_list() { sed '/^$/d' | awk '!s[$0]++' | paste -sd, - | sed 's/,/, /g'; }
+
+# install_arch_archive <file> [explicit|dep]: .pkg.tar.* → native .deb.
+install_arch_archive() {
+    _file="$1"; _why="${2:-explicit}"
+    [ -f "$_file" ] || { warn "no such package: $_file"; return 1; }
+
+    _info=$(bsdtar -xOf "$_file" .PKGINFO 2>/dev/null) || { warn "$_file is not an Arch package"; return 1; }
+    _pkgname=$(printf '%s\n' "$_info" | sed -n 's/^pkgname = //p' | head -1)
+    _pkgver=$(printf '%s\n' "$_info"  | sed -n 's/^pkgver = //p'  | head -1)
+    _pkgdesc=$(printf '%s\n' "$_info" | sed -n 's/^pkgdesc = //p' | head -1)
+    _pkgarch=$(printf '%s\n' "$_info" | sed -n 's/^arch = //p'    | head -1)
+    _url=$(printf '%s\n' "$_info"     | sed -n 's/^url = //p'     | head -1)
+    [ -n "$_pkgname" ] && [ -n "$_pkgver" ] || { warn "invalid .PKGINFO in $_file"; return 1; }
+
+    _debname=$(deb_name "$_pkgname")
+    _debver=$(deb_version "$_pkgver")
+    case "$_pkgarch" in
+        x86_64)  _debarch=amd64 ;;
+        aarch64) _debarch=arm64 ;;
+        any)     _debarch=all ;;
+        *)       _debarch=$(dpkg --print-architecture) ;;
+    esac
+
+    _tmp=$(mktemp -d "/var/tmp/pacman-deb-XXXXXX") || return 1
+    bsdtar -xpf "$_file" -C "$_tmp" 2>/dev/null || { rm -rf "$_tmp"; warn "extract failed: $_file"; return 1; }
+    _install_script=""
+    if [ -f "$_tmp/.INSTALL" ]; then
+        _install_script="$_tmp.install"
+        cp "$_tmp/.INSTALL" "$_install_script"
+    fi
+    rm -f "$_tmp/.PKGINFO" "$_tmp/.MTREE" "$_tmp/.BUILDINFO" "$_tmp/.INSTALL" "$_tmp/.CHANGELOG"
+    # Arch is /usr-merged like Debian 13, but a package must not ship the
+    # top-level symlinked dirs as real directories.
+    for _d in bin sbin lib lib64; do
+        if [ -d "$_tmp/$_d" ] && [ ! -L "$_tmp/$_d" ]; then
+            mkdir -p "$_tmp/usr/$_d"; cp -a "$_tmp/$_d/." "$_tmp/usr/$_d/" && rm -rf "${_tmp:?}/$_d"
+        fi
+    done
+    # Arch packages never ship /usr/local; anything there came from Debian's
+    # setuptools/pip defaults during the build — it belongs in /usr.
+    if [ -d "$_tmp/usr/local" ]; then
+        cp -a "${_tmp:?}/usr/local/." "$_tmp/usr/" && rm -rf "${_tmp:?}/usr/local"
+    fi
+    # Python modules: Arch installs into /usr/lib/python3.X/site-packages,
+    # Debian's interpreter only searches /usr/lib/python3/dist-packages.
+    for _sp in "$_tmp"/usr/lib/python3*/site-packages "$_tmp"/usr/lib/python3.*/dist-packages; do
+        [ -d "$_sp" ] || continue
+        mkdir -p "$_tmp/usr/lib/python3/dist-packages"
+        cp -a "$_sp/." "$_tmp/usr/lib/python3/dist-packages/" && rm -rf "$_sp"
+        rmdir "$(dirname "$_sp")" 2>/dev/null || true
+    done
+    mkdir -p "$_tmp/DEBIAN"
+
+    # Depends: mapped Arch deps + dpkg-shlibdeps.
+    _deps=""
+    if [ "${PACMAN_NODEPS:-0}" -ne 1 ]; then
+        _deps=$(
+            for _d in $(printf '%s\n' "$_info" | sed -n 's/^depend = //p'); do
+                _dn="${_d%%[<>=]*}"
+                case "$_dn" in *.so|*.so.*|rust|cargo|rustup) continue ;; esac
+                if deb_installed "$(deb_name "$_dn")" && [ -f "$AUR_META/$_dn.PKGINFO" ]; then
+                    deb_name "$_dn"; echo; continue
+                fi
+                _r=$(resolve_runtime "$_dn")
+                if [ -n "$_r" ]; then printf '%s\n' "$_r"; continue; fi
+                # An AUR package providing it (built earlier in this run).
+                for _m in "$AUR_META"/*.PKGINFO; do
+                    [ -f "$_m" ] || continue
+                    if sed -n 's/^provides = //p' "$_m" | sed 's/[<>=].*//' | grep -qx "$_dn"; then
+                        deb_name "$(sed -n 's/^pkgname = //p' "$_m" | head -1)"; echo; break
+                    fi
+                done
+            done | grep -vx "$_debname" | join_list)
+        _shl=$(shlib_depends "$_tmp")
+        [ -n "$_shl" ] && _deps="${_deps:+$_deps, }$_shl"
+    fi
+
+    _provides=$(printf '%s\n' "$_info" | sed -n 's/^provides = //p' | sed 's/[<>=].*//' \
+        | grep -Ev '\.so(\.|$)' | while IFS= read -r _p; do deb_name "$_p"; echo; done \
+        | grep -vx "$_debname" | join_list)
+    _conflicts=$(printf '%s\n' "$_info" | sed -n 's/^\(conflict\|replaces\) = //p' | sed 's/[<>=].*//' \
+        | grep -Ev '\.so(\.|$)' | while IFS= read -r _p; do
+            _c=$(deb_name "$_p"); [ "$_c" = "$_debname" ] && continue
+            protected_pkg "$_c" || printf '%s\n' "$_c"
+        done | join_list)
+    _size=$(du -sk --exclude=DEBIAN "$_tmp" 2>/dev/null | cut -f1)
+
+    {
+        printf 'Package: %s\n' "$_debname"
+        printf 'Version: %s\n' "$_debver"
+        printf 'Architecture: %s\n' "$_debarch"
+        printf 'Maintainer: zyvon OS AUR <aur@zyvon.download>\n'
+        printf 'Section: aur\n'
+        printf 'Priority: optional\n'
+        [ -n "$_size" ] && printf 'Installed-Size: %s\n' "$_size"
+        [ -n "$_deps" ] && printf 'Depends: %s\n' "$_deps"
+        [ -n "$_provides" ] && printf 'Provides: %s\n' "$_provides"
+        [ -n "$_conflicts" ] && printf 'Conflicts: %s\nReplaces: %s\n' "$_conflicts" "$_conflicts"
+        [ -n "$_url" ] && printf 'Homepage: %s\n' "$_url"
+        printf 'Description: %s\n' "$(printf '%s' "${_pkgdesc:-AUR package $_pkgname}" | tr '\n' ' ')"
+        printf ' Built from the Arch User Repository (%s %s) by zyvon OS.\n' "$_pkgname" "$_pkgver"
+    } > "$_tmp/DEBIAN/control"
+    # Config files under /etc keep local edits across upgrades (pacman backup=).
+    if [ -d "$_tmp/etc" ]; then
+        (cd "$_tmp" && find etc -type f | sed 's|^|/|') > "$_tmp/DEBIAN/conffiles"
+        [ -s "$_tmp/DEBIAN/conffiles" ] || rm -f "$_tmp/DEBIAN/conffiles"
+    fi
+    write_maint_scripts "$_tmp" "$_pkgname" "$_pkgver" "$_install_script"
+    rm -f "$_install_script"
+
+    _debout="/var/tmp/${_debname}_$(printf '%s' "$_debver" | tr ':' '%')_${_debarch}.deb"
+    if ! dpkg-deb --build --root-owner-group -Zxz "$_tmp" "$_debout" >/dev/null 2>"$_tmp.err"; then
+        warn "could not build a .deb for $_pkgname: $(head -3 "$_tmp.err")"
+        rm -rf "$_tmp" "$_tmp.err"
+        return 1
+    fi
+    rm -rf "$_tmp" "$_tmp.err"
+
+    if ! install_deb_file "$_debout"; then
+        rm -f "$_debout"
+        return 1
+    fi
+    rm -f "$_debout"
+    [ "$_why" = dep ] && apt-mark auto "$_debname" >/dev/null 2>&1
+
+    mkdir -p "$AUR_META"
+    printf '%s\n' "$_info" > "$AUR_META/$_pkgname.PKGINFO"
+    printf 'reason = %s\n' "$_why" >> "$AUR_META/$_pkgname.PKGINFO"
+    record_aur_pkg "$_pkgname"
+    log "  [ok] $_pkgname $_pkgver installed (as $_debname $_debver)"
+    return 0
+}
+
+# ── AUR bookkeeping ─────────────────────────────────────────────────
+record_aur_pkg() {
+    [ -n "$1" ] || return 0
+    mkdir -p "$ZYVON_STATE" 2>/dev/null || return 0
+    for _path in "$AUR_LIST" "$AUR_LIST_LEGACY"; do
+        # Keep the legacy file alive only on machines that have it.
+        [ "$_path" = "$AUR_LIST_LEGACY" ] && [ ! -e "$_path" ] && continue
+        grep -qx "$1" "$_path" 2>/dev/null || printf '%s\n' "$1" >> "$_path"
+    done
+}
+
+aur_installed_list() {
+    { cat "$AUR_LIST" "$AUR_LIST_LEGACY" 2>/dev/null; } | sed '/^$/d' | sort -u
+}
+
+# Drop entries (and metadata) of AUR packages that are no longer installed.
+prune_aur_list() {
+    for _path in "$AUR_LIST" "$AUR_LIST_LEGACY"; do
+        [ -e "$_path" ] || continue
+        _tmp="${_path}.tmp.$$"
+        : > "$_tmp"
+        while IFS= read -r _p; do
+            [ -n "$_p" ] || continue
+            if pkg_installed "$_p"; then printf '%s\n' "$_p" >> "$_tmp"
+            else rm -f "$AUR_META/$_p.PKGINFO"; fi
+        done < "$_path"
+        mv "$_tmp" "$_path"
+    done
+}
+
+# Installed Arch version of an AUR package ("" if unknown).
+aur_installed_version() {
+    _v=$(sed -n 's/^pkgver = //p' "$AUR_META/$1.PKGINFO" 2>/dev/null | head -1)
+    [ -n "$_v" ] && { printf '%s' "$_v"; return 0; }
+    dpkg-query -W -f='${Version}' "$(deb_name "$1")" 2>/dev/null
+}
+
+# ── libalpm databases (for yay / paru / makepkg -s) ─────────────────
+# local db  /var/lib/pacman/local — one entry per installed Debian package
+#           (provides its Arch names: gtk3, python-requests, libz.so, …)
+#           plus one entry per AUR package with its real Arch version.
+#           Rebuilt after every dpkg run (apt hook).
+# sync db   /var/lib/pacman/sync/zyvon-debian.db — every package apt can
+#           install, so AUR helpers resolve Debian dependencies as "repo"
+#           packages and hand them to this wrapper (pacman -S → apt).
+#           Rebuilt after every apt update (apt hook).
+ALPM_REPO=zyvon-debian
+
+# awk program shared by both databases. Input rows (tab-separated):
+#   name  version  reason  description
+# mode=dirs prints the entry directory names; mode=files writes desc files.
+ALPM_AWK='
+function av(v,  i, r) {
+    gsub(/~/, ".", v); gsub(/[^A-Za-z0-9.+:_-]/, ".", v)
+    i = match(v, /-[^-]*$/)
+    if (i) { r = substr(v, i); v = substr(v, 1, i - 1); gsub(/-/, ".", v); return v r }
+    return v "-0"
+}
+FILENAME == aliasf { al[$1] = al[$1] $2 "\n"; next }
+FILENAME == sof    { so[$1] = so[$1] $2 "\n"; next }
+{
+    n = $1; sub(/:.*/, "", n); if (n == "" || seen[n]++) next
+    v = av($2); e = n "-" v
+    if (mode == "dirs") { print dir "/" e; next }
+    p = al[n] so[n]
+    if (n ~ /^python3-./)      p = p "python-" substr(n, 9) "\n"
+    if (n ~ /^lib.+-perl$/)    p = p "perl-" substr(n, 4, length(n) - 8) "\n"
+    if (n ~ /^node-./)         p = p "nodejs-" substr(n, 6) "\n"
+    f = dir "/" e "/desc"
+    if (kind == "sync") printf "%%FILENAME%%\n%s-x86_64.deb\n\n", e > f
+    printf "%%NAME%%\n%s\n\n%%VERSION%%\n%s\n\n%%DESC%%\n%s\n\n%%ARCH%%\nx86_64\n\n", n, v, $4 > f
+    if (kind == "local") printf "%%INSTALLDATE%%\n%s\n\n%%REASON%%\n%s\n\n%%VALIDATION%%\nnone\n\n", now, $3 > f
+    if (p != "") printf "%%PROVIDES%%\n%s\n", p > f
+    close(f)
+    if (kind == "local") { f = dir "/" e "/files"; printf "%%FILES%%\n\n" > f; close(f) }
+}'
+
+alpm_aliases() {   # "debian-package<TAB>arch-name" for the first runtime package of each map row
+    arch_map_table | awk -F'|' '$2 != "-" { split($2, a, " "); print a[1] "\t" $1 }'
+}
+
+alpm_write_entries() {   # <dir> <local|sync> <rows-file> <alias-file> <so-file>
+    awk -F'\t' -v mode=dirs -v dir="$1" -v kind="$2" -v aliasf="$4" -v sof="$5" -v now="$(date +%s)" \
+        "$ALPM_AWK" "$4" "$5" "$3" | xargs -r mkdir -p
+    awk -F'\t' -v mode=files -v dir="$1" -v kind="$2" -v aliasf="$4" -v sof="$5" -v now="$(date +%s)" \
+        "$ALPM_AWK" "$4" "$5" "$3"
+}
+
+alpm_desc() {   # name version desc reason provides(multi-line) depends(multi-line)
+    printf '%%NAME%%\n%s\n\n%%VERSION%%\n%s\n\n%%DESC%%\n%s\n\n%%ARCH%%\nx86_64\n\n' "$1" "$2" "$3"
+    printf '%%BUILDDATE%%\n%s\n\n%%INSTALLDATE%%\n%s\n\n%%PACKAGER%%\nzyvon OS\n\n' "$(date +%s)" "$(date +%s)"
+    printf '%%SIZE%%\n0\n\n%%REASON%%\n%s\n\n%%VALIDATION%%\nnone\n\n' "$4"
+    [ -n "$5" ] && printf '%%PROVIDES%%\n%s\n\n' "$5"
+    [ -n "$6" ] && printf '%%DEPENDS%%\n%s\n\n' "$6"
+    return 0
+}
+
+alpm_sync() {
+    [ "$(id -u)" -eq 0 ] || return 0
+    command -v dpkg-query >/dev/null 2>&1 || return 0
+    _db=/var/lib/pacman/local
+    _new=/var/lib/pacman/.local.zyvon.$$
+    rm -rf "$_new"; mkdir -p "$_new" /var/lib/pacman/sync || return 0
+    echo 9 > "$_new/ALPM_DB_VERSION"
+    _t="$_new/.tmp"; mkdir -p "$_t"
+
+    apt-mark showauto 2>/dev/null | sed 's/:.*//' > "$_t/auto"
+    dpkg-query -W -f='${db:Status-Abbrev}\t${Package}\t${Version}\t${binary:Summary}\n' 2>/dev/null \
+        | awk -F'\t' -v autof="$_t/auto" 'BEGIN { while ((getline l < autof) > 0) a[l] = 1 }
+              $1 ~ /^.i/ { n = $2; sub(/:.*/, "", n); print n "\t" $3 "\t" (n in a ? 1 : 0) "\t" $4 }' > "$_t/rows"
+    alpm_aliases > "$_t/alias"
+    # Sonames each installed package ships (libz.so.1 → libz.so=1-64).
+    find /var/lib/dpkg/info -name '*.list' -print0 2>/dev/null | xargs -0 -r awk '
+        FNR == 1 { p = FILENAME; sub(/^.*\//, "", p); sub(/\.list$/, "", p); sub(/:.*/, "", p) }
+        $0 ~ /^\/(usr\/)?lib(\/x86_64-linux-gnu)?\/[^\/]+\.so\.[0-9]+$/ {
+            f = $0; sub(/^.*\//, "", f); i = index(f, ".so.")
+            print p "\t" substr(f, 1, i + 2) "=" substr(f, i + 4) "-64"
+        }' | sort -u > "$_t/so"
+    echo "dash	sh" >> "$_t/alias"
+    alpm_write_entries "$_new" local "$_t/rows" "$_t/alias" "$_t/so"
+    rm -rf "$_t"
+
+    # AUR packages: their own entries with the real Arch metadata.
+    for _m in "$AUR_META"/*.PKGINFO; do
+        [ -f "$_m" ] || continue
+        _n=$(sed -n 's/^pkgname = //p' "$_m" | head -1)
+        _v=$(sed -n 's/^pkgver = //p' "$_m" | head -1)
+        [ -n "$_n" ] && [ -n "$_v" ] || continue
+        deb_installed "$(deb_name "$_n")" || continue
+        # The dpkg-side entry of the same package would shadow it.
+        rm -rf "$_new/$(deb_name "$_n")"-[0-9]* 2>/dev/null
+        _r=0; grep -qx 'reason = dep' "$_m" && _r=1
+        mkdir -p "$_new/$_n-$_v"
+        alpm_desc "$_n" "$_v" "$(sed -n 's/^pkgdesc = //p' "$_m" | head -1)" "$_r" \
+            "$(sed -n 's/^provides = //p' "$_m")" "$(sed -n 's/^depend = //p' "$_m")" \
+            > "$_new/$_n-$_v/desc"
+        printf '%%FILES%%\n\n' > "$_new/$_n-$_v/files"
+    done
+    rm -rf "$_db.zyvon-old"
+    [ -d "$_db" ] && mv "$_db" "$_db.zyvon-old"
+    mv "$_new" "$_db" && rm -rf "$_db.zyvon-old"
+}
+
+# The zyvon-debian sync repo: everything apt can install, as libalpm sees it.
+alpm_repo_sync() {
+    [ "$(id -u)" -eq 0 ] || return 0
+    command -v bsdtar >/dev/null 2>&1 || return 0
+    _t=$(mktemp -d /var/tmp/zyvon-alpm-repo.XXXXXX) || return 0
+    apt-cache dumpavail 2>/dev/null | awk '
+        /^Package: /      { n = $2 }
+        /^Version: /      { v = $2 }
+        /^Architecture: / { a = $2 }
+        /^Description: /  { d = substr($0, 14) }
+        /^$/ { if (n != "" && (a == "all" || a == "amd64")) print n "\t" v "\t0\t" d; n = v = a = d = "" }
+        END  { if (n != "" && (a == "all" || a == "amd64")) print n "\t" v "\t0\t" d }' > "$_t/rows"
+    alpm_aliases > "$_t/alias"; echo "dash	sh" >> "$_t/alias"
+    : > "$_t/so"
+    mkdir -p "$_t/db"
+    alpm_write_entries "$_t/db" sync "$_t/rows" "$_t/alias" "$_t/so"
+    mkdir -p /var/lib/pacman/sync
+    if (cd "$_t/db" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort | bsdtar -czf "$_t/repo.db" --no-recursion -T -) 2>/dev/null; then
+        mv -f "$_t/repo.db" "/var/lib/pacman/sync/$ALPM_REPO.db"
+    fi
+    rm -rf --one-file-system "$_t"
+}
+
+# makepkg shim (/usr/local/bin/makepkg): before a real build it installs
+# the Debian -dev packages the PKGBUILD needs, so yay/paru/makepkg -s
+# builds of C/C++ software find their headers.
+MAKEPKG_SHIM_VERSION=2
+write_makepkg_shim() {
+    cat > /usr/local/bin/makepkg.zyvon-new <<'SHIM'
+#!/bin/sh
+# zyvon OS makepkg shim v2 — installs the Debian build dependencies
+# (runtime libraries + -dev headers) of the PKGBUILD in the current
+# directory, then runs the real makepkg. Managed by the pacman wrapper.
+REAL=/usr/bin/makepkg
+if [ -z "${ZYVON_MAKEPKG_INNER:-}" ] && [ -f PKGBUILD ]; then
+    case " $* " in
+        *" --printsrcinfo "*|*" --verifysource "*|*" --packagelist "*|*" -g "*|*" --geninteg "*|*" --nobuild "*|*" -o "*|*" --version "*|*" -V "*|*" --help "*|*" -h "*) ;;
+        *)
+            if [ "$(id -u)" -eq 0 ]; then
+                /usr/local/bin/pacman --zyvon-builddeps "$PWD" || true
+            elif sudo -n true 2>/dev/null; then
+                sudo -n /usr/local/bin/pacman --zyvon-builddeps "$PWD" || true
+            else
+                echo ":: zyvon: to install Debian build headers for this PKGBUILD run: sudo pacman --zyvon-builddeps ." >&2
+            fi ;;
+    esac
+fi
+export GOTOOLCHAIN="${GOTOOLCHAIN:-auto}"
+export DEB_PYTHON_INSTALL_LAYOUT="${DEB_PYTHON_INSTALL_LAYOUT:-deb}"
+# Arch ABI shims (wide ncurses as -lncurses, …) — see the pacman wrapper.
+if [ -d /var/lib/zyvon/archcompat/lib ]; then
+    export LIBRARY_PATH="/var/lib/zyvon/archcompat/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export PKG_CONFIG_PATH="/var/lib/zyvon/archcompat/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
+exec "$REAL" "$@"
+SHIM
+    chmod 0755 /usr/local/bin/makepkg.zyvon-new
+    mv -f /usr/local/bin/makepkg.zyvon-new /usr/local/bin/makepkg
+}
+
+# Keep the AUR integration intact on every machine, including ones that
+# got this wrapper through an update payload: apt hook, makepkg shim,
+# makepkg.conf arch fix, ALPM db marker.
+selfheal() {
+    [ "$(id -u)" -eq 0 ] || return 0
+    _hook=/etc/apt/apt.conf.d/99zyvon-alpm
+    if ! grep -q 'zyvon-alpm-repo' "$_hook" 2>/dev/null && [ -d /etc/apt/apt.conf.d ]; then
+        cat > "$_hook" <<'HOOK'
+// zyvon OS: keep the libalpm databases (yay/paru/makepkg) in sync with apt.
+// local db after every dpkg run, the zyvon-debian sync repo after apt update.
+DPkg::Post-Invoke { "if [ -x /usr/local/bin/pacman ]; then /usr/local/bin/pacman --zyvon-alpm-sync >/dev/null 2>&1 || true; fi"; };
+APT::Update::Post-Invoke-Success { "if [ -x /usr/local/bin/pacman ]; then /usr/local/bin/pacman --zyvon-alpm-repo >/dev/null 2>&1 || true; fi"; };
+HOOK
+    fi
+    if [ -f /etc/pacman.conf ] && ! grep -q "^\[$ALPM_REPO\]" /etc/pacman.conf; then
+        cat >> /etc/pacman.conf <<CONF
+
+# zyvon OS: Debian packages (apt) as a libalpm repository, so AUR helpers
+# resolve Debian dependencies; installs go through the pacman wrapper.
+[$ALPM_REPO]
+SigLevel = Never
+Server = file:///var/lib/pacman/$ALPM_REPO
+CONF
+    fi
+    if [ ! -s "/var/lib/pacman/sync/$ALPM_REPO.db" ] && [ "${ZYVON_NO_REPO_BUILD:-0}" -ne 1 ]; then
+        alpm_repo_sync
+    fi
+    if [ -x "$REAL_MAKEPKG" ] && ! grep -q "makepkg shim v$MAKEPKG_SHIM_VERSION" /usr/local/bin/makepkg 2>/dev/null; then
+        write_makepkg_shim
+    fi
+    # Debian 13's makepkg 7.0.0-1 ships "git clone ---mirror" (three dashes):
+    # every git source — every -git AUR package — fails with "unknown option
+    # `-mirror'". Re-applied whenever a makepkg update restores the file.
+    _gitsh=/usr/share/makepkg/source/git.sh
+    if [ -f "$_gitsh" ] && grep -q -- ' ---mirror ' "$_gitsh"; then
+        sed -i 's/ ---mirror / --mirror /' "$_gitsh"
+    fi
+    if [ -f /etc/makepkg.conf ] && grep -q 'uname -p' /etc/makepkg.conf; then
+        sed -i 's|\$(uname -p)|$(uname -m)|g' /etc/makepkg.conf
+    fi
+    if [ ! -f /var/lib/pacman/local/ALPM_DB_VERSION ]; then
+        mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
+        echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
+    fi
+    if [ -f /var/lib/promptli/aur-pkgs ] && [ ! -f "$AUR_LIST" ]; then
+        mkdir -p "$ZYVON_STATE" && cp /var/lib/promptli/aur-pkgs "$AUR_LIST"
+    fi
+}
+
+# ── Upgrades ────────────────────────────────────────────────────────
+# Prints "name installed-version aur-version" for each outdated AUR
+# package. VCS packages (-git/-svn/…) only with --devel.
+aur_outdated() {
+    _list=$(aur_installed_list)
+    [ -n "$_list" ] || return 0
+    _q=""
+    for _p in $_list; do _q="$_q&arg[]=$(urlenc "$_p")"; done
+    _j=$(aur_get "$AUR_URL/rpc/v5/info?${_q#&}") || { warn "the AUR is unreachable — cannot check AUR updates"; return 1; }
+    printf '%s' "$_j" | jq -r '.results[] | "\(.Name)\t\(.Version)"' | while IFS="$(printf '\t')" read -r _n _av; do
+        pkg_installed "$_n" || continue
+        _iv=$(aur_installed_version "$_n")
+        [ -n "$_iv" ] || continue
+        case "$_n" in
+            *-git|*-svn|*-hg|*-bzr|*-darcs|*-fossil|*-cvs)
+                [ "${PACMAN_DEVEL:-0}" -eq 1 ] && printf '%s %s %s\n' "$_n" "$_iv" "$_av"
+                continue ;;
+        esac
+        if command -v vercmp >/dev/null 2>&1 && [ -f "$AUR_META/$_n.PKGINFO" ]; then
+            [ "$(vercmp "$_iv" "$_av")" -lt 0 ] && printf '%s %s %s\n' "$_n" "$_iv" "$_av"
+        else
+            dpkg --compare-versions "$_iv" lt "$(deb_version "$_av")" && printf '%s %s %s\n' "$_n" "$_iv" "$_av"
+        fi
+    done
+    return 0
+}
+
+aur_upgrade() {
+    local _out _f _n _b
+    _out=$(aur_outdated) || return 1
+    if [ -z "$_out" ]; then
+        log ":: AUR packages are up to date"
+        return 0
+    fi
+    log ":: AUR upgrades:"
+    printf '%s\n' "$_out" | awk '{ printf "   %-28s %s -> %s\n", $1, $2, $3 }'
+    _f=0
+    for _n in $(printf '%s\n' "$_out" | awk '{print $1}'); do
+        work_init
+        if aur_plan "$_n" explicit; then
+            # keep the dependency reason of packages that were pulled in as deps
+            grep -qx 'reason = dep' "$AUR_META/$_n.PKGINFO" 2>/dev/null && sed -i "s/^\([^ ]* $_n\) explicit$/\1 dep/" "$WORK/wanted"
+            install_apt_plan; ensure_rust
+            while IFS= read -r _b; do build_base "$_b" || { _f=1; break; }; done < "$WORK/order"
+        else
+            _f=1
+        fi
+        work_cleanup
+    done
+    return "$_f"
+}
+
+# ── Chaotic-AUR (prebuilt) fallback ─────────────────────────────────
+chaotic_fallback() {
+    _pkg="$1"
+    command -v curl >/dev/null 2>&1 || return 1
+    _index="/var/tmp/pacman-chaotic-index.html"
+    if [ ! -s "$_index" ] || [ -n "$(find "$_index" -mmin +10 2>/dev/null)" ]; then
+        curl -sfL --max-time 40 "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/" -o "$_index" || return 1
+    fi
+    _file=$(grep -o "\"${_pkg}-[0-9r][^\"/]*-x86_64\.pkg\.tar\.zst\"" "$_index" 2>/dev/null | head -1 | tr -d '"')
+    [ -n "$_file" ] || return 1
+    log ":: $_pkg could not be built — installing the prebuilt Chaotic-AUR package"
+    _dest="/var/tmp/$_file"
+    curl -sfL --max-time 600 "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/$_file" -o "$_dest" || return 1
+    install_arch_archive "$_dest" explicit
+    _rc=$?
+    rm -f "$_dest"
+    return $_rc
+}
+
+# Turn pacman-style flags into a plain package name list on stdout.
+package_args() {
+    _skip=0
+    for _a in "$@"; do
+        if [ "$_skip" -eq 1 ]; then _skip=0; continue; fi
+        case "$_a" in
+            --config|--root|--dbpath|--cachedir) _skip=1 ;;
+            -*) ;;
+            *) printf '%s\n' "${_a#*/}" ;;
+        esac
+    done
+}
+
+# ── Option normalization ────────────────────────────────────────────
+# Accept every option real pacman accepts: values are consumed, no-value
+# flags are remembered where a backend can honour them.
+PACMAN_NEEDED=0
+PACMAN_NODEPS=0
+PACMAN_DEVEL=0
+PACMAN_ASDEPS=0
+PACMAN_OVERWRITE=""
+
+OP=""
+for _a in "$@"; do
+    case "$_a" in
+        --needed) PACMAN_NEEDED=1 ;;
+        --nodeps|-d|-dd) PACMAN_NODEPS=1 ;;
+        --devel) PACMAN_DEVEL=1 ;;
+        --asdeps) PACMAN_ASDEPS=1 ;;
+        --overwrite=*) PACMAN_OVERWRITE="${_a#--overwrite=}" ;;
+    esac
+done
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --config|--root|-r|--dbpath|-b|--cachedir|--gpgdir|--logfile|--sysroot|--hookdir|--arch)
+            [ "$#" -ge 2 ] && shift; shift ;;
+        --overwrite) [ "$#" -ge 2 ] && { PACMAN_OVERWRITE="$2"; shift; }; shift ;;
+        --needed|--nodeps|-d|-dd|--devel|--overwrite=*|--noconfirm|--noprogressbar|--disable-download-timeout|--asdeps|--asexplicit|--verbose|-v|--debug|--color|--color=*|--confirm|--ask|--ask=*|--print|--print-format=*|--ignore=*|--ignoregroup=*|--assume-installed=*|--quiet|-q)
+            shift ;;
+        *) break ;;
+    esac
+done
+
+OP="${1:-}"
+case "$OP" in
+    --sync)       OP="-S" ;;
+    --refresh)    OP="-Sy" ;;
+    --sysupgrade) OP="-Su" ;;
+    --query)      OP="-Q" ;;
+    --remove)     OP="-R" ;;
+    --upgrade)    OP="-U" ;;
+    --deptest)    OP="-T" ;;
+    --database)   OP="-D" ;;
+    --files)      OP="-F" ;;
+    --version)    OP="-V" ;;
+    --help)       OP="-h" ;;
+esac
+# Split short flags (pacman -S -y -u, pacman -Q -m — AUR helpers pass them
+# that way) merge into the operation, as real pacman does.
+case "$OP" in
+    -S*|-Q*|-R*)
+        _opl=$(printf '%s' "$OP" | cut -c2)
+        case "$_opl" in S) _ok=yuscwpai ;; Q) _ok=mqedtiloskuna ;; R) _ok=nscud ;; esac
+        _first="$1"; shift
+        _keep=""
+        for _a in "$@"; do
+            case "$_a" in
+                -[a-z]|-[a-z][a-z]|-[a-z][a-z][a-z])
+                    _letters=$(printf '%s' "${_a#-}" | tr -d "$_ok")
+                    if [ -z "$_letters" ]; then OP="$OP${_a#-}"; continue; fi ;;
+            esac
+            _keep="$_keep$(printf '%s' "$_a" | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/") "
+        done
+        eval "set -- \"\$_first\" $_keep"
+        ;;
+esac
+# Normalize the letter order of combined short ops (-Syu == -Suy, -Rns == -Rsn).
+case "$OP" in
+    -S*|-Q*|-R*)
+        _head=$(printf '%s' "$OP" | cut -c2)
+        _rest=$(printf '%s' "$OP" | cut -c3- | fold -w1 | sort | tr -d '\n')
+        OP="-$_head$_rest" ;;
+esac
+
+case "$OP" in
+    -Q*q*) case "$OP" in -Qq|-Qmq|-Qdqt) ;; *) OP=$(printf '%s' "$OP" | tr -d q) ;; esac ;;
+esac
+
+NEED_ROOT=1
+case "$OP" in
+    -Q*|-Ss*|-Si*|-T*|-F*|-V|-h|help|"") NEED_ROOT=0 ;;
+esac
+
+if [ "$(id -u)" -ne 0 ] && [ "$NEED_ROOT" -eq 1 ]; then
+    SELF=$(command -v "$0" 2>/dev/null || printf '%s' "$0")
+    if command -v sudo >/dev/null 2>&1; then
+        exec sudo -E "$SELF" "$@"
+    fi
+    warn "root is required; run this command with sudo"
+    exit 1
+fi
+
+if [ "$NEED_ROOT" -eq 1 ]; then
+    case "$OP" in
+        --zyvon-alpm-sync|--zyvon-alpm-repo|--zyvon-selfheal)
+            # Maintenance only (apt hooks, image build): no build user needed.
+            ZYVON_NO_REPO_BUILD=1; BUILD_USER=root; BUILD_HOME=/root ;;
+        *)
+            BUILD_USER=$(pick_build_user)
+            BUILD_HOME=$(build_home_of "$BUILD_USER") ;;
+    esac
+    selfheal
+fi
+
+# pacman -S <pkg...>: Debian first, then the AUR (with its AUR dependency
+# tree), then <pkg>-bin, then a prebuilt Chaotic-AUR package.
+install_pkgs() {
+    local _failed _skip _dlonly _pkg _repo _debs _rc
+    _failed=0; _skip=0; _dlonly=0
+    for _pkg in "$@"; do
+        if [ "$_skip" -eq 1 ]; then _skip=0; continue; fi
+        case "$_pkg" in
+            --config|--root|--dbpath|--cachedir|--overwrite) _skip=1; continue ;;
+            --download-only|-w) _dlonly=1; continue ;;
+            -*) continue ;;
+        esac
+        _repo=""
+        case "$_pkg" in */*) _repo="${_pkg%%/*}"; _pkg="${_pkg#*/}" ;; esac
+        _pkg="${_pkg%%[<>=]*}"
+        [ -n "$_pkg" ] || continue
+
+        if pkg_installed "$_pkg"; then
+            if grep -qx "$_pkg" "$AUR_LIST" 2>/dev/null && [ "$PACMAN_NEEDED" -eq 0 ]; then
+                log "[ok] $_pkg is already installed (AUR) — 'pacman -Sua' upgrades AUR packages"
+            else
+                log "[ok] $_pkg is already installed"
+            fi
+            continue
+        fi
+
+        # Debian: the exact name or its Arch→Debian mapping (python-foo →
+        # python3-foo, pacman → pacman-package-manager, …). Dependencies that
+        # makepkg -s / yay pass with --asdeps also get their -dev headers.
+        _debs=""
+        if [ "$_repo" != aur ]; then
+            if [ "$PACMAN_ASDEPS" -eq 1 ]; then
+                _debs=$(resolve_build "$_pkg" 2>/dev/null)
+            else
+                _debs=$(RESOLVE_STRICT=1 resolve_runtime "$_pkg" 2>/dev/null)
+            fi
+        fi
+        if [ -n "$_debs" ]; then
+            _debs=$(printf '%s\n' "$_debs" | tr '\n' ' ')
+            log ":: installing $_pkg from Debian ($_debs)"
+            # shellcheck disable=SC2086
+            if [ "$_dlonly" -eq 1 ]; then
+                apt_do install --download-only $_debs && continue
+            elif apt_do install $_debs; then
+                [ "$PACMAN_ASDEPS" -eq 1 ] && apt-mark auto $_debs >/dev/null 2>&1
+                continue
+            fi
+            warn "apt install failed for $_pkg — trying the AUR"
+        fi
+        if [ "$_dlonly" -eq 1 ]; then
+            warn "download-only (-w) is not supported for AUR builds — skipping '$_pkg'"
+            _failed=1; continue
+        fi
+
+        ensure_tools
+        # Go AUR helpers: the prebuilt -bin needs no compiler at all.
+        case "$_pkg" in
+            yay|paru) aur_install "${_pkg}-bin" && { work_cleanup; continue; }; work_cleanup ;;
+        esac
+        aur_install "$_pkg"; _rc=$?
+        work_cleanup
+        [ "$_rc" -eq 0 ] && continue
+        if [ "$_rc" -eq 1 ] && [ "${_pkg%-bin}" = "$_pkg" ]; then
+            work_init
+            if aur_info "${_pkg}-bin" 2>/dev/null; then
+                work_cleanup
+                log ":: trying ${_pkg}-bin"
+                aur_install "${_pkg}-bin" && { work_cleanup; continue; }
+            fi
+            work_cleanup
+        fi
+        [ -z "${PACMAN_NO_CHAOTIC:-}" ] && chaotic_fallback "$_pkg" && continue
+        warn "could not install '$_pkg' (Debian, AUR, Chaotic-AUR all failed)"
+        _failed=1
+    done
+    alpm_sync
+    return "$_failed"
+}
+
+# pacman -Syu: refresh, upgrade, OS release layer, AUR upgrades, and any
+# extra packages requested after the flags.
+full_update() {
+    local _f _up _extra
+    _f=0
+    apt_update || _f=1
+    apt_do upgrade || _f=1
+    apt_do install -f || true
+    dpkg --configure -a >/dev/null 2>&1 || true
+    for _up in zyvon-update promptli-update; do
+        if command -v "$_up" >/dev/null 2>&1; then
+            log ":: applying the zyvon OS release layer"
+            "$_up" --apply || warn "zyvon OS release layer failed (packages are still updated)"
+            break
+        fi
+    done
+    if [ -n "$(aur_installed_list)" ]; then
+        ensure_tools
+        aur_upgrade || _f=1
+    fi
+    _extra=$(package_args "$@")
+    if [ -n "$_extra" ]; then
+        # shellcheck disable=SC2086
+        install_pkgs $_extra || _f=1
+    fi
+    alpm_sync
+    return "$_f"
+}
+
+aur_search() {
+    command -v jq >/dev/null 2>&1 || return 0
+    _j=$(aur_get "$AUR_URL/rpc/v5/search/$(urlenc "$1")?by=name-desc") || return 0
+    printf '%s' "$_j" | jq -r '.results | sort_by(-.Popularity) | .[:40][] |
+        "aur/\(.Name) \(.Version) (+\(.NumVotes))\(if .OutOfDate then " [out of date]" else "" end)\n    \(.Description // "")"'
+}
+
+aur_show() {
+    command -v jq >/dev/null 2>&1 || return 1
+    _j=$(aur_get "$AUR_URL/rpc/v5/info?arg[]=$(urlenc "$1")") || return 1
+    printf '%s' "$_j" | jq -e '.resultcount > 0' >/dev/null 2>&1 || return 1
+    printf '%s' "$_j" | jq -r '.results[0] |
+        "Repository      : aur\nName            : \(.Name)\nVersion         : \(.Version)\nDescription     : \(.Description // "")\nURL             : \(.URL // "")\nLicenses        : \((.License // []) | join(" "))\nProvides        : \((.Provides // []) | join(" "))\nDepends On      : \((.Depends // []) | join(" "))\nMake Deps       : \((.MakeDepends // []) | join(" "))\nConflicts With  : \((.Conflicts // []) | join(" "))\nMaintainer      : \(.Maintainer // "orphan")\nVotes           : \(.NumVotes)\nOut Of Date     : \(if .OutOfDate then "yes" else "no" end)\nAUR URL         : https://aur.archlinux.org/packages/\(.Name)"'
+}
+
+case "$OP" in
+    -V)
+        log "pacman (zyvon OS wrapper) $PACMAN_WRAPPER_VERSION"
+        log "Debian/apt frontend; AUR packages are built with makepkg into native .debs"
+        [ -x "$REAL_MAKEPKG" ] && log "makepkg: $($REAL_MAKEPKG --version 2>/dev/null | head -1)"
+        ;;
+
+    --zyvon-alpm-sync)
+        alpm_sync
+        ;;
+
+    --zyvon-selfheal)
+        alpm_sync
+        ;;
+
+    --zyvon-alpm-repo)
+        alpm_repo_sync
+        ;;
+
+    --zyvon-builddeps)
+        # Install the Debian packages a PKGBUILD needs to build (used by the
+        # makepkg shim; AUR-only deps are left to the AUR helper).
+        _d="${2:-$PWD}"
+        [ -f "$_d/PKGBUILD" ] || { warn "no PKGBUILD in $_d"; exit 2; }
+        work_init
+        if [ ! -s "$_d/.SRCINFO" ] || [ "$_d/PKGBUILD" -nt "$_d/.SRCINFO" ]; then
+            cp -a "$_d" "$WORK/build/src"; chown -R "$BUILD_USER" "$WORK/build/src"
+            rm -f "$WORK/build/src/.SRCINFO"; srcinfo_ensure "$WORK/build/src"; _si="$WORK/build/src"
+        else
+            _si="$_d"
+        fi
+        NO_AUR_DEPS=1
+        for _n in $(srcinfo_pkgnames "$_si"); do
+            for _k in depends makedepends checkdepends; do
+                for _x in $(srcinfo_get "$_si" "$_n" "$_k"); do plan_dep "$_x" build; done
+            done
+        done
+        install_apt_plan
+        grep -qx rust "$WORK/flags" && ! command -v cargo >/dev/null 2>&1 && apt_do install rustup
+        archcompat_refresh
+        exit 0
+        ;;
+
+    -S)
+        shift
+        install_pkgs "$@"
+        exit $?
+        ;;
+
+    -U)
+        shift
+        _failed=0; _skip=0
+        for _f in "$@"; do
+            if [ "$_skip" -eq 1 ]; then _skip=0; continue; fi
+            case "$_f" in
+                --config|--root|--dbpath|--cachedir|--overwrite) _skip=1; continue ;;
+                -*) continue ;;
+            esac
+            case "$_f" in
+                *.deb) install_deb_file "$_f" || _failed=1; continue ;;
+            esac
+            if [ "$PACMAN_NEEDED" -eq 1 ]; then
+                _npkg=$(bsdtar -xOf "$_f" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p' | head -1)
+                if [ -n "$_npkg" ] && pkg_installed "$_npkg"; then
+                    log "[ok] $_npkg is already installed (--needed)"
+                    continue
+                fi
+            fi
+            _reason=explicit
+            case " $* " in *" --asdeps "*) _reason=dep ;; esac
+            install_arch_archive "$_f" "$_reason" || _failed=1
+        done
+        alpm_sync
+        exit "$_failed"
+        ;;
+
+    -T)
+        shift
+        _missing=0
+        for _p in "$@"; do
+            case "$_p" in -*) continue ;; esac
+            _n="${_p%%[<>=]*}"
+            [ -n "$_n" ] || continue
+            case "$_n" in
+                *.so|*.so.*)
+                    ldconfig -p 2>/dev/null | grep -q "^[[:space:]]*${_n%%.so*}\.so" || { printf '%s\n' "$_p"; _missing=1; }
+                    continue ;;
+                rust|cargo) command -v cargo >/dev/null 2>&1 || { printf '%s\n' "$_p"; _missing=1; }; continue ;;
+            esac
+            _ok=0
+            for _c in $(resolve_runtime "$_n" 2>/dev/null) "$_n" "$(deb_name "$_n")"; do
+                deb_installed "$_c" && { _ok=1; break; }
+            done
+            [ "$_ok" -eq 0 ] && aur_side_provides "$_n" && _ok=1
+            [ "$_ok" -eq 0 ] && { printf '%s\n' "$_p"; _missing=1; }
+        done
+        [ "$_missing" -eq 0 ] || exit 127
+        ;;
+
+    -D)
+        shift
+        _mark=""
+        case " $* " in *" --asdeps "*) _mark=auto ;; *" --asexplicit "*) _mark=manual ;; esac
+        [ -n "$_mark" ] || exit 0
+        for _p in $(package_args "$@"); do
+            apt-mark "$_mark" "$(deb_name "$_p")" >/dev/null 2>&1 || true
+            if [ -f "$AUR_META/$_p.PKGINFO" ]; then
+                sed -i '/^reason = /d' "$AUR_META/$_p.PKGINFO"
+                [ "$_mark" = auto ] && echo 'reason = dep' >> "$AUR_META/$_p.PKGINFO" || echo 'reason = explicit' >> "$AUR_META/$_p.PKGINFO"
+            fi
+        done
+        alpm_sync
+        ;;
+
+    -Sy|-Syy)
+        shift
+        apt_update || exit 1
+        if [ -n "$(package_args "$@")" ]; then
+            install_pkgs "$@"
+            exit $?
+        fi
+        exit 0
+        ;;
+
+    -Su)
+        shift
+        _f=0
+        apt_do upgrade || _f=1
+        [ -n "$(aur_installed_list)" ] && { ensure_tools; aur_upgrade || _f=1; }
+        alpm_sync
+        exit "$_f"
+        ;;
+
+    -Sua|-Saau|-Sau)
+        ensure_tools
+        aur_upgrade
+        _rc=$?
+        alpm_sync
+        exit $_rc
+        ;;
+
+    -Suy|-Suyy)
+        shift
+        full_update "$@"
+        exit $?
+        ;;
+
+    -Sw)
+        shift
+        _names=$(package_args "$@")
+        [ -n "$_names" ] || exit 2
+        # shellcheck disable=SC2086
+        apt_do install --download-only $_names
+        exit $?
+        ;;
+
+    -Sp)
+        shift
+        _names=$(package_args "$@")
+        [ -n "$_names" ] || exit 2
+        # shellcheck disable=SC2086
+        apt-get $APT_OPTS install --print-uris -qq $_names | cut -d"'" -f2
+        exit $?
+        ;;
+
+    -Ss)
+        shift
+        _q=$(package_args "$@" | head -1)
+        [ -n "$_q" ] || exit 2
+        _hits=$(apt-cache search "$_q" 2>/dev/null | sed 's/^\([^ ]*\) - \(.*\)$/debian\/\1\n    \2/')
+        [ -n "$_hits" ] && printf '%s\n' "$_hits"
+        _aur=$(aur_search "$_q")
+        [ -n "$_aur" ] && printf '%s\n' "$_aur"
+        [ -n "$_hits$_aur" ] || exit 1
+        ;;
+
+    -Si)
+        shift
+        _rc=0
+        for _p in $(package_args "$@"); do
+            if apt_has "$_p"; then apt-cache show --no-all-versions "$_p"
+            else aur_show "$_p" || { warn "package '$_p' was not found"; _rc=1; }
+            fi
+        done
+        exit $_rc
+        ;;
+
+    -Q)
+        shift
+        _names=$(package_args "$@")
+        if [ -n "$_names" ]; then
+            _rc=0
+            for _p in $_names; do
+                _v=$(dpkg-query -W -f='${Version}' "$_p" 2>/dev/null) \
+                  || _v=$(aur_installed_version "$_p" 2>/dev/null)
+                if [ -n "$_v" ] && pkg_installed "$_p"; then printf '%s %s\n' "$_p" "$_v"
+                else warn "package '$_p' was not found"; _rc=1; fi
+            done
+            exit $_rc
+        fi
+        dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 2>/dev/null | awk '$1 ~ /^.i/ { print $2, $3 }' | sort
+        ;;
+
+    -Qq)
+        dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 ~ /^.i/ { print $2 }'
+        ;;
+
+    -Qm)
+        for _p in $(aur_installed_list); do
+            pkg_installed "$_p" && printf '%s %s\n' "$_p" "$(aur_installed_version "$_p")"
+        done
+        ;;
+
+    -Qmq)
+        aur_installed_list
+        ;;
+
+    -Qu|-Qau)
+        [ "$OP" = -Qu ] && apt list --upgradable 2>/dev/null | sed -n 's|^\([^/]*\)/[^ ]* \([^ ]*\) [^ ]* \[upgradable from: \([^]]*\)\]|\1 \3 -> \2|p'
+        BUILD_USER=nobody; work_init
+        aur_outdated | awk '{ print $1, $2, "->", $3 }'
+        ;;
+
+    -Qi)
+        shift
+        [ -n "${1:-}" ] || exit 0
+        dpkg-query -s "$1" 2>/dev/null || dpkg-query -s "$(deb_name "$1")" 2>/dev/null \
+            || { warn "package '$1' is not installed"; exit 1; }
+        ;;
+
+    -Qo)
+        shift
+        [ -n "${1:-}" ] || exit 0
+        dpkg -S "$1" 2>/dev/null || { warn "no package owns $1"; exit 1; }
+        ;;
+
+    -Qs)
+        shift
+        dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' 2>/dev/null \
+            | awk '$1 ~ /^.i/ { print $2, $3 }' | grep -i -- "${1:-}" || exit 1
+        ;;
+
+    -R|-Rc|-Rdd|-Rd)
+        shift
+        _names=$(package_args "$@")
+        [ -n "$_names" ] || exit 0
+        _debs=$(for _p in $_names; do deb_installed "$_p" && echo "$_p" || deb_name "$_p"; echo; done | sed '/^$/d')
+        [ "$OP" = -Rdd ] && warn "-Rdd: apt always checks dependencies; removing only the named packages"
+        # shellcheck disable=SC2086
+        apt_do remove $_debs
+        _rc=$?
+        prune_aur_list; alpm_sync
+        exit $_rc
+        ;;
+
+    -Rs|-Rcs|-Rn|-Rns|-Rcns|-Rnsu|-Rsu)
+        shift
+        _names=$(package_args "$@")
+        [ -n "$_names" ] || exit 0
+        _debs=$(for _p in $_names; do deb_installed "$_p" && echo "$_p" || deb_name "$_p"; echo; done | sed '/^$/d')
+        case "$OP" in *n*) _verb=purge ;; *) _verb=remove ;; esac
+        # shellcheck disable=SC2086
+        apt_do "$_verb" $_debs
+        _rc=$?
+        case "$OP" in *s*) apt_do autoremove ;; esac
+        prune_aur_list; alpm_sync
+        exit $_rc
+        ;;
+
+    -Ql)
+        shift
+        [ -n "${1:-}" ] || exit 0
+        for _p in "$@"; do
+            dpkg -L "$_p" 2>/dev/null || dpkg -L "$(deb_name "$_p")" 2>/dev/null || exit 1
+        done | sed "s|^|$1 |"
+        ;;
+
+    -Qe)
+        apt-mark showmanual 2>/dev/null || true
+        ;;
+
+    -Qd)
+        apt-mark showauto 2>/dev/null || true
+        ;;
+
+    -Qdt|-Qdqt)
+        apt-get $APT_OPTS autoremove --dry-run 2>/dev/null | sed -n 's/^Remv \([^ ]*\).*/\1/p' || true
+        ;;
+
+    -Qk|-Qkk)
+        dpkg --verify 2>/dev/null || true
+        ;;
+
+    -Qt)
+        apt-mark showmanual 2>/dev/null || true
+        ;;
+
+    -F|-F*)
+        warn "the pacman files database is not available on zyvon OS — try: dpkg -S <file>"
+        exit 1
+        ;;
+
+    -Sc|-Scc|-Sccc)
+        apt-get clean
+        rm -rf /var/tmp/zyvon-aur.* /var/tmp/pacman-deb-* /var/tmp/pacman-chaotic-index.html 2>/dev/null
+        ;;
+
+    -h|help|"")
+        cat <<'HELP'
+pacman (zyvon OS wrapper 3.0) — Debian packages with apt, AUR packages
+built natively with makepkg and installed as real .debs.
+
+  pacman -S <pkg>          install: Debian first, then the AUR (its AUR
+                           dependencies are built first, automatically)
+  pacman -S aur/<pkg>      force the AUR version
+  pacman -S --needed <pkg> skip packages that are already installed
+  pacman -Sy [<pkg>]       refresh package lists (then install <pkg>)
+  pacman -Syu [--devel]    refresh + upgrade Debian + zyvon release layer +
+                           AUR packages that have a newer version
+                           (--devel also rebuilds -git packages)
+  pacman -Su               upgrade Debian + AUR packages without refreshing
+  pacman -Sua              upgrade only AUR packages
+  pacman -Sw <pkg>         download the .debs without installing
+  pacman -Sp <pkg>         print the download URLs
+  pacman -Ss <query>       search Debian AND the AUR
+  pacman -Si <pkg>         package details (Debian, else AUR)
+  pacman -U <file>         install a .pkg.tar.* (or .deb)
+  pacman -Q [<pkg>]        list installed packages / one package's version
+  pacman -Qq               installed package names
+  pacman -Qm               AUR packages with their versions
+  pacman -Qu / -Qua        upgradable packages / upgradable AUR packages
+  pacman -Qi <pkg>         installed package details
+  pacman -Ql <pkg>         files of an installed package
+  pacman -Qo <file>        which package owns a file
+  pacman -Qs <query>       search installed packages
+  pacman -Qe / -Qd / -Qdt  explicit / dependency / orphaned packages
+  pacman -Qk               verify installed files
+  pacman -T <dep...>       print unsatisfied deps (exit 127 if any)
+  pacman -D --asdeps|--asexplicit <pkg>   change the install reason
+  pacman -R / -Rs / -Rns <pkg>   remove (+ unneeded deps, + config)
+  pacman -Sc               clear the apt cache and AUR build leftovers
+
+yay, paru and "makepkg -si" work too: a libalpm database mirrors dpkg, and
+a makepkg shim installs the Debian -dev headers a PKGBUILD needs.
+
+Long options (--sync, --query, --remove, --upgrade, --deptest, --database,
+--files, --needed, --noconfirm, --nodeps, --overwrite, --config FILE,
+--root DIR, --dbpath DIR, --cachedir DIR, --color, --verbose, …) are
+accepted. The files database (-F) is not available; use dpkg -S.
+HELP
+        ;;
+
+    *)
+        warn "unknown operation '$OP' — run: pacman --help"
+        exit 2
+        ;;
+esac
+exit 0
