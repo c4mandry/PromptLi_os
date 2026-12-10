@@ -11,7 +11,8 @@
 //!   zyvon-bootkey [--window MS] [--action CMD] [--no-hint] [--probe]
 //!
 //! `--probe` prints the keyboards found and the keys held right now (for
-//! testing), then exits.
+//! testing), then exits. `--held` exits 0 while any key is held, 1 otherwise
+//! (the recovery menu waits for the key to be released).
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -122,6 +123,7 @@ fn main() {
     let mut action = String::from("systemctl --no-block start zyvon-recovery.service");
     let mut hint = true;
     let mut probe = false;
+    let mut held_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -129,18 +131,23 @@ fn main() {
             "--action" => action = args.next().unwrap_or(action),
             "--no-hint" => hint = false,
             "--probe" => probe = true,
+            "--held" => held_only = true,
             "-V" | "--version" => {
                 println!("zyvon-bootkey {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             _ => {
-                eprintln!("usage: zyvon-bootkey [--window MS] [--action CMD] [--no-hint] [--probe]");
+                eprintln!("usage: zyvon-bootkey [--window MS] [--action CMD] [--no-hint] [--probe] [--held]");
                 exit(2);
             }
         }
     }
 
     let mut kb = Keyboards { open: HashMap::new() };
+    if held_only {
+        kb.rescan();
+        exit(if kb.held().is_empty() { 1 } else { 0 });
+    }
     if probe {
         kb.rescan();
         let n = kb.open.values().filter(|d| d.is_some()).count();

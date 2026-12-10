@@ -549,6 +549,19 @@ else
     echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
 fi
 
+# ── sshd: create missing host keys right before it starts ──
+# Debian's ssh.service runs `sshd -t` first, which fails with "no hostkeys
+# available" on an image without keys; the keygen units it relies on are
+# gated on first boot and never fire here. Ships to installed systems via
+# the update payload (all editions).
+mkdir -p "$INCLUDES/etc/systemd/system/ssh.service.d"
+cat > "$INCLUDES/etc/systemd/system/ssh.service.d/zyvon-hostkeys.conf" << 'X'
+[Service]
+ExecStartPre=
+ExecStartPre=/usr/bin/ssh-keygen -A
+ExecStartPre=/usr/sbin/sshd -t
+X
+
 # ── Edition 4 (Fast): boot straight into zyvon, no bootloader in the way ──
 # UEFI firmware starts the kernel directly (EFI stub, trial-booted once
 # before it becomes the default), GRUB stays as a hidden fallback, and
@@ -1695,14 +1708,15 @@ if [ "$EDITION" = 2 ]; then
     for u in ssh-keygen.service sshd-keygen.service; do
         [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
-    # The image ships a machine-id, so the keygen unit's
-    # ConditionFirstBoot never fires (live OR installed) — generate the
-    # host keys NOW so sshd works on the live ISO out of the box.
-    ssh-keygen -A 2>/dev/null || true
     # dash is the user shell — make sure chsh accepts it.
     grep -qx /bin/dash /etc/shells || echo /bin/dash >> /etc/shells
     echo "[✓] Edition 2 sshd enabled"
 fi
+
+# No SSH host keys in the image: every machine (live or installed) makes its
+# own on sshd's first start (ssh.service.d/zyvon-hostkeys.conf). Keys baked
+# in here would be shared by every install made from this ISO.
+rm -f /etc/ssh/ssh_host_*
 EOF
 chmod +x config/hooks/normal/9999-zyvon-customize.hook.chroot
 
@@ -1800,7 +1814,7 @@ UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
 # the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
-UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d \
+UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/systemd/system/ssh.service.d \
   etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \

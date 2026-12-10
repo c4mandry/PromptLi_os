@@ -371,6 +371,20 @@ fn finish_release_layer() {
         ],
     );
 
+    // New/changed unit drop-ins from the payload (sshd host keys): reload,
+    // and bring sshd up if it is enabled — it failed on every boot before
+    // (no host keys in the image). Open SSH sessions survive a restart.
+    proc::run_capture_combined(
+        "sh",
+        &[
+            "-c",
+            "systemctl daemon-reload 2>/dev/null; \
+             if systemctl is-enabled --quiet ssh 2>/dev/null; then \
+                 systemctl reset-failed ssh 2>/dev/null; systemctl restart ssh 2>&1 || true; \
+             fi",
+        ],
+    );
+
     // Edition 4 (Fast): direct boot + hidden GRUB + the hold-a-key recovery
     // window (no-op on other editions). Runs before the update-grub below
     // so the hidden-menu defaults land in the regenerated grub.cfg.
