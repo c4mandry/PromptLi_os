@@ -10,8 +10,10 @@ set -eu
 
 OUT="$1"
 LIVE="${2:-$(cd "$(dirname "$0")/.." && pwd)/output}"
+# Edition 1 builds write latest.json, edition N builds latest-N.json.
 M="$OUT/latest.json"
-[ -f "$M" ] && [ -d "$LIVE" ] || { echo "usage: $0 <build-output-dir> [served-dir]" >&2; exit 1; }
+[ -f "$M" ] || M=$(ls "$OUT"/latest-[0-9].json 2>/dev/null | head -1)
+[ -n "$M" ] && [ -f "$M" ] && [ -d "$LIVE" ] || { echo "usage: $0 <build-output-dir> [served-dir]" >&2; exit 1; }
 
 V=$(jq -r .version "$M"); E=$(jq -r '.edition // 1' "$M")
 ISO=$(jq -r .iso_filename "$M"); UPD=$(jq -r .update_filename "$M")

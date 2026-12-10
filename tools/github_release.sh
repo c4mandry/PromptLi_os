@@ -10,7 +10,8 @@ set -eu
 
 OUT="$1"
 MANIFEST="$OUT/latest.json"
-[ -f "$MANIFEST" ] || { echo "error: no $MANIFEST" >&2; exit 1; }
+[ -f "$MANIFEST" ] || MANIFEST=$(ls "$OUT"/latest-[0-9].json 2>/dev/null | head -1)
+[ -n "$MANIFEST" ] && [ -f "$MANIFEST" ] || { echo "error: no manifest in $OUT" >&2; exit 1; }
 
 TOKEN="${GITHUB_TOKEN:-}"
 if [ -z "$TOKEN" ]; then
@@ -32,11 +33,11 @@ fi
 
 REPO="${ZYVON_GITHUB_REPO:-c4mandry/PromptLi_os}"
 
-python3 - "$TOKEN" "$REPO" "$OUT" << 'PY'
+python3 - "$TOKEN" "$REPO" "$OUT" "$MANIFEST" << 'PY'
 import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
-token, repo, out = sys.argv[1:4]
-m = json.load(open(os.path.join(out, "latest.json")))
+token, repo, out, manifest = sys.argv[1:5]
+m = json.load(open(manifest))
 version, edition, ename = m["version"], m.get("edition", 1), m.get("edition_name", "")
 tag = f"v{version}"
 H = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json",
