@@ -1,0 +1,17 @@
+[Unit]
+Description=zyvon boot window (hold any key for recovery)
+DefaultDependencies=no
+After=systemd-udev-trigger.service systemd-vconsole-setup.service
+Wants=systemd-udev-trigger.service
+Conflicts=shutdown.target
+Before=shutdown.target
+# Not on the live medium; `zyvon.nokey` on the kernel command line skips it.
+ConditionPathExists=!/run/live/medium
+ConditionKernelCommandLine=!zyvon.nokey
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zyvon-bootkey --window 1500
+
+[Install]
+WantedBy=sysinit.target

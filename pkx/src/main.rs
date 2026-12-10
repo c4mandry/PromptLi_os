@@ -61,10 +61,20 @@ Pacman-style flags (single dash, combinable):\n\
   -U <file>              install a local .deb (or .pkg.tar.zst via pacman)\n\
   -V, -v                 print the pkx version\n\
   -h, --help             this help\n\
+  Any other pacman operation (-Sw, -Sc, -Rs, -Qo, -Ql, -Qe, -Qu, -Qua, -Sua,\n\
+  -Syyu, -Qdt, -D, -T, ...) runs through zyvon's pacman unchanged.\n\
 \n\
-Long commands (same things):\n\
-  install | search | remove | purge | update | upgrade | refresh | list\n\
-  info | clean\n\
+Every apt command works too, with all its options, as with apt:\n\
+  install | reinstall | remove | purge | autoremove | autopurge | update\n\
+  upgrade | full-upgrade | search | show | list | policy | download | source\n\
+  build-dep | satisfy | changelog | depends | rdepends | madison | hold\n\
+  unhold | showmanual | clean | autoclean | ...\n\
+  Options can come before or after the command:\n\
+    pkx install --no-install-recommends -t trixie-backports foo\n\
+    pkx -y --no-install-recommends install foo\n\
+    pkx install foo=1.2-1   pkx install foo/trixie-backports   pkx install ./x.deb\n\
+  pacman options (--needed, --asdeps, --devel, --overwrite <glob>) go to\n\
+  the AUR builder, apt options go to apt.\n\
 \n\
 Examples:\n\
   pkx install neofetch      Debian first; builds from the AUR when Debian\n\
@@ -77,10 +87,11 @@ Examples:\n\
   pkx -Rns zoom             remove zoom, its config, and now-unused deps\n\
   pkx -U ./app.deb          install a downloaded .deb with deps resolved\n\
   pkx -Qm                   what came from outside Debian (AUR/Chaotic)\n\
-  pkx update                alias for -Syu\n\
+  pkx update                refresh the package lists (like apt update)\n\
+  pkx up                    full update (alias for -Syu)\n\
 \n\
-Root is used automatically where required (install/remove/update);\n\
-search/list/info run unprivileged.\n\
+Any user can run pkx: sudo is used automatically where root is needed\n\
+(install/remove/update/...); search/list/info run unprivileged.\n\
 No config files, no state to sync — pkx starts instantly and delegates\n\
 to the backend that owns each source."
     );
@@ -296,9 +307,12 @@ fn aur_backend() -> Option<String> {
     None
 }
 
+/// Can apt install this name right now? A simulated install is exact:
+/// `apt-cache show` also succeeds for a purely virtual package that has no
+/// installation candidate (apt would then fail and waste a round trip).
 fn pkg_in_apt(pkg: &str) -> bool {
-    Command::new("apt-cache")
-        .args(["show", pkg])
+    Command::new("apt-get")
+        .args(["-s", "-qq", "install", pkg])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -557,51 +571,209 @@ fn cmd_install(args: &[String]) {
     cmd_install_flags(args, false);
 }
 
-/// Install, optionally refreshing the package lists first (`pkx -Sy pkg`).
-/// apt-get install flags pkx understands well enough to forward.
-const APT_INSTALL_FLAGS: [&str; 18] = [
-    "--no-install-recommends",
-    "--install-recommends",
-    "--no-install-suggests",
-    "--install-suggests",
-    "--no-upgrade",
-    "--only-upgrade",
-    "--reinstall",
-    "--allow-downgrades",
-    "--download-only",
-    "--mark-auto",
-    "--fix-broken",
-    "-f",
-    "--dry-run",
-    "--simulate",
-    "-s",
-    "-q",
-    "-qq",
-    "--quiet",
+/// apt options whose value is the NEXT argument (`-t trixie-backports`).
+const APT_VALUE_OPTS: [&str; 9] = [
+    "-t",
+    "--target-release",
+    "--default-release",
+    "-o",
+    "--option",
+    "-c",
+    "--config-file",
+    "-a",
+    "--host-architecture",
 ];
 
+/// Options only pacman / the AUR builder understands; apt would reject them.
+const PACMAN_ONLY_OPTS: [&str; 11] = [
+    "--noconfirm",
+    "--confirm",
+    "--needed",
+    "--asdeps",
+    "--asexplicit",
+    "--devel",
+    "--nodeps",
+    "--noprogressbar",
+    "--skippgpcheck",
+    "--overwrite",
+    "--aur",
+];
+
+/// Long command words; options typed before one of these (apt style,
+/// `pkx -y --no-install-recommends install foo`) are moved after it.
+const LONG_VERBS: [&str; 40] = [
+    "install", "reinstall", "remove", "purge", "autoremove", "autopurge", "update",
+    "upgrade", "full-upgrade", "dist-upgrade", "search", "show", "info", "list",
+    "policy", "download", "source", "build-dep", "clean", "autoclean", "satisfy",
+    "check", "changelog", "hold", "unhold", "showpkg", "depends", "rdepends",
+    "madison", "add", "del", "rm", "up", "refresh", "installed", "find", "in",
+    "i", "showmanual", "showauto",
+];
+
+/// An argument list split into apt options, pacman options and names.
+#[derive(Debug, Default, PartialEq)]
+struct Parsed {
+    apt: Vec<String>,
+    pacman: Vec<String>,
+    names: Vec<String>,
+}
+
+impl Parsed {
+    fn apt_has(&self, opts: &[&str]) -> bool {
+        self.apt.iter().any(|a| opts.contains(&a.as_str()))
+    }
+}
+
+fn parse_opts(args: &[String]) -> Parsed {
+    let mut p = Parsed::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            p.names.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if !(a.len() > 1 && a.starts_with('-')) {
+            p.names.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        let key = a.split('=').next().unwrap_or(a);
+        if PACMAN_ONLY_OPTS.contains(&key) {
+            p.pacman.push(args[i].clone());
+            if key == "--overwrite" && !a.contains('=') && i + 1 < args.len() {
+                p.pacman.push(args[i + 1].clone());
+                i += 1;
+            }
+        } else {
+            p.apt.push(args[i].clone());
+            if APT_VALUE_OPTS.contains(&a) && i + 1 < args.len() {
+                p.apt.push(args[i + 1].clone());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    p
+}
+
+/// `-S…`, `-Q…`, `-R…`, `-U`, `-D…`, `-T`, `-F…`: a pacman operation.
+fn is_pacman_op(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 2
+        && b[0] == b'-'
+        && b"SQRUDTF".contains(&b[1])
+        && b[2..].iter().all(u8::is_ascii_alphabetic)
+}
+
+/// `-Syyu`, `-Suy`, `-Syy`, … → the canonical `-Syu` / `-Sy` / `-Su`.
+fn canon_sync(tok: &str) -> &str {
+    let Some(rest) = tok.strip_prefix("-S") else { return tok };
+    if rest.is_empty() || !rest.bytes().all(|c| c == b'y' || c == b'u') {
+        return tok;
+    }
+    match (rest.contains('y'), rest.contains('u')) {
+        (true, true) => "-Syu",
+        (true, false) => "-Sy",
+        _ => "-Su",
+    }
+}
+
+/// Move apt-style leading options behind the command word.
+fn normalize_args(args: Vec<String>) -> Vec<String> {
+    let Some(first) = args.first().map(String::as_str) else { return args };
+    if !first.starts_with('-') || is_pacman_op(first) {
+        return args;
+    }
+    if classify(first) != "unknown" && first != "-y" {
+        return args;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !(a.len() > 1 && a.starts_with('-')) {
+            if LONG_VERBS.contains(&a) {
+                let mut out = vec![args[i].clone()];
+                out.extend(args[..i].iter().cloned());
+                out.extend(args[i + 1..].iter().cloned());
+                return out;
+            }
+            return args;
+        }
+        if APT_VALUE_OPTS.contains(&a) {
+            i += 1;
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Hand a pacman operation to zyvon's pacman as typed (it elevates itself).
+fn pacman_passthrough(args: &[String]) -> ! {
+    let Some(bin) = aur_backend() else {
+        eprintln!("pkx: zyvon's pacman is not installed (reinstall with: sudo zyvon-update)");
+        exit(1);
+    };
+    let err = Command::new(&bin).args(args).exec();
+    eprintln!("pkx: could not run {bin}: {err}");
+    exit(1);
+}
+
+/// A name apt must handle itself: `foo=1.2`, `foo/trixie-backports`, a path.
+fn apt_only_name(name: &str) -> bool {
+    name.contains('=') || name.contains('/') || name.ends_with(".deb")
+}
+
+/// Install, optionally refreshing the package lists first (`pkx -Sy pkg`).
+/// apt options go to apt (all of them, values included), pacman-only
+/// options go to the AUR builder; everything else is a package name.
 fn cmd_install_flags(args: &[String], refresh: bool) {
-    // Flags (single-dash or --long) go to the backends; everything else is
-    // a package name. apt receives only flags it understands, the pacman
-    // wrapper receives everything (it ignores what it doesn't need).
-    let is_flag = |a: &str| a.len() > 1 && a.starts_with('-');
-    let flags: Vec<&str> = args.iter().map(String::as_str).filter(|a| is_flag(a)).collect();
-    let apt_flags: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .filter(|a| APT_INSTALL_FLAGS.contains(a))
-        .collect();
-    let pkgs: Vec<&String> = args.iter().filter(|a| !is_flag(a)).collect();
-    if pkgs.is_empty() {
+    let p = parse_opts(args);
+    let apt_flags: Vec<&str> = p.apt.iter().map(String::as_str).collect();
+    let flags: Vec<&str> = p.pacman.iter().map(String::as_str).collect();
+    if p.names.is_empty() {
+        if refresh {
+            cmd_refresh(&[]);
+            return;
+        }
         eprintln!("pkx: install needs at least one package name");
         exit(2);
     }
+    // --reinstall / --only-upgrade / --download-only / pinned versions are
+    // apt's job alone: never "already installed", never the AUR.
+    let apt_direct_opts = p.apt_has(&[
+        "--reinstall",
+        "--only-upgrade",
+        "--download-only",
+        "-d",
+        "--simulate",
+        "--dry-run",
+        "-s",
+        "--fix-broken",
+        "-f",
+    ]);
+    let pkgs: Vec<&String> = p.names.iter().collect();
     preflight();
     if refresh && apt_update() != 0 {
         eprintln!("pkx: apt update failed — continuing with the existing lists");
     }
     let mut failed = false;
     for pkg in pkgs {
+        if apt_direct_opts || apt_only_name(pkg) {
+            let arg = if pkg.ends_with(".deb") && !pkg.contains('/') {
+                format!("./{pkg}")
+            } else {
+                pkg.clone()
+            };
+            let mut argv: Vec<&str> = vec!["install"];
+            argv.extend(&apt_flags);
+            argv.push(&arg);
+            if apt(&argv) != 0 {
+                eprintln!("pkx: apt could not install {pkg}");
+                failed = true;
+            }
+            continue;
+        }
         if pkg_installed(pkg) {
             println!("[ok] {pkg} is already installed");
             continue;
@@ -711,8 +883,10 @@ fn cmd_remove(args: &[String]) {
         eprintln!("pkx: remove needs at least one package name");
         exit(2);
     }
+    let p = parse_opts(args);
     let mut argv: Vec<&str> = vec!["remove"];
-    argv.extend(args.iter().map(String::as_str));
+    argv.extend(p.apt.iter().map(String::as_str));
+    argv.extend(p.names.iter().map(String::as_str));
     exit(apt(&argv));
 }
 
@@ -727,9 +901,13 @@ fn cmd_refresh(_args: &[String]) {
 }
 
 /// `pkx -u` — upgrade installed packages (no list refresh).
-fn cmd_upgrade(_args: &[String]) {
+fn cmd_upgrade(args: &[String]) {
     preflight();
-    if apt(&["upgrade"]) != 0 {
+    let p = parse_opts(args);
+    let mut argv: Vec<&str> = vec!["upgrade"];
+    argv.extend(p.apt.iter().map(String::as_str));
+    argv.extend(p.names.iter().map(String::as_str));
+    if apt(&argv) != 0 {
         eprintln!("pkx: apt upgrade failed");
         exit(1);
     }
@@ -746,7 +924,10 @@ fn cmd_update(args: &[String]) {
         eprintln!("pkx: apt update failed");
         rc = 1;
     }
-    if apt(&["upgrade"]) != 0 {
+    let p = parse_opts(args);
+    let mut argv: Vec<&str> = vec!["upgrade"];
+    argv.extend(p.apt.iter().map(String::as_str));
+    if apt(&argv) != 0 {
         eprintln!("pkx: apt upgrade failed");
         rc = 1;
     }
@@ -760,7 +941,7 @@ fn cmd_update(args: &[String]) {
             break;
         }
     }
-    if !args.is_empty() {
+    if !p.names.is_empty() {
         cmd_install(args);
     }
     rebuild_aur();
@@ -931,8 +1112,10 @@ fn cmd_remove_purge(args: &[String]) {
         eprintln!("pkx: remove needs at least one package name");
         exit(2);
     }
+    let p = parse_opts(args);
     let mut argv: Vec<&str> = vec!["purge"];
-    argv.extend(args.iter().map(String::as_str));
+    argv.extend(p.apt.iter().map(String::as_str));
+    argv.extend(p.names.iter().map(String::as_str));
     let rc = apt(&argv);
     let _ = apt(&["autoremove"]);
     if rc != 0 {
@@ -1316,7 +1499,7 @@ fn classify(cmd: &str) -> &'static str {
         "-U" => "local-install",
         "-V" | "-v" | "--version" | "version" => "version",
         "-h" | "--help" | "help" => "help",
-        "clean" | "autoremove" => "clean",
+        "clean" => "clean",
         _ => "unknown",
     }
 }
@@ -1339,6 +1522,7 @@ fn apt_passthrough(args: &[String]) -> Option<i32> {
         "satisfy" | "satisfies" => (Tool::AptGet, vec!["satisfies"]),
         "autoclean" => (Tool::AptGet, vec!["autoclean"]),
         "autopurge" => (Tool::AptGet, vec!["autopurge"]),
+        "autoremove" => (Tool::AptGet, vec!["autoremove"]),
         "reinstall" => (Tool::AptGet, vec!["install", "--reinstall"]),
         "dselect-upgrade" => (Tool::AptGet, vec!["dselect-upgrade"]),
         "showpkg" | "depends" | "rdepends" | "madison" | "pkgnames" | "dump"
@@ -1355,8 +1539,9 @@ fn apt_passthrough(args: &[String]) -> Option<i32> {
     argv.extend(rest.iter().copied());
     let mutating = matches!(
         verb,
-        "full-upgrade" | "dist-upgrade" | "build-dep" | "satisfy" | "satisfies"
-            | "autopurge" | "reinstall" | "dselect-upgrade" | "hold" | "unhold"
+        "update" | "full-upgrade" | "dist-upgrade" | "build-dep" | "satisfy" | "satisfies"
+            | "autopurge" | "autoremove" | "autoclean" | "edit-sources" | "reinstall"
+            | "dselect-upgrade" | "hold" | "unhold"
             | "auto" | "manual" | "markauto" | "unmarkauto"
     );
     if mutating && !is_root() {
@@ -1391,13 +1576,22 @@ fn main() {
         libc_signal(SIGPIPE, SIG_DFL);
     }
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<String> = normalize_args(env::args().skip(1).collect());
     if args.is_empty() {
         usage();
         return;
     }
-    let (cmd, rest) = (args[0].as_str(), &args[1..]);
-    let op = classify(cmd);
+    let (cmd, rest) = (canon_sync(args[0].as_str()), &args[1..]);
+    let mut op = classify(cmd);
+    // `pkx list --upgradable`, `pkx list 'lib*'`: apt's list, untouched.
+    // `pkx -Q bash`, `pkx -Qm --foreign`: pacman's query, untouched.
+    let list_extra = rest.iter().any(|a| a != "--aur" && a != "-a");
+    if (op == "list" || op == "list-aur") && list_extra {
+        op = if cmd.starts_with('-') { "pacman" } else { "apt-list" };
+    }
+    if op == "unknown" && is_pacman_op(cmd) {
+        op = "pacman";
+    }
     root_for(op);
     match op {
         "install" => cmd_install(rest),
@@ -1417,6 +1611,12 @@ fn main() {
         "version" => println!("pkx {VERSION}"),
         "help" => usage(),
         "clean" => cmd_clean(rest),
+        "pacman" => pacman_passthrough(&args),
+        "apt-list" => {
+            let mut argv = vec!["apt", "list"];
+            argv.extend(rest.iter().map(String::as_str));
+            exit(run(&argv, false));
+        }
         _ => {
             if let Some(code) = apt_passthrough(&args) {
                 exit(code);
@@ -1470,6 +1670,57 @@ mod tests {
     fn json_fields_garbage() {
         assert!(json_fields("not json at all", &["Name"])[0].is_empty());
         assert!(json_fields("", &["Name"])[0].is_empty());
+    }
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn opts_split_apt_pacman_names() {
+        let p = parse_opts(&s(&[
+            "--no-install-recommends", "-t", "trixie-backports", "foo", "--needed",
+            "--overwrite", "/usr/*", "-o", "Acquire::Retries=3", "bar=1.0",
+        ]));
+        assert_eq!(p.names, s(&["foo", "bar=1.0"]));
+        assert_eq!(
+            p.apt,
+            s(&["--no-install-recommends", "-t", "trixie-backports", "-o", "Acquire::Retries=3"])
+        );
+        assert_eq!(p.pacman, s(&["--needed", "--overwrite", "/usr/*"]));
+        assert_eq!(parse_opts(&s(&["--", "-weird"])).names, s(&["-weird"]));
+    }
+
+    #[test]
+    fn leading_apt_options_move_behind_the_verb() {
+        assert_eq!(
+            normalize_args(s(&["-y", "--no-install-recommends", "install", "foo"])),
+            s(&["install", "-y", "--no-install-recommends", "foo"])
+        );
+        assert_eq!(
+            normalize_args(s(&["-t", "trixie-backports", "install", "foo"])),
+            s(&["install", "-t", "trixie-backports", "foo"])
+        );
+        // pacman ops and plain refresh stay as typed
+        assert_eq!(normalize_args(s(&["-Ss", "install"])), s(&["-Ss", "install"]));
+        assert_eq!(normalize_args(s(&["-y"])), s(&["-y"]));
+        assert_eq!(normalize_args(s(&["install", "foo"])), s(&["install", "foo"]));
+    }
+
+    #[test]
+    fn pacman_ops_and_sync_canon() {
+        for t in ["-Sw", "-Sc", "-Rs", "-Qo", "-Qdt", "-Qua", "-D", "-T", "-U"] {
+            assert!(is_pacman_op(t), "{t}");
+        }
+        for t in ["-y", "--needed", "-t", "-", "-S1"] {
+            assert!(!is_pacman_op(t), "{t}");
+        }
+        assert_eq!(canon_sync("-Syyu"), "-Syu");
+        assert_eq!(canon_sync("-Suy"), "-Syu");
+        assert_eq!(canon_sync("-Syy"), "-Sy");
+        assert_eq!(canon_sync("-Sw"), "-Sw");
+        assert!(apt_only_name("foo=1.2") && apt_only_name("foo/trixie") && apt_only_name("x.deb"));
+        assert!(!apt_only_name("foo"));
     }
 
     #[test]
