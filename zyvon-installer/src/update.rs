@@ -371,6 +371,19 @@ fn finish_release_layer() {
         ],
     );
 
+    // Edition 4 (Fast): direct boot + hidden GRUB + the hold-a-key recovery
+    // window (no-op on other editions). Runs before the update-grub below
+    // so the hidden-menu defaults land in the regenerated grub.cfg.
+    proc::run_capture_combined(
+        "sh",
+        &[
+            "-c",
+            "[ -x /usr/local/bin/zyvon-boot ] || exit 0; \
+             systemctl daemon-reload 2>/dev/null; \
+             /usr/local/bin/zyvon-boot setup 2>&1 || true",
+        ],
+    );
+
     // Boot branding: force GRUB_DISTRIBUTOR to zyvon OS (installs made
     // from older media can carry a baked-in Debian value), drop the
     // " GNU/Linux" suffix 10_linux appends to menu entries, and regenerate
