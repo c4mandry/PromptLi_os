@@ -31,6 +31,7 @@ VARS = os.path.join(WORK, "vars.fd")
 REPORT = "/var/tmp/vm-report.txt"
 
 os.makedirs(WORK, exist_ok=True)
+os.environ.setdefault("QMP_TYPE_DELAY", "0.05")
 
 
 def sh(cmd, check=True):
