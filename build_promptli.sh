@@ -117,7 +117,14 @@ for m in "$BUILD_DIR/chroot/dev/pts" "$BUILD_DIR/chroot/proc" "$BUILD_DIR/chroot
         sudo umount -l "$m" 2>/dev/null || true
     fi
 done
-rm -rf "$BUILD_DIR" "$OUTPUT_DIR"
+# Never delete across a live mount (the 2026-12-06 /dev incident): anything
+# still mounted below the build dir after the lazy unmounts aborts the build.
+if findmnt -rn -o TARGET 2>/dev/null | grep -q "^$BUILD_DIR/"; then
+    echo "ERROR: mounts remain under $BUILD_DIR — refusing to delete it:" >&2
+    findmnt -rn -o TARGET | grep "^$BUILD_DIR/" >&2
+    exit 1
+fi
+rm -rf --one-file-system "$BUILD_DIR" "$OUTPUT_DIR"
 mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
 cd "$BUILD_DIR"
 
