@@ -547,6 +547,30 @@ else
     echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
 fi
 
+# ── Edition 4 (Fast): boot straight into zyvon, no bootloader in the way ──
+# UEFI firmware starts the kernel directly (EFI stub, trial-booted once
+# before it becomes the default), GRUB stays as a hidden fallback, and
+# zyvon-bootkey gives a 1.5 s window: hold any key for the recovery menu.
+# See tools/zyvon-boot.
+if [ "$EDITION" = 4 ]; then
+    BOOTKEY_SRC="${ZYVON_BOOTKEY_BIN:-$SCRIPT_DIR_REPO/zyvon-bootkey/target/release/zyvon-bootkey}"
+    if [ ! -x "$BOOTKEY_SRC" ]; then
+        echo "ERROR: $BOOTKEY_SRC missing — run: cargo build --release --manifest-path zyvon-bootkey/Cargo.toml" >&2
+        exit 1
+    fi
+    install -m 755 "$BOOTKEY_SRC" "$INCLUDES/usr/local/bin/zyvon-bootkey"
+    install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot" "$INCLUDES/usr/local/bin/zyvon-boot"
+    install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-recovery" "$INCLUDES/usr/local/bin/zyvon-recovery"
+    mkdir -p "$INCLUDES/etc/systemd/system" "$INCLUDES/etc/kernel/postinst.d" \
+             "$INCLUDES/etc/initramfs/post-update.d"
+    for u in zyvon-bootkey zyvon-recovery zyvon-boot-sync; do
+        install -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u.service" "$INCLUDES/etc/systemd/system/$u.service"
+    done
+    install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-kernel-hook" "$INCLUDES/etc/kernel/postinst.d/zz-zyvon-boot"
+    install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-kernel-hook" "$INCLUDES/etc/initramfs/post-update.d/zz-zyvon-boot"
+    echo "[✓] Edition 4 direct boot + 1.5 s recovery window ($("$BOOTKEY_SRC" -V))"
+fi
+
 # ── Vendored packages (makedeb .deb for AUR support) ────
 if [ -d "$SCRIPT_DIR_REPO/vendor" ]; then
     mkdir -p "$INCLUDES/opt/zyvon/vendor"
@@ -1653,6 +1677,10 @@ DefaultRestartSec=100ms
 DefaultStartLimitIntervalSec=10s
 FB
     echo "[✓] Edition 4 fast boot profile applied"
+    # Direct boot + hidden GRUB + the recovery key window (units enabled,
+    # /etc/default/grub set to no menu / no delay). Firmware entries are
+    # created on the installed machine's first boot, never here.
+    /usr/local/bin/zyvon-boot setup || echo "[!] zyvon-boot setup failed"
 fi
 
 # Edition 2 (Server): sshd must be on out of the box (the installer also
@@ -1801,7 +1829,11 @@ case "$EDITION" in
           usr/local/bin/locakhost usr/local/bin/starship usr/share/oh-my-zsh"
         ;;
     4)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/fish"
+        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/fish \
+          usr/local/bin/zyvon-boot usr/local/bin/zyvon-bootkey usr/local/bin/zyvon-recovery \
+          etc/systemd/system/zyvon-bootkey.service etc/systemd/system/zyvon-recovery.service \
+          etc/systemd/system/zyvon-boot-sync.service etc/grub.d/01_zyvon \
+          etc/kernel/postinst.d/zz-zyvon-boot etc/initramfs/post-update.d/zz-zyvon-boot"
         ;;
 esac
 # Kernel paths only ship in the payload when the bundled kernel ACTUALLY

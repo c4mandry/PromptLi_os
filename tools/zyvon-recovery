@@ -1,0 +1,65 @@
+#!/bin/sh
+# zyvon-recovery — the menu you get by holding a key during the edition 4
+# boot window (zyvon-bootkey). Runs on tty1 while the rest of the system
+# keeps booting in the background; leaving it gives tty1 back to the normal
+# login.
+VERSION=1.0.0
+export TERM="${TERM:-linux}" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+case "${1:-}" in -V|--version) echo "zyvon-recovery $VERSION"; exit 0 ;; esac
+
+pause() { printf '\n  press Enter to return to the menu '; read -r _; }
+
+check() {
+    printf '\n  -- quick system check --\n'
+    printf '  zyvon   : %s\n' "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-?}")"
+    printf '  kernel  : %s\n' "$(uname -r)"
+    printf '  boot    : %s\n' "$(systemctl is-system-running 2>/dev/null)"
+    df -h / /boot/efi 2>/dev/null | sed 's/^/  /'
+    printf '  memory  : %s\n' "$(free -h | awk '/^Mem/ {print $3" used / "$2}')"
+    _f=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+    printf '  failed  : %s\n' "${_f:-none}"
+    _a=$(dpkg --audit 2>/dev/null | head -3)
+    printf '  packages: %s\n' "${_a:-consistent}"
+    _ip=$(ip -br -4 addr 2>/dev/null | awk '$1 != "lo" {print $1" "$3}' | tr '\n' ' ')
+    printf '  network : %s\n' "${_ip:-no IPv4 address yet}"
+    [ -x /usr/local/bin/zyvon-boot ] && /usr/local/bin/zyvon-boot status | sed 's/^/  /'
+}
+
+repair() {
+    printf '\n  -- repairing packages --\n'
+    dpkg --configure -a
+    apt-get -o DPkg::Lock::Timeout=60 -y -f install
+    [ -x /usr/local/bin/pacman ] && /usr/local/bin/pacman --zyvon-selfheal
+    printf '\n  done.\n'
+}
+
+while :; do
+    clear
+    cat <<M
+
+  zyvon OS — recovery                (the system keeps booting meanwhile)
+
+    1  continue to login
+    2  root shell (root password)
+    3  quick system check
+    4  repair packages (dpkg / apt / pacman)
+    5  errors from this boot
+    6  show the full boot menu (GRUB) on the next boot
+    7  reboot
+    8  power off
+
+M
+    printf '  choose 1-8 [1]: '
+    read -r c || exit 0
+    case "${c:-1}" in
+        1|q|Q) exit 0 ;;
+        2) sulogin || { printf '\n  root has no password here — choose 1 and use sudo.\n'; pause; } ;;
+        3) check; pause ;;
+        4) repair; pause ;;
+        5) journalctl -b -p err --no-pager 2>/dev/null | tail -40; pause ;;
+        6) /usr/local/bin/zyvon-boot menu-next; pause ;;
+        7) systemctl reboot; exit 0 ;;
+        8) systemctl poweroff; exit 0 ;;
+    esac
+done

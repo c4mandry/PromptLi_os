@@ -1,0 +1,17 @@
+[package]
+name = "zyvon-bootkey"
+version = "1.0.0"
+edition = "2024"
+description = "zyvon OS edition 4: the 1.5 s hold-a-key boot window (no dependencies)"
+license = "MIT"
+
+[[bin]]
+name = "zyvon-bootkey"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
