@@ -440,8 +440,10 @@ if [ -z "$SQS" ]; then
     ISO=/var/tmp/zyvon-restore.iso
     MNT=/var/tmp/pl-iso-mnt
     echo "Downloading zyvon OS ISO to restore tools ..."
-    curl -fL --retry 2 -o "$ISO" "https://webnotes.work/api/os/iso" \
-        || wget -O "$ISO" "https://webnotes.work/api/os/iso" || true
+    # This machine's own edition — never another edition's ISO.
+    ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/os-release 2>/dev/null)
+    URL="https://zyvon.download/api/os/iso?edition=${ED:-1}"
+    curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL" || true
     if [ -s "$ISO" ]; then
         mkdir -p "$MNT"
         mount -o loop,ro "$ISO" "$MNT" 2>/dev/null || true
@@ -605,8 +607,8 @@ ID=zyvon
 ID_LIKE=debian
 VARIANT="${EDITION_NAME}"
 VARIANT_ID=edition-${EDITION}
-HOME_URL="https://webnotes.work/os"
-SUPPORT_URL="https://webnotes.work/os"
+HOME_URL="https://zyvon.download"
+SUPPORT_URL="https://zyvon.download/info"
 BUG_REPORT_URL="https://github.com/c4mandry/PromptLi_os/issues"
 LOGO=zyvon
 ANSI_COLOR="38;2;187;154;247"
@@ -668,7 +670,7 @@ cat > "$INCLUDES/etc/motd" << X
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx update
   Installer:  zyvon-install   Shell:   ${SHELL_NAME}
-  Terminal:   zyvon-term     Docs:    https://webnotes.work/os
+  Terminal:   zyvon-term     Docs:    https://zyvon.download
 
 X
 # Export the version for the Rust installer/updater (reads ZYVON_VERSION;
