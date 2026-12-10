@@ -298,7 +298,7 @@ OPTIONS:\n\
   --root-password <p>  Root password (default: root login disabled)\n\
   --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n\
   --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
-  --site <url>         Enrollment server (default: https://webnotes.work)\n\
+  --site <url>         Enrollment server (default: https://zyvon.download)\n\
   --swap | --no-swap   Create a swap partition (default: swap on)\n\
   --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n\
   --ssh                Enable sshd on the installed system (server-ready)\n\
