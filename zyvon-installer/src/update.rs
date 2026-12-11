@@ -408,6 +408,20 @@ fn finish_release_layer() {
                fi
                command -v gpm >/dev/null 2>&1 && systemctl enable --now gpm 2>/dev/null
                sysctl -q -p /etc/sysctl.d/90-zyvon.conf 2>/dev/null
+               # Console font with braille (the logo); applied from the next
+               # boot, the running console (maybe an SSH session) is left alone.
+               if [ -f /usr/share/consolefonts/zyvon16.psf.gz ]; then
+                   for f in /etc/vconsole.conf /etc/tmpfiles.d/debian.conf; do
+                       [ -f "$f" ] && sed -i 's/FONT=Uni2-Terminus16/FONT=zyvon16/' "$f"
+                   done
+                   grep -q '^FONT=' /etc/vconsole.conf 2>/dev/null \
+                       || echo 'FONT=zyvon16' >> /etc/vconsole.conf
+                   if [ -f /etc/default/console-setup ]; then
+                       sed -i '/^FONT=/d' /etc/default/console-setup
+                       echo 'FONT="zyvon16.psf.gz"' >> /etc/default/console-setup
+                       setupcon --force --save-only 2>/dev/null
+                   fi
+               fi
                true"#,
         ],
     );

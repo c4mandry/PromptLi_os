@@ -91,6 +91,7 @@ echo ===CONSOLE
 chk no-stderr-filter "! grep -qs \"exec 2> >(\" /etc/zsh/zshrc /etc/skel/.zshrc /root/.zshrc /home/*/.zshrc"
 chk gpm-installed "command -v gpm"
 chk gpm-enabled "test -e /etc/systemd/system/multi-user.target.wants/gpm.service"
+chk console-font "test -s /usr/share/consolefonts/zyvon16.psf.gz && grep -q ^FONT=zyvon16 /etc/vconsole.conf && grep -q zyvon16 /etc/default/console-setup"
 chk console-quiet "grep -q \"^kernel.printk = 3\" /etc/sysctl.d/90-zyvon.conf"
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===DONE

@@ -1045,11 +1045,16 @@ function fish_prompt
     echo -n '> '
 end
 
-# zyvon autostart on login shells (fastfetch prints the system info).
-if status is-login; and not set -q PROMPTLI_AUTOSTART_RAN
+# No stock "Welcome to fish" banner: the MOTD + fastfetch greet instead.
+set -g fish_greeting
+
+# zyvon autostart on interactive login shells (fastfetch prints the system
+# info). The scripts are POSIX sh; `sh script` is not interactive, so tell
+# them explicitly (ZYVON_AUTOSTART=1) or their guard skips everything.
+if status is-login; and status is-interactive; and not set -q PROMPTLI_AUTOSTART_RAN
     set -gx PROMPTLI_AUTOSTART_RAN 1
-    for f in /etc/zyvon/autostart.d/*.sh
-        test -x $f; and sh $f
+    for f in /etc/zyvon/autostart.d/*.sh ~/.config/zyvon/autostart.d/*.sh
+        test -x $f; and env ZYVON_AUTOSTART=1 sh $f
     end
 end
 
@@ -1078,6 +1083,13 @@ cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/
 fi
 
 
+# ── Console font: zyvon16 (Terminus 8x16 + all braille) ──
+# Debian's console fonts have no braille, so the zyvon logo (braille art,
+# printed by fastfetch at every login) rendered as rows of diamonds. Built
+# by tools/console/mkfont.py; used by console-setup AND systemd-vconsole.
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon16.psf.gz" \
+    "$INCLUDES/usr/share/consolefonts/zyvon16.psf.gz"
+
 # ── zyvon-term: plain-console enhancer ────────────────
 # fbterm is NOT used anywhere: its keyboard input is broken on modern
 # kernels. zyvon-term switches the console to UTF-8 + a Unicode font.
@@ -1093,6 +1105,7 @@ printf '\033%%G' > /dev/tty0 2>/dev/null || true
 if command -v setupcon >/dev/null 2>&1; then
     setupcon --save 2>/dev/null || true
 else
+    setfont /usr/share/consolefonts/zyvon16.psf.gz 2>/dev/null || \
     setfont /usr/share/consolefonts/Uni2-Terminus16.psf.gz 2>/dev/null || \
     setfont /usr/share/consolefonts/Uni3-TerminusBold16.psf.gz 2>/dev/null || true
 fi
@@ -1142,8 +1155,8 @@ mkdir -p "$INCLUDES/etc/zyvon/autostart.d" "$INCLUDES/etc/skel/.config/zyvon/aut
 cat > "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh" << 'X'
 # zyvon autostart — runs in interactive login shells (zsh/fish).
 # POSIX syntax so it works both sourced from zsh and run via sh from fish.
-case "$-" in
-    *i*) : ;;
+case "$-${ZYVON_AUTOSTART:-}" in
+    *i*|*1) : ;;
     *) return 0 2>/dev/null || exit 0 ;;
 esac
 command -v fastfetch >/dev/null 2>&1 && fastfetch
@@ -1154,8 +1167,8 @@ chmod +x "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh"
 # if one was recorded by the installer at /etc/zyvon/keymap. The login
 # console stays on US so the password prompt is always predictable.
 cat > "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh" << 'X'
-case "$-" in
-    *i*) : ;;
+case "$-${ZYVON_AUTOSTART:-}" in
+    *i*|*1) : ;;
     *) return 0 2>/dev/null || exit 0 ;;
 esac
 K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null || true)
@@ -1292,6 +1305,11 @@ XKBVARIANT=""
 XKBOPTIONS=""
 BACKSPACE="guess"
 KB
+# Console font for console-setup too (FONT= overrides FONTFACE/FONTSIZE).
+if [ -f /etc/default/console-setup ]; then
+    sed -i '/^FONT=/d' /etc/default/console-setup
+    echo 'FONT="zyvon16.psf.gz"' >> /etc/default/console-setup
+fi
 # Regenerate the console keymap cache from the XKB layout above.
 if command -v setupcon >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive setupcon --force --save 2>/dev/null || true
@@ -1443,7 +1461,7 @@ apt-mark manual kbd console-setup console-setup-linux keyboard-configuration 2>/
 if [ -L /etc/vconsole.conf ]; then
     rm -f /etc/vconsole.conf
 fi
-printf 'KEYMAP=us\nFONT=Uni2-Terminus16\n' > /etc/vconsole.conf
+printf 'KEYMAP=us\nFONT=zyvon16\n' > /etc/vconsole.conf
 # Also stop Debian's tmpfiles rule (usr/lib/tmpfiles.d/debian.conf) from
 # re-symlinking /etc/vconsole.conf to /etc/default/keyboard at boot; an
 # /etc/tmpfiles.d file with the SAME name shadows it entirely.
@@ -1456,7 +1474,7 @@ d /run/sendsigs.omit.d 0755 root root -
 d /run/lock 1777 root root -
 L+ /etc/mtab - - - - ../proc/self/mounts
 L+ /etc/default/locale - - - - ../locale.conf
-f /etc/vconsole.conf 0644 root root - KEYMAP=us\nFONT=Uni2-Terminus16\n
+f /etc/vconsole.conf 0644 root root - KEYMAP=us\nFONT=zyvon16\n
 TC
 # dbus-broker does not ship a dbus.socket unit (the purged dbus package owned
 # it) and without it the broker can never be socket-activated — logins would
@@ -1822,7 +1840,7 @@ UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
 # the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/systemd/system/ssh.service.d \
-  etc/sysctl.d/90-zyvon.conf \
+  etc/sysctl.d/90-zyvon.conf usr/share/consolefonts/zyvon16.psf.gz \
   etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
