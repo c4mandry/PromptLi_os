@@ -40,6 +40,31 @@ fn main() {
 
 fn run_update(args: &[String]) -> i32 {
     // zyvon OS updates via the package managers; this is a friendly alias.
+    // Anything but the known options must never start an update (it used
+    // to: `zyvon-update --help` applied the latest release).
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "zyvon-update — update zyvon OS (packages + the zyvon release layer)\n\
+\n\
+Usage: sudo zyvon-update [--check | --apply | --fix-identity]\n\
+\n\
+  (no option), --apply  apt upgrade, then the newest release of THIS edition\n\
+                        (small update payload, sha256-verified); reboot after\n\
+  --check               only report whether a newer release exists\n\
+  --fix-identity        restore the zyvon os-release / branding\n\
+  -h, --help            this help\n\
+\n\
+Same as: pkx -Syu  /  pacman -Syu"
+        );
+        return 0;
+    }
+    if let Some(bad) = args
+        .iter()
+        .find(|a| !matches!(a.as_str(), "--check" | "--apply" | "--fix-identity"))
+    {
+        eprintln!("zyvon-update: unknown option '{bad}' (see zyvon-update --help)");
+        return 2;
+    }
     let check = args.iter().any(|a| a == "--check");
     let fix_identity = args.iter().any(|a| a == "--fix-identity");
     // Machine state from install time (site URL used for the release layer).
