@@ -211,14 +211,15 @@ case "$EDITION" in
     2)
         # Server: the lightest reliable shell (dash), sshd, server
         # essentials only. NO zsh, NO fastfetch/fzf/ripgrep stack, NO
-        # python, NO gpm, NO wifi/audio/bluetooth drivers or firmware.
-        PKG_EXTRA=""
+        # python, NO wifi/audio/bluetooth drivers or firmware. gpm stays:
+        # a mouse on the console (select + paste) costs ~200 KB.
+        PKG_EXTRA="gpm"
         ;;
     4)
         # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
         # minimal), zyvon-fast pre-applied for a 2-second boot.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
-p7zip-full
+gpm p7zip-full
 wpasupplicant iw wireless-tools
 bluez pipewire pipewire-pulse wireplumber alsa-utils
 firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
@@ -785,6 +786,11 @@ net.ipv4.tcp_syncookies = 1
 # ── Latency / throughput (BBR pacing + zswap) ──
 net.core.default_qdisc = fq
 vm.swappiness = 100
+
+# ── Console: only critical kernel messages on the screen ──
+# (warnings like systemd-ssh-generator's used to print into the middle of
+#  the login prompt and of command output; they stay in dmesg/journal)
+kernel.printk = 3 4 1 3
 X
 
 # ── Shells: zsh setup (editions 1/3), fish (edition 4), nothing (2) ──
@@ -993,10 +999,9 @@ if [[ "$TERM" == "linux" ]]; then
     PROMPT='%B%F{green}%n@%m%f%b:%F{cyan}%~%f%F{yellow}${vcs_info_msg_0_}%f%(!.%F{red}#%f.%F{green}$%f) '
 fi
 
-# --- RED STDERR: error messages print in red, normal output untouched ---
-if [[ -t 2 && "$TERM" != "dumb" ]]; then
-  exec 2> >(while IFS= read -r line; do printf '\033[31m%s\033[0m\n' "$line"; done)
-fi
+# (No stderr filter here: piping stderr through a background loop printed
+#  error lines late and out of order, without \r in raw mode — the
+#  "diagonal lines / weird spaces" on the console.)
 X
 cp "$INCLUDES/etc/zsh/zshrc" "$INCLUDES/etc/skel/.zshrc"
 
@@ -1574,9 +1579,11 @@ GPMDEF
 # zyvon OS console mouse. /dev/input/mice is built into the zyvon
 # kernel (CONFIG_INPUT_MOUSEDEV=y), so PS/2 and USB mice both work.
 device=/dev/input/mice
-type=autops2
-responsiveness=15
-repeat_type=ms3
+type=exps2
+responsiveness=
+repeat_type=none
+append=''
+sample_rate=
 GPMCONF
     systemctl enable gpm 2>/dev/null || \
         ln -sf /etc/init.d/gpm /etc/systemd/system/multi-user.target.wants/gpm.service
@@ -1815,6 +1822,7 @@ UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
 # the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/systemd/system/ssh.service.d \
+  etc/sysctl.d/90-zyvon.conf \
   etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
