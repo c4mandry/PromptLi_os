@@ -385,6 +385,47 @@ fn finish_release_layer() {
         ],
     );
 
+    // Console fixes for machines installed from older media:
+    // - every user's ~/.zshrc is a copy of the old /etc/zsh/zshrc, whose
+    //   "RED STDERR" block piped stderr through a background loop (output
+    //   out of order, no \r in raw mode = diagonal lines). Delete exactly
+    //   that block (its marker comment through its closing `fi`).
+    // - the console mouse (gpm) was missing on editions 2 and 4.
+    // - only critical kernel messages on the console (sysctl payload).
+    proc::run_capture_combined(
+        "sh",
+        &[
+            "-c",
+            r#"for f in /root/.zshrc /home/*/.zshrc /etc/skel/.zshrc; do
+                   [ -f "$f" ] || continue
+                   grep -q '^# --- RED STDERR' "$f" || continue
+                   sed -i '/^# --- RED STDERR/,/^fi$/d' "$f"
+                   echo "removed the stderr filter from $f"
+               done
+               if ! command -v gpm >/dev/null 2>&1; then
+                   DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+                       -o Dpkg::Options::=--force-confold gpm 2>&1 | tail -n 2 || true
+               fi
+               command -v gpm >/dev/null 2>&1 && systemctl enable --now gpm 2>/dev/null
+               sysctl -q -p /etc/sysctl.d/90-zyvon.conf 2>/dev/null
+               # Console font with braille (the logo); applied from the next
+               # boot, the running console (maybe an SSH session) is left alone.
+               if [ -f /usr/share/consolefonts/zyvon16.psf.gz ]; then
+                   for f in /etc/vconsole.conf /etc/tmpfiles.d/debian.conf; do
+                       [ -f "$f" ] && sed -i 's/FONT=Uni2-Terminus16/FONT=zyvon16/' "$f"
+                   done
+                   grep -q '^FONT=' /etc/vconsole.conf 2>/dev/null \
+                       || echo 'FONT=zyvon16' >> /etc/vconsole.conf
+                   if [ -f /etc/default/console-setup ]; then
+                       sed -i '/^FONT=/d' /etc/default/console-setup
+                       echo 'FONT="zyvon16.psf.gz"' >> /etc/default/console-setup
+                       setupcon --force --save-only 2>/dev/null
+                   fi
+               fi
+               true"#,
+        ],
+    );
+
     // Edition 4 (Fast): direct boot + hidden GRUB + the hold-a-key recovery
     // window (no-op on other editions). Runs before the update-grub below
     // so the hidden-menu defaults land in the regenerated grub.cfg.
