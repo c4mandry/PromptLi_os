@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.0.0"
+PACMAN_WRAPPER_VERSION="3.1.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -56,8 +56,33 @@ apt_do() {
 apt_update() { apt-get $APT_OPTS update; }
 
 # A REAL installable package (apt-cache show succeeds for virtual names too).
+# One `apt-cache pkgnames` list (real packages only, no virtual names) is
+# kept and rebuilt when the package lists or dpkg change: a lookup is a
+# grep (~1 ms) instead of an apt-cache run (~150 ms) — dependency planning
+# asks hundreds of times per AUR build.
+APT_NAMES=""
+apt_names() {
+    if [ -z "$APT_NAMES" ]; then
+        if [ -w /var/cache ] || [ -w /var/cache/zyvon ]; then
+            mkdir -p /var/cache/zyvon 2>/dev/null; APT_NAMES=/var/cache/zyvon/apt-names
+        else
+            _ad="${XDG_CACHE_HOME:-$HOME/.cache}/zyvon"; mkdir -p "$_ad" 2>/dev/null
+            APT_NAMES="$_ad/apt-names"
+        fi
+    fi
+    if [ ! -s "$APT_NAMES" ] || [ -n "$(find /var/lib/apt/lists /var/lib/dpkg/status \
+            -maxdepth 0 -newer "$APT_NAMES" 2>/dev/null)" ]; then
+        apt-cache pkgnames 2>/dev/null | LC_ALL=C sort -u > "$APT_NAMES.$$" \
+            && mv -f "$APT_NAMES.$$" "$APT_NAMES"
+    fi
+}
 apt_has() {
     [ -n "${1:-}" ] || return 1
+    apt_names
+    if [ -s "$APT_NAMES" ]; then
+        grep -qxF -- "$1" "$APT_NAMES"
+        return $?
+    fi
     _c=$(apt-cache policy "$1" 2>/dev/null | sed -n 's/^  Candidate: //p' | head -1)
     [ -n "$_c" ] && [ "$_c" != "(none)" ]
 }
@@ -371,7 +396,89 @@ MAP
 }
 
 map_lookup() {   # <arch-name> <column 2=runtime 3=dev>
-    arch_map_table | awk -F'|' -v n="$1" -v c="$2" '$1 == n { print $c; found=1; exit } END { if (!found) print "?" }'
+    { arch_map_table; cat "$LEARNED_MAP" 2>/dev/null; } \
+        | awk -F'|' -v n="$1" -v c="$2" '$1 == n { print $c; found=1; exit } END { if (!found) print "?" }'
+}
+
+# ── Official Arch packages → Debian, learned from their files ───────
+# Most AUR dependencies are official Arch packages (gtk4, qt6-base,
+# libxkbcommon-x11 …) whose Debian name is different and in no table.
+# Arch publishes every package's file list; Debian publishes which package
+# owns every file (Contents-amd64, 13 MB). A library, program, pkg-config
+# file or header both ship names the Debian package — found once, then
+# remembered in $LEARNED_MAP so the next build (and yay/paru through the
+# libalpm db) gets it instantly. The bridge improves with every build.
+LEARNED_MAP="$ZYVON_STATE/depmap.learned"
+CONTENTS=/var/cache/zyvon/Contents-amd64.gz
+
+contents_fetch() {
+    [ -s "$CONTENTS" ] && [ -z "$(find "$CONTENTS" -mtime +14 2>/dev/null)" ] && return 0
+    [ -w /var/cache ] || return 1
+    mkdir -p /var/cache/zyvon
+    _suite=$(sed -n 's|^deb [^ ]*debian/\{0,1\} \([a-z]*\) .*main.*|\1|p' /etc/apt/sources.list 2>/dev/null | head -1)
+    _mirror=$(sed -n 's|^deb \([^ ]*/debian\)/\{0,1\} [a-z]* .*main.*|\1|p' /etc/apt/sources.list 2>/dev/null | head -1)
+    log ":: fetching the Debian file index (once; 13 MB)" >&2
+    curl -fsSL --retry 2 -o "$CONTENTS.part" \
+        "${_mirror:-https://deb.debian.org/debian}/dists/${_suite:-trixie}/main/Contents-amd64.gz" \
+        && mv -f "$CONTENTS.part" "$CONTENTS" && return 0
+    rm -f "$CONTENTS.part"
+    [ -s "$CONTENTS" ]
+}
+
+# arch_learn <arch-name>: look it up and append "name|runtime|dev" to the
+# learned map. Fails (prints nothing) when it is not an official package
+# or nothing of it exists in Debian.
+arch_learn() {
+    local _n _j _repo _arch _pn _files _want _hits _rt _dev
+    _n="$1"
+    case "$_n" in ""|*[!a-zA-Z0-9@._+-]*) return 1 ;; esac
+    [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 1
+    # Not official (an AUR name): asked once per run, not once per mention.
+    if [ -n "$WORK" ] && grep -qx "$_n" "$WORK/arch-miss" 2>/dev/null; then return 1; fi
+    _miss() { [ -n "$WORK" ] && printf '%s\n' "$_n" >> "$WORK/arch-miss"; return 1; }
+    command -v jq >/dev/null 2>&1 || return 1
+    _j=$(curl -fsS --max-time 15 "https://archlinux.org/packages/search/json/?name=$(urlenc "$_n")" 2>/dev/null) || return 1
+    _repo=$(printf '%s' "$_j" | jq -r '[.results[] | select(.pkgname == "'"$_n"'")][0].repo // empty')
+    _arch=$(printf '%s' "$_j" | jq -r '[.results[] | select(.pkgname == "'"$_n"'")][0].arch // empty')
+    [ -n "$_repo" ] && [ -n "$_arch" ] || { _miss; return 1; }
+    _files=$(curl -fsS --max-time 30 "https://archlinux.org/packages/$_repo/$_arch/$_n/files/json/" 2>/dev/null \
+        | jq -r '.files[]' 2>/dev/null) || return 1
+    [ -n "$_files" ] || return 1
+    contents_fetch || return 1
+    _ml=usr/lib/x86_64-linux-gnu
+    # "R path" = runtime evidence, "D path" = build (-dev) evidence, with
+    # Arch's /usr/lib translated to Debian's multiarch directory.
+    _want=$(printf '%s\n' "$_files" | awk -v ml="$_ml" '
+        /\/$/ { next }
+        /^usr\/lib\/lib[^\/]*\.so\.[0-9]/ { f=substr($0, 9); print "L " ml "/" f; print "L usr/lib/" f; next }
+        /^usr\/lib\/lib[^\/]*\.so$/       { f=substr($0, 9); print "D " ml "/" f; next }
+        /^usr\/lib\/pkgconfig\/.*\.pc$/    { f=substr($0, 19); print "D " ml "/pkgconfig/" f; print "D usr/share/pkgconfig/" f; next }
+        /^usr\/share\/pkgconfig\/.*\.pc$/  { print "D " $0; next }
+        /^usr\/include\//                   { if (h++ < 3) print "D " $0; next }
+        /^usr\/bin\/[^\/]+$/                { if (b++ < 3) print "R " $0; next }
+        /^usr\/lib\/[^\/]+\/.+\.so$/        { if (m++ < 3) { f=substr($0, 9); print "R " ml "/" f; print "R " $0 } next }')
+    [ -n "$_want" ] || return 1
+    _hits=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$_want" '
+        BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) { k = substr(w[i], 3); kind[k] = substr(w[i], 1, 1) } }
+        ($1 in kind) { m = split($NF, p, ","); for (i = 1; i <= m; i++) { sub(/.*\//, "", p[i]); print kind[$1], p[i] } }')
+    [ -n "$_hits" ] || { _miss; return 1; }
+    # The package most of the evidence points at, per kind.
+    # (a shared library outweighs programs: gtk4 → libgtk-4-1, not -bin)
+    _rt=$(printf '%s\n' "$_hits" | awk '$1 == "L" { c[$2] += 10 } $1 == "R" { c[$2]++ } END { for (p in c) print c[p], p }' | sort -rn | awk 'NR == 1 { print $2 }')
+    _dev=$(printf '%s\n' "$_hits" | awk '$1 == "D" { c[$2]++ } END { for (p in c) print c[p], p }' | sort -rn | awk 'NR == 1 { print $2 }')
+    [ -n "$_rt" ] || _rt="$_dev"
+    [ -n "$_rt" ] || return 1
+    { [ -z "$_dev" ] || [ "$_dev" = "$_rt" ]; } && _dev="-"
+    mkdir -p "$ZYVON_STATE" 2>/dev/null
+    if [ -w "$ZYVON_STATE" ] && ! grep -q "^$_n|" "$LEARNED_MAP" 2>/dev/null; then
+        printf '%s|%s|%s\n' "$_n" "$_rt" "$_dev" >> "$LEARNED_MAP"
+    fi
+    if [ "$_dev" != "-" ]; then
+        log "   $_n (Arch) → Debian $_rt + $_dev" >&2
+    else
+        log "   $_n (Arch) → Debian $_rt" >&2
+    fi
+    printf '%s\n' "$_rt"
 }
 
 # Keep only the names apt can install (the map may list a name that a
@@ -405,6 +512,10 @@ resolve_runtime() {
         [ -n "$_cand" ] || continue
         if apt_has "$_cand"; then printf '%s\n' "$_cand"; return 0; fi
     done
+    # An official Arch package: matched to Debian by its files (and
+    # remembered). Official names are never in the AUR, so this is safe
+    # for user-typed names too.
+    arch_learn "$_rn" && return 0
     # User-typed names stop here: "pacman -S foo" must not grab an unrelated
     # libfoo1 when the AUR has the real foo.
     [ "${RESOLVE_STRICT:-0}" -eq 1 ] && return 1
@@ -528,6 +639,7 @@ run_builder() {
         GOTOOLCHAIN=auto GOFLAGS="-buildvcs=false" DEB_PYTHON_INSTALL_LAYOUT=deb \
         LIBRARY_PATH="$ARCHCOMPAT/lib" PKG_CONFIG_PATH="$ARCHCOMPAT/pkgconfig" \
         PKGDEST="$_dir" SRCDEST="$_dir" BUILDDIR="$_dir" LOGDEST="$_dir" SRCPKGDEST="$_dir" \
+        PKGEXT=.pkg.tar \
         PACKAGER="zyvon OS AUR <aur@zyvon.download>" \
         ZYVON_MAKEPKG_INNER=1 \
         sh -c "cd '$_dir' && $*"
@@ -1062,7 +1174,7 @@ install_arch_archive() {
     rm -f "$_install_script"
 
     _debout="/var/tmp/${_debname}_$(printf '%s' "$_debver" | tr ':' '%')_${_debarch}.deb"
-    if ! dpkg-deb --build --root-owner-group -Zxz "$_tmp" "$_debout" >/dev/null 2>"$_tmp.err"; then
+    if ! dpkg-deb --build --root-owner-group -Zzstd -z3 "$_tmp" "$_debout" >/dev/null 2>"$_tmp.err"; then
         warn "could not build a .deb for $_pkgname: $(head -3 "$_tmp.err")"
         rm -rf "$_tmp" "$_tmp.err"
         return 1
@@ -1162,7 +1274,10 @@ FILENAME == sof    { so[$1] = so[$1] $2 "\n"; next }
 }'
 
 alpm_aliases() {   # "debian-package<TAB>arch-name" for the first runtime package of each map row
-    arch_map_table | awk -F'|' '$2 != "-" { split($2, a, " "); print a[1] "\t" $1 }'
+    # (learned Arch names included: yay/paru then see e.g. gtk4 as
+    #  installed once libgtk-4-1 is, and stop trying to build it)
+    { arch_map_table; cat "$LEARNED_MAP" 2>/dev/null; } \
+        | awk -F'|' '$2 != "-" && $2 != "" { split($2, a, " "); print a[1] "\t" $1 }'
 }
 
 alpm_write_entries() {   # <dir> <local|sync> <rows-file> <alias-file> <so-file>
@@ -1253,11 +1368,11 @@ alpm_repo_sync() {
 # makepkg shim (/usr/local/bin/makepkg): before a real build it installs
 # the Debian -dev packages the PKGBUILD needs, so yay/paru/makepkg -s
 # builds of C/C++ software find their headers.
-MAKEPKG_SHIM_VERSION=2
+MAKEPKG_SHIM_VERSION=3
 write_makepkg_shim() {
     cat > /usr/local/bin/makepkg.zyvon-new <<'SHIM'
 #!/bin/sh
-# zyvon OS makepkg shim v2 — installs the Debian build dependencies
+# zyvon OS makepkg shim v3 — installs the Debian build dependencies
 # (runtime libraries + -dev headers) of the PKGBUILD in the current
 # directory, then runs the real makepkg. Managed by the pacman wrapper.
 REAL=/usr/bin/makepkg
@@ -1275,6 +1390,8 @@ if [ -z "${ZYVON_MAKEPKG_INNER:-}" ] && [ -f PKGBUILD ]; then
     esac
 fi
 export GOTOOLCHAIN="${GOTOOLCHAIN:-auto}"
+# Every CPU core (makepkg.conf leaves MAKEFLAGS unset = one core).
+export MAKEFLAGS="${MAKEFLAGS:--j$(nproc 2>/dev/null || echo 2)}"
 export DEB_PYTHON_INSTALL_LAYOUT="${DEB_PYTHON_INSTALL_LAYOUT:-deb}"
 # Arch ABI shims (wide ncurses as -lncurses, …) — see the pacman wrapper.
 if [ -d /var/lib/zyvon/archcompat/lib ]; then
@@ -1661,6 +1778,15 @@ case "$OP" in
 
     --zyvon-alpm-repo)
         alpm_repo_sync
+        ;;
+
+    --zyvon-resolve)
+        # Debug: where an Arch dependency comes from on this system.
+        shift
+        for _x in "$@"; do
+            printf '%s\n  runtime: %s\n  build:   %s\n' "$_x" \
+                "$(resolve_runtime "$_x" | xargs)" "$(resolve_build "$_x" | xargs)"
+        done
         ;;
 
     --zyvon-builddeps)
