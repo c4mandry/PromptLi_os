@@ -453,8 +453,8 @@ fn blkid_uuid(dev: &str) -> io::Result<String> {
 }
 
 /// The shell new user accounts get, per edition (the live system knows its
-/// edition from os-release): 2 -> dash, 4 -> fish, 1/3 -> zsh. Falls back to
-/// zsh when the edition is unknown.
+/// edition from os-release): 2 -> dash, 4 -> fish, 1/3 -> bash. Falls back to
+/// bash when the edition is unknown.
 fn edition_shell() -> &'static str {
     let ok = std::fs::read_to_string("/etc/os-release")
         .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-2"))
@@ -468,7 +468,7 @@ fn edition_shell() -> &'static str {
     if ok4 {
         return "/usr/bin/fish";
     }
-    "/usr/bin/zsh"
+    "/bin/bash"
 }
 
 fn create_user(
