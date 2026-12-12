@@ -402,11 +402,21 @@ fn finish_release_layer() {
                    sed -i '/^# --- RED STDERR/,/^fi$/d' "$f"
                    echo "removed the stderr filter from $f"
                done
-               if ! command -v gpm >/dev/null 2>&1; then
+               # (absolute paths: sudo/su can leave /usr/sbin off PATH, and
+               # `command -v gpm` then said "missing" on a machine that had it)
+               if [ ! -x /usr/sbin/gpm ]; then
                    DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
                        -o Dpkg::Options::=--force-confold gpm 2>&1 | tail -n 2 || true
                fi
-               command -v gpm >/dev/null 2>&1 && systemctl enable --now gpm 2>/dev/null
+               if [ -x /usr/sbin/gpm ]; then
+                   systemctl enable gpm >/dev/null 2>&1
+                   systemctl restart gpm 2>/dev/null
+                   systemctl is-active --quiet gpm \
+                       && echo "console mouse: on (move the mouse to show the pointer)" \
+                       || echo "WARNING: console mouse (gpm) did not start - run: zyvon-mouse"
+               else
+                   echo "WARNING: gpm could not be installed - run: zyvon-mouse"
+               fi
                sysctl -q -p /etc/sysctl.d/90-zyvon.conf 2>/dev/null
                # Console font with braille (the logo); applied from the next
                # boot, the running console (maybe an SSH session) is left alone.
@@ -421,6 +431,54 @@ fn finish_release_layer() {
                        echo 'FONT="zyvon16.psf.gz"' >> /etc/default/console-setup
                        setupcon --force --save-only 2>/dev/null
                    fi
+               fi
+               true"#,
+        ],
+    );
+
+    // Shell: zsh (with Oh My Zsh + starship) took ~900 ms to start every
+    // shell on editions 1 and 3; bash with /etc/zyvon/bashrc starts in
+    // ~15 ms and is already part of every Debian system. Every account on
+    // zsh moves to bash, each home's ~/.bashrc loads the zyvon setup, the
+    // zsh history is carried over once, then zsh and its add-ons are purged.
+    proc::run_capture_combined(
+        "sh",
+        &[
+            "-c",
+            r#"ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/os-release 2>/dev/null)
+               if [ -f /etc/zyvon/bashrc ] && { [ "$ED" = 1 ] || [ "$ED" = 3 ]; }; then
+                   for h in /root /home/*; do
+                       [ -d "$h" ] || continue
+                       own=$(stat -c %U:%G "$h")
+                       if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+                           if [ -f "$h/.bashrc" ]; then
+                               printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+                           else
+                               cp /etc/skel/.bashrc "$h/.bashrc"
+                           fi
+                           chown "$own" "$h/.bashrc"
+                       fi
+                       if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
+                           cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+                       fi
+                       if [ -s "$h/.zsh_history" ] && [ ! -s "$h/.bash_history" ]; then
+                           tr -d '\000' < "$h/.zsh_history" | sed -E 's/^: [0-9]+:[0-9]+;//' \
+                               | awk 'length($0) < 4096' > "$h/.bash_history"
+                           chown "$own" "$h/.bash_history"
+                       fi
+                   done
+                   dpkg -s bash-completion >/dev/null 2>&1 || \
+                       DEBIAN_FRONTEND=noninteractive apt-get install -y -q bash-completion >/dev/null 2>&1
+               fi
+               awk -F: '$7 ~ /zsh$/ {print $1}' /etc/passwd | while read -r u; do
+                   usermod -s /bin/bash "$u" 2>/dev/null && echo "login shell of $u: zsh -> bash"
+               done
+               sed -i 's|^SHELL=.*zsh$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null
+               if dpkg -s zsh >/dev/null 2>&1 || [ -d /usr/share/oh-my-zsh ]; then
+                   DEBIAN_FRONTEND=noninteractive apt-get purge -y -q zsh zsh-common \
+                       zsh-autosuggestions zsh-syntax-highlighting >/dev/null 2>&1
+                   rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship /etc/skel/.zshrc
+                   echo "removed zsh, Oh My Zsh and starship - bash is the shell now (log out and back in)"
                fi
                true"#,
         ],
@@ -492,7 +550,7 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
     // Unsquash the zyvon-owned paths into / (overwrites in place).
     // /etc/os-release is handled separately below so the fast/norm mode
     // suffix survives the upgrade.
-    let paths = "opt/zyvon opt/zyvun opt/promptli etc/fastfetch etc/skel etc/zsh \
+    let paths = "opt/zyvon opt/zyvun opt/promptli etc/fastfetch etc/skel etc/zyvon/bashrc \
                  etc/zyvon/autostart.d etc/zyvun/autostart.d etc/promptli/autostart.d \
                  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh \
                  etc/profile.d/zyvun-version.sh etc/profile.d/zyvun-path.sh \
@@ -518,8 +576,7 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
                  usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
                  usr/local/bin/zyvun-install usr/local/bin/zyvun-update usr/local/bin/zyvun-getty \
                  usr/local/bin/pkx usr/local/bin/mist usr/share/makedeb/makedeb-rs \
-                 boot lib/modules \
-                 usr/local/bin/starship usr/share/oh-my-zsh";
+                 boot lib/modules";
     let out = proc::run_capture_combined(
         "sh",
         &["-c", &format!("unsquashfs -f -no-progress -d / {sq} {paths} 2>&1")],
