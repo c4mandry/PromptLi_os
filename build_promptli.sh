@@ -6,7 +6,7 @@
 # ================================================================
 set -euo pipefail
 
-# Versioning: major is set by hand and is the EDITION — 1 = fun (zsh, beta
+# Versioning: major is set by hand and is the EDITION — 1 = fun (bash, beta
 # kernels), 2 = server (dash, sshd, nothing else), 3 = stable user (stable
 # kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
 # features/big changes; patch counts every bug fix, however small.
@@ -27,11 +27,13 @@ case "$EDITION" in
     *) EDITION_NAME="Fun" ;;
 esac
 # Default interactive shell per edition (2 wants the lightest reliable
-# shell, 4 wants fish; 1/3 keep the zsh setup).
+# shell, 4 wants fish; 1/3 use bash with the zyvon config — it is part of
+# every Debian system, so it costs no space, and starts in ~15 ms where the
+# old zsh + Oh My Zsh setup took ~900 ms).
 case "$EDITION" in
     2) DEFAULT_SHELL=/bin/dash ;;
     4) DEFAULT_SHELL=/usr/bin/fish ;;
-    *) DEFAULT_SHELL=/usr/bin/zsh ;;
+    *) DEFAULT_SHELL=/bin/bash ;;
 esac
 ISO_NAME="zyvon-os-${VERSION}-amd64"
 # Editions 1 (Fun) and 4 (Fast) ship the zyvon 7.x kernel: default to the
@@ -226,9 +228,9 @@ firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
 firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed"
         ;;
     *)
-        # 1 (fun) and 3 (stable user): zsh + the modern tool stack + the
+        # 1 (fun) and 3 (stable user): bash + the modern tool stack + the
         # full driver groups + firmware; 3 also adds tablet helpers.
-        PKG_EXTRA="zsh zsh-autosuggestions zsh-syntax-highlighting zsh-common
+        PKG_EXTRA="bash-completion
 fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux gpm p7zip-full
 wpasupplicant iw wireless-tools
 bluez pipewire pipewire-pulse wireplumber alsa-utils
@@ -321,9 +323,10 @@ X
 fi
 
 # ── zyvon-fast / zyvon-norm: bloat mode switch ──────
-# FAST mode strips almost everything non-essential (python tools, zsh,
-# fbterm, docs, extra packages) but ALWAYS keeps AUR support (pacman/makedeb/
-# mist), the installer/updater, and networking. zsh is replaced with bash;
+# FAST mode strips almost everything non-essential (python tools, the
+# fzf/eza/bat stack, docs, extra packages) but ALWAYS keeps AUR support
+# (pacman/makedeb/mist), the installer/updater, and networking. The login
+# shell stays what the edition ships (bash / fish / dash);
 # systemd stays as PID1 (removing it wholesale would break login/network),
 # but its optional timers/services are masked for a faster, lighter boot.
 # NORM mode restores everything — packages from the internet, tools
@@ -332,7 +335,7 @@ cat > "$INCLUDES/usr/local/bin/zyvon-fast" << 'X'; chmod +x "$INCLUDES/usr/local
 #!/bin/sh
 # zyvon OS — FAST mode: remove almost everything non-essential.
 # Keeps: kernel, bootloader, pacman/AUR (makedeb, mist), installer/updater,
-# networking, fastfetch. Replaces zsh with bash.
+# networking, fastfetch, the login shell.
 set -eu
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
@@ -341,7 +344,7 @@ if [ -e /etc/zyvon/fast ]; then
     exit 0
 fi
 
-echo "zyvon OS → FAST mode (removing zsh, python tools, docs ...)"
+echo "zyvon OS → FAST mode (removing python tools, docs ...)"
 
 # AUR support + installer must never be removed by the purge/autoremove.
 # (pkx lives in /usr/local/bin — a plain file, never touched by apt purge.)
@@ -365,13 +368,13 @@ rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
 rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost /usr/local/bin/zyvon-term
 rm -f /etc/skel/.fbtermrc /root/.fbtermrc 2>/dev/null
 
-# 3. zsh → bash. Use usermod (NOT chsh): once zsh is purged it vanishes
-#    from /etc/shells while root's shell is still zsh, which makes PAM's
-#    pam_shells reject chsh with "Authentication failure". usermod edits
-#    /etc/passwd directly and never touches PAM.
-usermod -s /bin/bash zyvon 2>/dev/null || true
-usermod -s /bin/bash root 2>/dev/null || true
-sed -i 's|^SHELL=.*|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null || true
+# 3. Accounts still on zsh (machines from before 1.40) → bash. usermod,
+#    NOT chsh: once zsh is purged it vanishes from /etc/shells, and PAM's
+#    pam_shells then rejects chsh with "Authentication failure".
+awk -F: '$7 ~ /zsh$/ {print $1}' /etc/passwd | while read -r u; do
+    usermod -s /bin/bash "$u" 2>/dev/null || true
+done
+sed -i 's|^SHELL=.*zsh$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null || true
 
 # 4. Mask optional systemd units (faster boot, less idle RAM).
 # NOTE: wpa_supplicant.service is NOT masked here — wifi drivers can be
@@ -404,7 +407,7 @@ touch /etc/zyvon/fast
 rm -f /etc/zyvon/norm
 
 echo ""
-echo "✅ FAST mode active — zsh, python tools, docs removed;"
+echo "✅ FAST mode active — python tools, docs removed;"
 echo "   pacman/AUR kept; systemd services masked; one plain getty."
 echo "   Reboot for full effect. Restore with: zyvon-norm"
 X
@@ -423,13 +426,12 @@ if [ ! -e /etc/zyvon/fast ]; then
     exit 0
 fi
 
-echo "zyvon OS → NORM mode (restoring zsh, tools ...)"
+echo "zyvon OS → NORM mode (restoring tools ...)"
 
 # 1. Reinstall packages from the internet.
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    zsh zsh-common zsh-autosuggestions zsh-syntax-highlighting \
-    fzf eza bat ripgrep fd-find zoxide btop tmux \
+    bash-completion fzf eza bat ripgrep fd-find zoxide btop tmux \
     fonts-dejavu-core fonts-dejavu-mono \
     python3 python3-pip python3-venv python3-yaml python3-requests \
     man-db manpages unzip p7zip-full htop 2>/dev/null || true
@@ -455,19 +457,16 @@ if [ -n "$SQS" ]; then
     unsquashfs -f -no-progress -d / "$SQS" \
         opt/zyvon/tools \
         usr/local/bin/locakhost usr/local/bin/zyvon \
-        usr/local/bin/zyvon-term usr/local/bin/zyvon-kb \
-        usr/local/bin/starship usr/share/oh-my-zsh 2>/dev/null || true
+        usr/local/bin/zyvon-term usr/local/bin/zyvon-kb 2>/dev/null || true
     chmod +x /usr/local/bin/locakhost \
         /usr/local/bin/zyvon /usr/local/bin/zyvon-term \
-        /usr/local/bin/zyvon-kb /usr/local/bin/starship 2>/dev/null || true
+        /usr/local/bin/zyvon-kb 2>/dev/null || true
 fi
 umount /var/tmp/pl-iso-mnt 2>/dev/null || true
 rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
 
-# 3. bash → zsh (usermod, same PAM-proof approach as zyvon-fast).
-usermod -s /usr/bin/zsh zyvon 2>/dev/null || true
-usermod -s /usr/bin/zsh root 2>/dev/null || true
-sed -i 's|^SHELL=.*|SHELL=/usr/bin/zsh|' /etc/default/useradd 2>/dev/null || true
+# 3. The login shell is never changed here (bash on 1/3, fish on 4, dash
+#    on 2 — FAST mode leaves it alone too).
 
 # 4. Re-enable the units FAST masked (apt timers come back; the build's own
 #    masks — ModemManager, wpa_supplicant, cron, fstrim, e2scrub — stay).
@@ -508,7 +507,7 @@ for KEY in PRETTY_NAME VERSION; do
 done
 
 echo ""
-echo "✅ NORM mode restored — zsh, tools back; apt timers re-enabled."
+echo "✅ NORM mode restored — tools back; apt timers re-enabled."
 echo "   fastfetch now shows '(norm)'. Reboot for full effect."
 X
 
@@ -729,13 +728,12 @@ if command -v duxdm >/dev/null 2>&1; then
 else
     printf '  duxdm    : not installed\n'
 fi
-if command -v zsh >/dev/null 2>&1; then
-    printf '  shell    : %s\n' "$(zsh --version 2>/dev/null)"
-elif command -v fish >/dev/null 2>&1; then
-    printf '  shell    : %s\n' "$(fish --version 2>/dev/null)"
-else
-    printf '  shell    : dash\n'
-fi
+_sh=$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f7)
+case "$_sh" in
+    */fish) printf '  shell    : %s\n' "$(fish --version 2>/dev/null)" ;;
+    */bash) printf '  shell    : bash %s\n' "$(bash -c 'echo ${BASH_VERSION%%(*}' 2>/dev/null)" ;;
+    *)      printf '  shell    : %s\n' "${_sh##*/}" ;;
+esac
 X
 chmod +x "$INCLUDES/usr/local/bin/zyvon-v"
 
@@ -793,7 +791,7 @@ vm.swappiness = 100
 kernel.printk = 3 4 1 3
 X
 
-# ── Shells: zsh setup (editions 1/3), fish (edition 4), nothing (2) ──
+# ── Shells: fastfetch (editions 1/3), fish (edition 4), nothing (2) ──
 if [ "$EDITION" = 1 ] || [ "$EDITION" = 3 ]; then
 
 # ── fastfetch: custom zyvon logo + identity ───────────
@@ -836,197 +834,6 @@ cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 X
 cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/config.jsonc"
 
-# ── zsh: Robert's config (envaouros2026) + zyvon additions ──
-# Oh My Zsh + agnoster (black & white override) + starship on real terminals;
-# the plain Linux console (TERM=linux) falls back to a clean ASCII prompt so
-# powerline glyphs never render as boxes at the physical login screen.
-mkdir -p "$INCLUDES/etc/zsh" "$INCLUDES/etc/skel"
-cat > "$INCLUDES/etc/zsh/zshrc" << 'X'
-# zyvon OS — zsh config from c4mandry/envaouros2026 (Oh My Zsh + agnoster
-# B&W + starship), with zyvon additions (sbin PATH, autostart, fzf/zoxide)
-# and a TERM=linux fallback prompt for the plain console.
-
-# --- PERFORMANCE OPTIMIZATIONS ---
-DISABLE_AUTO_UPDATE="true"
-DISABLE_MAGIC_FUNCTIONS="true"
-ZSH_DISABLE_COMPFIX="true"
-
-# Cache completions aggressively
-autoload -Uz compinit
-if [ -f ~/.zcompdump ] && [ "$(date +'%j')" = "$(date -r ~/.zcompdump +'%j')" ]; then
-    compinit -C
-else
-    compinit
-fi
-
-# --- PATH CONFIGURATION ---
-export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
-# zyvon: admin tools on the PATH (guarded against duplicates).
-case ":$PATH:" in
-    *:/usr/local/sbin:*) ;;
-    *) export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;;
-esac
-
-# --- OH MY ZSH SETUP ---
-export ZSH="/usr/share/oh-my-zsh"
-
-# Set ZSH_THEME to empty on the plain Linux console (powerline glyphs have
-# no font there); agnoster everywhere else (real terminal emulators).
-if [[ "$TERM" == "linux" ]]; then
-    ZSH_THEME=""
-else
-    ZSH_THEME="agnoster"
-fi
-
-# --- PLUGINS (syntax highlighting must be last) ---
-plugins=(
-  git
-  zsh-autosuggestions
-  zsh-syntax-highlighting
-)
-
-if [ -f "$ZSH/oh-my-zsh.sh" ]; then
-    source "$ZSH/oh-my-zsh.sh"
-fi
-
-# --- AUTOSUGGEST SETTINGS ---
-ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE="fg=#666666"
-ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE="20"
-ZSH_AUTOSUGGEST_USE_ASYNC=1
-
-# --- SHELL OPTIONS ---
-setopt AUTO_CD              # Type a directory name to cd into it directly
-setopt AUTO_PUSHD           # Push visited dirs to stack
-setopt PUSHD_IGNORE_DUPS    # Don't store duplicate dirs in stack
-setopt HIST_IGNORE_ALL_DUPS # Don't record duplicate commands in history
-setopt HIST_SAVE_NO_DUPS    # Don't write duplicate commands to history file
-setopt HIST_REDUCE_BLANKS   # Remove superfluous blanks from history items
-setopt SHARE_HISTORY        # Share history across all active zsh terminals
-
-# History configuration
-HISTFILE=~/.zsh_history
-HISTSIZE=10000
-SAVEHIST=10000
-
-# Fix Space key behavior completely
-bindkey " " self-insert
-bindkey -M emacs " " self-insert
-bindkey -M viins " " self-insert
-
-# --- LAZY LOAD SSH AGENT ---
-function _load_ssh_agent() {
-    if [ -z "$SSH_AUTH_SOCK" ]; then
-        eval "$(ssh-agent -s)" > /dev/null
-        ssh-add 2>/dev/null
-    fi
-}
-autoload -U add-zsh-hook
-add-zsh-hook precmd _load_ssh_agent
-
-# --- USEFUL ALIASES ---
-alias ..="cd .."
-alias ...="cd ../.."
-alias ....="cd ../../.."
-alias ls="ls --color=auto"
-alias ll="ls -l"
-alias la="ls -la"
-alias grep="grep --color=auto"
-
-# Reload configuration quickly
-alias reload="source ~/.zshrc"
-
-# --- SOURCE GLOBAL ALIASES LAST ---
-[ -f ~/.zsh_aliases ] && source ~/.zsh_aliases
-
-# --- zyvon autostart (sourced once per login shell) ---
-# Drop executable scripts in /etc/zyvon/autostart.d/ (system-wide) or
-# ~/.config/zyvon/autostart.d/ (user) — they run in zsh login shells.
-# (fastfetch runs from here; the envaouros2026 bare `fastfetch` call is
-# covered by this to avoid double-printing.)
-if [[ -o login && -z "$PROMPTLI_AUTOSTART_RAN" ]]; then
-    export PROMPTLI_AUTOSTART_RAN=1
-    for f in /etc/zyvon/autostart.d/*(N.x) ~/.config/zyvon/autostart.d/*(N.x); do
-        source "$f"
-    done
-fi
-
-# --- fzf + zoxide (zyvon extras) ---
-if command -v zoxide >/dev/null 2>&1; then
-    eval "$(zoxide init zsh)"
-fi
-if command -v fzf >/dev/null 2>&1; then
-    source /usr/share/doc/fzf/examples/key-bindings.zsh 2>/dev/null
-fi
-
-# --- Force Agnoster theme into Black & White (real terminals only) ---
-if [[ "$TERM" != "linux" ]]; then
-    prompt_segment() {
-      local bg fg
-      [[ -n $1 ]] && bg="%K{$1}" || bg="%k"
-      [[ -n $2 ]] && fg="%F{$2}" || fg="%f"
-      if [[ $CURRENT_BG != 'NONE' && $1 != $CURRENT_BG ]]; then
-        echo -n " %{$bg%F{$CURRENT_BG}%}$SEGMENT_SEPARATOR%{$fg%} "
-      else
-        echo -n "%{$bg$fg%} "
-      fi
-      CURRENT_BG=$1
-      [[ -n $3 ]] && echo -n "$3"
-    }
-
-    # Override segment colors to dark grey, mid grey, white
-    AGNOSTER_CONTEXT_BG="235"
-    AGNOSTER_CONTEXT_FG="white"
-    AGNOSTER_DIR_BG="238"
-    AGNOSTER_DIR_FG="white"
-    AGNOSTER_GIT_BG="242"
-    AGNOSTER_GIT_FG="black"
-
-    if command -v starship >/dev/null 2>&1; then
-        eval "$(starship init zsh)"
-    fi
-fi
-
-# --- Plain-console prompt (TERM=linux): pure ASCII, perfect spacing ---
-if [[ "$TERM" == "linux" ]]; then
-    # Make sure the console cursor is visible and blinking on this VT
-    # (guards against a stray cursor-hide leaving the shell cursorless).
-    printf '\033[?25;12h'
-    autoload -Uz vcs_info
-    precmd() { vcs_info }
-    zstyle ':vcs_info:git:*' formats '(%b)'
-    zstyle ':vcs_info:*' enable git
-    setopt PROMPT_SUBST
-    PROMPT='%B%F{green}%n@%m%f%b:%F{cyan}%~%f%F{yellow}${vcs_info_msg_0_}%f%(!.%F{red}#%f.%F{green}$%f) '
-fi
-
-# (No stderr filter here: piping stderr through a background loop printed
-#  error lines late and out of order, without \r in raw mode — the
-#  "diagonal lines / weird spaces" on the console.)
-X
-cp "$INCLUDES/etc/zsh/zshrc" "$INCLUDES/etc/skel/.zshrc"
-
-# ── Oh My Zsh + plugins + starship (system-wide) ─────────
-# Robert's config expects $ZSH=/usr/share/oh-my-zsh with the git plugin
-# (bundled) and zsh-autosuggestions + zsh-syntax-highlighting under
-# custom/plugins. starship is fetched from its GitHub releases.
-echo "  [*] Installing Oh My Zsh + plugins + starship..."
-if [ ! -d "$INCLUDES/usr/share/oh-my-zsh" ]; then
-    git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git "$INCLUDES/usr/share/oh-my-zsh" 2>/dev/null         || { echo "  [!] oh-my-zsh clone failed (network?)"; rm -rf "$INCLUDES/usr/share/oh-my-zsh"; }
-fi
-if [ -d "$INCLUDES/usr/share/oh-my-zsh" ]; then
-    mkdir -p "$INCLUDES/usr/share/oh-my-zsh/custom/plugins"
-    [ -d "$INCLUDES/usr/share/oh-my-zsh/custom/plugins/zsh-autosuggestions" ] ||         git clone --depth 1 https://github.com/zsh-users/zsh-autosuggestions.git             "$INCLUDES/usr/share/oh-my-zsh/custom/plugins/zsh-autosuggestions" 2>/dev/null || true
-    [ -d "$INCLUDES/usr/share/oh-my-zsh/custom/plugins/zsh-syntax-highlighting" ] ||         git clone --depth 1 https://github.com/zsh-users/zsh-syntax-highlighting.git             "$INCLUDES/usr/share/oh-my-zsh/custom/plugins/zsh-syntax-highlighting" 2>/dev/null || true
-    echo "  [✓] Oh My Zsh installed"
-else
-    echo "  [!] Oh My Zsh unavailable — zshrc falls back gracefully"
-fi
-if [ ! -f "$INCLUDES/usr/local/bin/starship" ]; then
-    STARSHIP_TARBALL="$BUILD_DIR/starship.tar.gz"
-    wget -q --timeout=60 -O "$STARSHIP_TARBALL"         "https://github.com/starship/starship/releases/latest/download/starship-x86_64-unknown-linux-musl.tar.gz" 2>/dev/null         && tar -xzf "$STARSHIP_TARBALL" -C "$INCLUDES/usr/local/bin" starship 2>/dev/null         && chmod +x "$INCLUDES/usr/local/bin/starship"         && echo "  [✓] starship installed"         || echo "  [!] starship download failed (network?)"
-    rm -f "$STARSHIP_TARBALL"
-fi
-
 elif [ "$EDITION" = 4 ]; then
 
 # Edition 4: fish config — plain, fast, with a console-friendly prompt.
@@ -1058,14 +865,14 @@ if status is-login; and status is-interactive; and not set -q PROMPTLI_AUTOSTART
     end
 end
 
-# Useful aliases (keep the zsh muscle memory).
+# Useful aliases (the same as the bash config).
 alias ..='cd ..'
 alias ll='ls -l'
 alias la='ls -la'
 alias reload='exec fish'
 X
 # Fastfetch with the zyvon logo (monochrome, terminal default color).
-# The SAME canonical art as the zsh config — never alter the logo.
+# The SAME canonical art everywhere — never alter the logo.
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 {
     "logo": {
@@ -1083,12 +890,219 @@ cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/
 fi
 
 
+# ── bash: the zyvon interactive config (all editions; the login shell on
+#    1 and 3). Replaces the old zsh + Oh My Zsh + starship setup, which
+#    took ~900 ms to start every shell and ~70 MB of disk.
+mkdir -p "$INCLUDES/etc/zyvon" "$INCLUDES/etc/skel"
+cat > "$INCLUDES/etc/zyvon/bashrc" << 'X'
+# zyvon OS — interactive bash (editions 1 and 3).
+# Built for speed: nothing here starts a program while the shell starts
+# or while the prompt is drawn (the git branch is read straight from
+# .git/HEAD). Your own additions go in ~/.bashrc, after the line that
+# sources this file.
+case $- in *i*) ;; *) return ;; esac
+[ -n "${_ZYVON_BASHRC:-}" ] && return
+_ZYVON_BASHRC=1
+
+# PATH: user bins first, admin tools available (no duplicates).
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+case ":$PATH:" in *":/usr/local/sbin:"*) ;; *) PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;; esac
+export PATH
+
+# History: big, no duplicates, written after every command (shared
+# between open shells when they start).
+HISTCONTROL=ignoreboth:erasedups
+HISTSIZE=10000
+HISTFILESIZE=20000
+HISTTIMEFORMAT=
+shopt -s histappend checkwinsize autocd cdspell dirspell no_empty_cmd_completion 2>/dev/null
+
+# Line editing: case-insensitive Tab, list on first Tab, Up/Down search
+# history for what is already typed (type "git" + Up).
+bind 'set completion-ignore-case on' 2>/dev/null
+bind 'set show-all-if-ambiguous on' 2>/dev/null
+bind 'set colored-stats on' 2>/dev/null
+bind 'set mark-symlinked-directories on' 2>/dev/null
+bind 'set bell-style none' 2>/dev/null
+bind '"\e[A": history-search-backward' 2>/dev/null
+bind '"\e[B": history-search-forward' 2>/dev/null
+
+# Tab completion for commands and their options (lazy: each command's
+# completion loads on its first Tab).
+if ! shopt -oq posix && [ -z "${BASH_COMPLETION_VERSINFO:-}" ] \
+   && [ -f /usr/share/bash-completion/bash_completion ]; then
+    . /usr/share/bash-completion/bash_completion
+fi
+
+# fzf: Ctrl-R history search, Ctrl-T file picker, Alt-C cd.
+[ -f /usr/share/doc/fzf/examples/key-bindings.bash ] && . /usr/share/doc/fzf/examples/key-bindings.bash
+
+# zoxide: "z part-of-a-dir" jumps there. Its init script is cached (one
+# zoxide run per upgrade, not one per shell).
+if command -v zoxide >/dev/null 2>&1; then
+    _zc="${XDG_CACHE_HOME:-$HOME/.cache}/zyvon/zoxide.bash"
+    if [ ! -s "$_zc" ] || [ "$(command -v zoxide)" -nt "$_zc" ]; then
+        mkdir -p "${_zc%/*}" && zoxide init bash > "$_zc" 2>/dev/null
+    fi
+    [ -s "$_zc" ] && . "$_zc"
+    unset _zc
+fi
+
+# Aliases.
+alias ls='ls --color=auto'
+alias ll='ls -lh'
+alias la='ls -lah'
+alias grep='grep --color=auto'
+alias ..='cd ..'
+alias ...='cd ../..'
+alias ....='cd ../../..'
+alias reload='exec bash'
+[ -f ~/.bash_aliases ] && . ~/.bash_aliases
+
+# Prompt: user@host dir (branch) $ — red ✗ and the code after a failure.
+__zyvon_git() {
+    local d=$PWD h
+    while [ -n "$d" ]; do
+        if [ -f "$d/.git/HEAD" ]; then
+            read -r h < "$d/.git/HEAD"
+            case $h in
+                "ref: refs/heads/"*) __zyvon_branch=" (${h#ref: refs/heads/})" ;;
+                *) __zyvon_branch=" (${h:0:7})" ;;
+            esac
+            return
+        fi
+        d=${d%/*}
+    done
+    __zyvon_branch=
+}
+__zyvon_prompt() {
+    local rc=$?
+    __zyvon_status=
+    [ $rc -ne 0 ] && __zyvon_status=" ✗$rc"
+    __zyvon_git
+    history -a
+}
+PROMPT_COMMAND="__zyvon_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+if [ "$EUID" -eq 0 ]; then _pc='\[\e[1;31m\]#'; else _pc='\[\e[1;32m\]$'; fi
+PS1='\[\e[1;32m\]\u@\h\[\e[0m\] \[\e[36m\]\w\[\e[33m\]${__zyvon_branch}\[\e[31m\]${__zyvon_status}\[\e[0m\] '"$_pc"'\[\e[0m\] '
+unset _pc
+
+# Plain console: visible, blinking text cursor.
+[ "$TERM" = linux ] && printf '\033[?25h\033[?12h'
+
+# zyvon autostart (once per login shell): fastfetch and the keymap.
+# Drop scripts in /etc/zyvon/autostart.d/ or ~/.config/zyvon/autostart.d/.
+if shopt -q login_shell && [ -z "${PROMPTLI_AUTOSTART_RAN:-}" ]; then
+    export PROMPTLI_AUTOSTART_RAN=1
+    for _f in /etc/zyvon/autostart.d/*.sh "$HOME"/.config/zyvon/autostart.d/*.sh; do
+        [ -x "$_f" ] && . "$_f"
+    done
+    unset _f
+fi
+X
+cat > "$INCLUDES/etc/skel/.bashrc" << 'X'
+# ~/.bashrc — zyvon OS. The shared setup (prompt, history, completion,
+# aliases) lives in /etc/zyvon/bashrc; put your own settings below it.
+[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc
+X
+
 # ── Console font: zyvon16 (Terminus 8x16 + all braille) ──
 # Debian's console fonts have no braille, so the zyvon logo (braille art,
 # printed by fastfetch at every login) rendered as rows of diamonds. Built
 # by tools/console/mkfont.py; used by console-setup AND systemd-vconsole.
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon16.psf.gz" \
     "$INCLUDES/usr/share/consolefonts/zyvon16.psf.gz"
+
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon32.psf.gz" \
+    "$INCLUDES/usr/share/consolefonts/zyvon32.psf.gz"
+
+# ── Big screens: 16x32 font (and a 16x32 mouse pointer) ──
+# 8x16 text on a 1920+ pixel screen is tiny, and gpm's pointer is one
+# character cell — on a big monitor it was easy to never see it at all.
+# /etc/zyvon/console-font: auto (default) | 16 | 32
+cat > "$INCLUDES/usr/local/bin/zyvon-console-font" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-console-font"
+#!/bin/sh
+# zyvon OS — pick the console font for the screen size.
+#   zyvon-console-font          apply the configured choice (boot does this)
+#   zyvon-console-font 16|32    use this size from now on
+#   zyvon-console-font auto     choose by screen width again (default)
+CONF=/etc/zyvon/console-font
+if [ -n "${1:-}" ]; then
+    case "$1" in 16|32|auto) ;; *) echo "usage: zyvon-console-font [16|32|auto]" >&2; exit 2 ;; esac
+    [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+    echo "$1" > "$CONF"
+fi
+WANT=$(cat "$CONF" 2>/dev/null || echo auto)
+if [ "$WANT" = auto ]; then
+    WANT=16
+    for f in /sys/class/graphics/fb*/virtual_size; do
+        [ -r "$f" ] || continue
+        IFS=, read -r w _h < "$f"
+        [ "${w:-0}" -ge 1920 ] && WANT=32
+        break
+    done
+fi
+FONT=/usr/share/consolefonts/zyvon$WANT.psf.gz
+[ -f "$FONT" ] || exit 0
+[ "$(id -u)" = 0 ] || exit 0
+for t in 1 2 3 4 5 6; do
+    [ -e /dev/tty$t ] && setfont -C /dev/tty$t "$FONT" 2>/dev/null
+done
+exit 0
+X
+cat > "$INCLUDES/etc/systemd/system/zyvon-console-font.service" << 'X'
+[Unit]
+Description=zyvon console font for the screen size
+After=systemd-vconsole-setup.service console-setup.service systemd-udev-trigger.service
+Before=getty@tty1.service
+ConditionPathExists=/usr/share/consolefonts/zyvon32.psf.gz
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zyvon-console-font
+
+[Install]
+WantedBy=multi-user.target
+X
+
+# ── zyvon-mouse: check and repair the console mouse ──
+cat > "$INCLUDES/usr/local/bin/zyvon-mouse" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-mouse"
+#!/bin/sh
+# zyvon OS — console mouse check + repair (gpm).
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+echo "Mice the kernel sees:"
+awk '/^N: Name=/{n=$0} /^H: Handlers=.*mouse/{sub(/^N: Name=/,"",n); print "  " n}' /proc/bus/input/devices
+[ -e /dev/input/mice ] || echo "  [!] /dev/input/mice is missing (kernel without mousedev)"
+if [ ! -x /usr/sbin/gpm ]; then
+    echo "Installing gpm ..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q gpm || { echo "[!] could not install gpm"; exit 1; }
+fi
+cat > /etc/gpm.conf << 'C'
+# zyvon OS console mouse (see zyvon-mouse)
+device=/dev/input/mice
+type=exps2
+responsiveness=
+repeat_type=none
+append=''
+sample_rate=
+C
+systemctl enable gpm >/dev/null 2>&1
+systemctl restart gpm
+if systemctl is-active --quiet gpm; then
+    echo "gpm: running"
+else
+    echo "[!] gpm failed to start:"; journalctl -b -u gpm --no-pager | tail -n 5; exit 1
+fi
+if [ -t 0 ]; then
+    printf 'Move the mouse now (5 s) ... '
+    n=$(timeout 5 head -c 6 /dev/input/mice 2>/dev/null | wc -c)
+    if [ "${n:-0}" -gt 0 ]; then echo "movement received."
+    else echo "nothing received - is the mouse plugged in?"; fi
+fi
+echo "The pointer is a block one character in size; it shows when the mouse"
+echo "moves and hides while you type. Left drag selects, middle click pastes."
+case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
+X
 
 # ── zyvon-term: plain-console enhancer ────────────────
 # fbterm is NOT used anywhere: its keyboard input is broken on modern
@@ -1153,8 +1167,8 @@ X
 # ── Autostart config system ──────────────────────────────
 mkdir -p "$INCLUDES/etc/zyvon/autostart.d" "$INCLUDES/etc/skel/.config/zyvon/autostart.d"
 cat > "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh" << 'X'
-# zyvon autostart — runs in interactive login shells (zsh/fish).
-# POSIX syntax so it works both sourced from zsh and run via sh from fish.
+# zyvon autostart — runs in interactive login shells (bash/fish).
+# POSIX syntax so it works both sourced from bash and run via sh from fish.
 case "$-${ZYVON_AUTOSTART:-}" in
     *i*|*1) : ;;
     *) return 0 2>/dev/null || exit 0 ;;
@@ -1183,8 +1197,8 @@ chmod +x "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh"
 cat > "$INCLUDES/opt/zyvon/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvon/setup.sh"
 #!/bin/sh
 # zyvon first-boot setup: user, default shell, AUR tooling.
-# Shell follows the edition: 2 -> dash, 4 -> fish, 1/3 -> zsh.
-SHELL_BIN=/usr/bin/zsh
+# Shell follows the edition: 2 -> dash, 4 -> fish, 1/3 -> bash.
+SHELL_BIN=/bin/bash
 case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
     edition-2) SHELL_BIN=/bin/dash ;;
     edition-4) SHELL_BIN=/usr/bin/fish ;;
@@ -1193,24 +1207,12 @@ if ! id zyvon >/dev/null 2>&1; then
     useradd -m -s "$SHELL_BIN" -G sudo,netdev,video zyvon
     echo "zyvon:zyvon" | chpasswd
 fi
-# Always sync /etc/skel into the user + root homes (zshrc, ...)
+# Always sync /etc/skel into the user + root homes (bashrc, ...)
 # in case the live overlay or a pre-existing home is missing them.
 cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
 chown -R zyvon:zyvon /home/zyvon 2>/dev/null || true
-cp -f /etc/skel/.zshrc /root/.zshrc 2>/dev/null || true
+cp -f /etc/skel/.bashrc /root/.bashrc 2>/dev/null || true
 chsh -s "$SHELL_BIN" root 2>/dev/null || true
-# A zsh history file with NUL bytes or megabyte-long lines (e.g. garbage
-# from a serial-console session) makes zsh print "corrupt history file" on
-# every shell start. Reset it defensively instead of leaving a broken state.
-ZH=/home/zyvon/.zsh_history
-if [ -f "$ZH" ] && [ -s "$ZH" ]; then
-    if od -An -t x1 "$ZH" 2>/dev/null | grep -q ' 00' || awk 'length($0)>1048576{exit 1}' "$ZH"; then
-        awk 'length($0)<=1048576' "$ZH" > "$ZH.tmp" 2>/dev/null
-        tr -d '\000' < "$ZH.tmp" > "$ZH" 2>/dev/null
-        rm -f "$ZH.tmp"
-        chown zyvon:zyvon "$ZH" 2>/dev/null || true
-    fi
-fi
 # No extra Python deps are needed at first boot.
 # AUR helpers (yay/paru) need the unversioned libalpm.so symlink — Debian
 # only ships libalpm.so.15 — and an initialized pacman db directory.
@@ -1608,6 +1610,8 @@ GPMCONF
 else
     echo "  [!] gpm not available — console mouse skipped"
 fi
+systemctl enable zyvon-console-font.service 2>/dev/null || \
+    ln -sf /etc/systemd/system/zyvon-console-font.service /etc/systemd/system/multi-user.target.wants/zyvon-console-font.service
 # fbcon cursor blink (soft cursor on the framebuffer console); the getty
 # wrapper also turns the cursor on per-VT.
 cat > /etc/systemd/system/zyvon-cursor.service << 'SVC'
@@ -1830,7 +1834,7 @@ fi
 # ── Update payload ──────────────────────────────────────
 # The self-updater (zyvon-update --apply) downloads this SMALL tarball
 # instead of the full ~1.2 GB ISO. It contains only the zyvon-owned paths
-# (config, /usr/local/bin scripts, makedeb/mist, oh-my-zsh, os-release) plus —
+# (config, /usr/local/bin scripts, makedeb/mist, os-release) plus —
 # only when this release ships a kernel — /boot and /lib/modules. This turns
 # an 18-minute release update into seconds on normal connections.
 UPDATE_NAME="zyvon-update-${VERSION}-amd64.tar.zst"
@@ -1838,9 +1842,12 @@ UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
-# the chroot, and editions 2/4 deliberately omit zsh/locakhost/starship.
-UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/systemd/system/ssh.service.d \
+# the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
+UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf usr/share/consolefonts/zyvon16.psf.gz \
+  usr/share/consolefonts/zyvon32.psf.gz usr/local/bin/zyvon-console-font usr/local/bin/zyvon-mouse \
+  etc/systemd/system/zyvon-console-font.service \
+  etc/systemd/system/multi-user.target.wants/zyvon-console-font.service \
   etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
@@ -1867,8 +1874,8 @@ for _opt in usr/local/bin/makepkg etc/apt/apt.conf.d/99zyvon-alpm usr/share/make
 done
 case "$EDITION" in
     1|3)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/zsh \
-          usr/local/bin/locakhost usr/local/bin/starship usr/share/oh-my-zsh"
+        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel \
+          usr/local/bin/locakhost"
         ;;
     4)
         UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/fish \
@@ -2015,7 +2022,7 @@ if [ -f "$ISO_PATH" ]; then
     "Fixed Debian 13's makepkg git source bug (git clone ---mirror) — every -git AUR package failed before",
     "Go and Rust AUR packages build: Go fetches the toolchain a module needs, Rust uses rustup when no toolchain is installed; Python packages install where Debian's python3 finds them",
     "pacman -Ss / -Si search and show Debian AND the AUR; pkx 0.7.0 routes Arch names (python-foo, gtk3, …) through the same resolver",
-    "Four editions: 1.x Fun (zsh + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
+    "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
     "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
     "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; kernel files only ship when the kernel changed",

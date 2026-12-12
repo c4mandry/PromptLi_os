@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build zyvon16.psf.gz, the zyvon OS console font.
+"""Build zyvon16.psf.gz / zyvon32.psf.gz, the zyvon OS console fonts.
 
 The Linux console holds at most 512 glyphs. Debian's default (Fixed 8x16)
 has no braille, so the zyvon logo (braille art, printed by fastfetch at
 every login) and btop's graphs came out as rows of diamonds. This picks
-512 glyphs from Terminus 8x16 (xfonts-terminus, ter-u16n_unicode):
+512 glyphs from Terminus 8x16 or 16x32 (xfonts-terminus, ter-u16n_unicode /
+ter-u32n_unicode; the 16x32 one is used on screens 1920 pixels wide and up):
 
     ASCII, Latin-1, all 256 braille patterns, box drawing (light, rounded,
     double), block elements, common punctuation/arrows/check marks, then
@@ -15,6 +16,7 @@ mapped onto it in the unicode table (heavy box lines -> light, ➜ -> →,
 ✔ -> ✓ ...), which costs no glyph slots.
 
 Usage: mkfont.py ter-u16n.bdf zyvon16.psf.gz
+       mkfont.py ter-u32n.bdf zyvon32.psf.gz
 (get the BDF with: pcf2bdf -o ter-u16n.bdf ter-u16n_unicode.pcf)
 """
 import gzip
@@ -23,14 +25,17 @@ import struct
 import sys
 
 GLYPHS = 512
-W, H = 8, 16
+W, H = 8, 16   # set from the BDF by parse_bdf()
 
 
 def parse_bdf(path):
+    global W, H
     text = open(path, encoding="latin-1").read()
     fbb = re.search(r"^FONTBOUNDINGBOX (\d+) (\d+) (-?\d+) (-?\d+)", text, re.M)
     fw, fh, _, fy = map(int, fbb.groups())
-    assert (fw, fh) == (W, H), f"need an {W}x{H} font, got {fw}x{fh}"
+    assert (fw, fh) in ((8, 16), (16, 32)), f"need an 8x16 or 16x32 font, got {fw}x{fh}"
+    W, H = fw, fh
+    rowbytes = (W + 7) // 8
     ascent = fh + fy
     glyphs = {}
     for block in re.findall(r"STARTCHAR.*?ENDCHAR", text, re.S):
@@ -45,9 +50,10 @@ def parse_bdf(path):
         for i, r in enumerate(rows):
             y = top + i
             if 0 <= y < H:
-                v = int(r, 16)
-                cell[y] = (v >> (len(r) * 4 - 8)) & 0xFF if len(r) * 4 > 8 else v
-        glyphs[enc] = bytes(cell)
+                v, bits = int(r, 16), len(r) * 4
+                v = v >> (bits - W) if bits > W else v << (W - bits)
+                cell[y] = v & ((1 << W) - 1)
+        glyphs[enc] = b"".join(c.to_bytes(rowbytes, "big") for c in cell)
     return glyphs
 
 
@@ -129,7 +135,7 @@ def build(bdf, out):
     allcp = [u for v in maps.values() for u in v]
     dup = {hex(u) for u in allcp if allcp.count(u) > 1}
     assert not dup, f"code points mapped twice: {dup}"
-    header = struct.pack("<8I", 0x864AB572, 0, 32, 1, GLYPHS, H, H, W)
+    header = struct.pack("<8I", 0x864AB572, 0, 32, 1, GLYPHS, H * ((W + 7) // 8), H, W)
     bitmaps = b"".join(src[c] for c in order)
     table = b"".join(b"".join(chr(u).encode() for u in maps[c]) + b"\xff" for c in order)
     with gzip.GzipFile(out, "wb", mtime=0) as f:
