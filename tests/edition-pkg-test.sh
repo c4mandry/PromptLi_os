@@ -93,6 +93,19 @@ chk gpm-installed "command -v gpm"
 chk gpm-enabled "test -e /etc/systemd/system/multi-user.target.wants/gpm.service"
 chk console-font "test -s /usr/share/consolefonts/zyvon16.psf.gz && grep -q ^FONT=zyvon16 /etc/vconsole.conf && grep -q zyvon16 /etc/default/console-setup"
 chk console-quiet "grep -q \"^kernel.printk = 3\" /etc/sysctl.d/90-zyvon.conf"
+echo ===SHELL
+ED=$(sed -n "s/^VARIANT_ID=edition-//p" /etc/os-release)
+chk no-zsh "! dpkg -s zsh >/dev/null 2>&1 && ! test -e /usr/share/oh-my-zsh && ! grep -q zsh /etc/passwd"
+chk bashrc-syntax "bash -n /etc/zyvon/bashrc"
+case "$ED" in 1|3)
+  chk login-shell-bash "getent passwd zyvon | grep -q :/bin/bash\$"
+  chk skel-bashrc "grep -q /etc/zyvon/bashrc /etc/skel/.bashrc"
+  chk bash-fast "s=\$(date +%s%N); su zyvon -c \"bash -i -c exit\" </dev/null; e=\$(date +%s%N); echo \$(( (e-s)/1000000 ))ms; test \$(( (e-s)/1000000 )) -lt 150" ;;
+esac
+echo ===MOUSE
+chk console-font-32 "test -s /usr/share/consolefonts/zyvon32.psf.gz && test -x /usr/local/bin/zyvon-console-font"
+chk console-font-unit "test -e /etc/systemd/system/multi-user.target.wants/zyvon-console-font.service"
+chk zyvon-mouse "sh -n /usr/local/bin/zyvon-mouse"
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
