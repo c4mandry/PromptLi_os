@@ -119,6 +119,7 @@ chk dpkg-vendor "test \"\$(dpkg-vendor --query Vendor)\" = zyvon && dpkg-vendor 
 chk logo-files "test -s /usr/share/zyvon/logo.txt && test -s /usr/share/pixmaps/zyvon.svg"
 chk zyvon-fetch "zyvon-fetch >/tmp/zf 2>&1; grep -q \"> zyvon OS [0-9]\" /tmp/zf && [ \$(grep -c █ /tmp/zf) -ge 10 ] && ! grep -qi awk: /tmp/zf"
 case "$ED" in 1|3|4) chk fastfetch-logo "fastfetch --pipe -c /etc/fastfetch/config.jsonc >/dev/null && grep -q /usr/share/zyvon/logo.txt /etc/skel/.config/fastfetch/config.jsonc" ;; esac
+[ "$ED" = 4 ] && chk fish-prompt-width "fish -n /etc/fish/conf.d/zyvon.fish && ! fish -c \"functions fish_prompt\" | grep -q d70a53 && fish -c \"functions __zyvon_console\" | grep -q 176"
 chk tips "test -s /etc/zyvon/tips && ! test -s /etc/motd && sh -n /usr/local/bin/zyvon-tips && sh -n /usr/local/bin/zyvon-logo"
 chk pointer-pink "grep -q \"176;0m\" /usr/local/bin/zyvon-console-font"
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
