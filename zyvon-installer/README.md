@@ -1,17 +1,17 @@
-# promptLi Installer
+# zyvon Installer
 
-A fast, minimal **Rust TUI installer + self-updater** for promptLi OS — a
+A fast, minimal **Rust TUI installer + self-updater** for zyvon OS — a
 server-focused, WM/DE-free Debian derivative.
 
 Two commands ship from a single compiled binary (dispatch via `argv[0]`):
 
-- **`promptli-install`** — interactive guided installer (archinstall-style):
+- **`zyvon-install`** — interactive guided installer (archinstall-style):
   a numbered step menu (jump with number keys) with a live description +
   configuration summary panel, per-field edit screens, quick-pick lists for
   the console keymap and timezone, a review screen, and a live progress
   screen during the install. Works **fully offline** — the website callback
   is best-effort and never blocks.
-- **`promptli-update`** — checks for / applies OS updates via apt
+- **`zyvon-update`** — checks for / applies OS updates via apt
   (`--check`, `--apply`).
 
 ## Why Rust
@@ -27,13 +27,13 @@ Two commands ship from a single compiled binary (dispatch via `argv[0]`):
 
 ```bash
 cargo build --release
-# → target/release/promptli-install
+# → target/release/zyvon-install
 ```
 
-Then copy it as `promptli-update` (or let the build script do it automatically):
+Then copy it as `zyvon-update` (or let the build script do it automatically):
 
 ```bash
-cp target/release/promptli-install ../promptli-install
+cp target/release/zyvon-install ../zyvon-install
 ```
 
 ## Usage
@@ -41,29 +41,29 @@ cp target/release/promptli-install ../promptli-install
 Interactive (guided, offline):
 
 ```bash
-sudo promptli-install
+sudo zyvon-install
 ```
 
 Unattended (scripted installs):
 
 ```bash
-sudo promptli-install --disk sda --bios \
-  --hostname mybox --user promptli --password hunter2 \
+sudo zyvon-install --disk sda --bios \
+  --hostname mybox --user zyvon --password hunter2 \
   --keymap fi --timezone Europe/Helsinki \
   --swap --site https://zyvon.download
 ```
 
 ## Website callback ("callback thinggies")
 
-The installer talks to the promptLi OS distribution API on the website:
+The installer talks to the zyvon OS distribution API on the website:
 
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/os/install` | Register a freshly-installed machine → returns an enrollment token |
 | `GET` | `/api/os/latest` | Fetch the current release manifest (update check) |
 
-The enrollment token + site URL are written to `/etc/promptli/install.json` on
-the installed system, and `promptli-update` reads that file on every run.
+The enrollment token + site URL are written to `/etc/zyvon/install.json` on
+the installed system, and `zyvon-update` reads that file on every run.
 
 ## Installer behavior
 

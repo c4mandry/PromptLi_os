@@ -1,11 +1,11 @@
 #!/bin/sh
 # ─────────────────────────────────────────────────────────────────────────────
-# promptLi OS — performance + hardening kernel builder
+# zyvon OS — performance + hardening kernel builder
 #
-# Builds a CachyOS-style kernel for promptLi OS:
+# Builds a CachyOS-style kernel for zyvon OS:
 #   • BORE scheduler (Burst-Oriented Response Enhancer)   ← responsiveness
 #   • CONFIG_PREEMPT=y (full preemption) + HZ=1000        ← low latency
-#   • -march=x86-64-v3, GCC                               ← faster codegen
+#   • -march=x86-64 (every 64-bit PC boots it), GCC     ← stability
 #   • MGLRU, zswap+zstd default on, THP=madvise           ← memory/IO
 #   • TCP BBR default + CAKE/FQ available                 ← network
 #   • extra hardening (ZERO_CALL_USED_REGS, SCHED_CORE,
@@ -16,25 +16,27 @@
 #   ./build_kernel.sh [VERSION]
 #
 # Environment overrides:
-#   VERSION=6.12.115     kernel version (default below)
-#   MARCH=x86-64-v3      -march for the compiler (use x86-64 for old CPUs)
+#   VERSION=7.3.8        kernel version (default below)
+#   MARCH=x86-64         -march (x86-64-v3 only boots on AVX2-era CPUs)
 #   JOBS=4               parallel build jobs (4 is safe on a 8 GB machine)
-#   BASE_CONFIG=auto     starting config; "auto" = /boot/config-$(uname -r)
+#   BASE_CONFIG=repo     starting config; "repo" = kernel/zyvon-kernel.config,
+#                        "auto" = /boot/config-$(uname -r)
 #   SURFACE=1            1 = disable rarely-used protocol families
-#   WORKDIR=/var/tmp/promptli-kernel
+#   WORKDIR=/var/tmp/zyvon-kernel
 #   INSTALL=0            1 = dpkg -i the built packages + update-grub
 #
-# Output: $WORKDIR/linux-image-<ver>-promptli_*.deb (+ headers, libc-dev)
+# Output: $WORKDIR/linux-image-<ver>-zyvon_*.deb (+ headers, libc-dev)
 # ─────────────────────────────────────────────────────────────────────────────
 set -eu
 
-VERSION="${1:-${VERSION:-7.3.5}}"
-MARCH="${MARCH:-x86-64-v3}"
-PROMPTLI_LOCALVERSION="${PROMPTLI_LOCALVERSION:--promptli}"
+VERSION="${1:-${VERSION:-7.3.8}}"
+MARCH="${MARCH:-x86-64}"
+ZYVON_LOCALVERSION="${ZYVON_LOCALVERSION:--zyvon}"
 JOBS="${JOBS:-4}"
-BASE_CONFIG="${BASE_CONFIG:-auto}"
+BASE_CONFIG="${BASE_CONFIG:-repo}"
+REPO_DIR=$(cd "$(dirname "$0")" && pwd)
 SURFACE="${SURFACE:-1}"
-WORKDIR="${WORKDIR:-/var/tmp/promptli-kernel}"
+WORKDIR="${WORKDIR:-/var/tmp/zyvon-kernel}"
 INSTALL="${INSTALL:-0}"
 BORE_COMMIT="${BORE_COMMIT:-8e1b3d4081e4}"
 
@@ -93,17 +95,19 @@ else
 fi
 
 # ── 3. Base config ─────────────────────────────────────────────────────────
-if [ "$BASE_CONFIG" = "auto" ]; then
+if [ "$BASE_CONFIG" = "repo" ]; then
+    BASE_CONFIG="$REPO_DIR/zyvon-kernel.config"
+elif [ "$BASE_CONFIG" = "auto" ]; then
     BASE_CONFIG="/boot/config-$(uname -r)"
 fi
 [ -f "$BASE_CONFIG" ] || die "base config not found: $BASE_CONFIG (set BASE_CONFIG=path)"
 log "base config: $BASE_CONFIG"
 cp "$BASE_CONFIG" .config
 
-# ── 4. promptLi performance + hardening profile ────────────────────────────
-log "applying promptLi kernel profile"
+# ── 4. zyvon performance + hardening profile ────────────────────────────
+log "applying zyvon kernel profile"
 ./scripts/config \
-    --set-str LOCALVERSION "$PROMPTLI_LOCALVERSION" \
+    --set-str LOCALVERSION "$ZYVON_LOCALVERSION" \
     --enable SCHED_BORE --enable HZ_1000 --disable HZ_250 --disable HZ_300 \
     --enable PREEMPT --disable PREEMPT_VOLUNTARY --disable PREEMPT_NONE --enable PREEMPT_DYNAMIC \
     --disable SCHEDSTATS --enable SCHED_CORE \
@@ -120,6 +124,11 @@ log "applying promptLi kernel profile"
     --enable STRICT_KERNEL_RWX --enable STRICT_MODULE_RWX \
     --enable BPF_UNPRIV_DEFAULT_OFF --disable LEGACY_TIOCSTI --disable DEVKMEM \
     --enable SECURITY_YAMA --enable SECURITY_APPARMOR --enable SECURITY_LOCKDOWN_LSM \
+    --enable KMALLOC_PARTITION_CACHES --enable KMALLOC_PARTITION_RANDOM --enable SLAB_BUCKETS --enable LIST_HARDENED \
+    --enable INIT_STACK_ALL_ZERO --enable SHUFFLE_PAGE_ALLOCATOR --enable KFENCE \
+    --enable SECURITY_DMESG_RESTRICT --enable X86_USER_SHADOW_STACK \
+    --disable LDISC_AUTOLOAD --disable PROC_KCORE \
+    --enable INPUT_MOUSEDEV --enable INPUT_MOUSEDEV_PSAUX \
     2>/dev/null || true
 
 if [ "$SURFACE" = "1" ]; then
@@ -135,7 +144,8 @@ make olddefconfig >/dev/null
 
 # Sanity check the headline options actually took.
 for opt in CONFIG_SCHED_BORE=y CONFIG_HZ=1000 CONFIG_PREEMPT=y CONFIG_DEFAULT_BBR=y \
-           CONFIG_LRU_GEN=y CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y CONFIG_ZERO_CALL_USED_REGS=y; do
+           CONFIG_LRU_GEN=y CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y CONFIG_ZERO_CALL_USED_REGS=y \
+           CONFIG_KMALLOC_PARTITION_RANDOM=y CONFIG_INPUT_MOUSEDEV=y 'CONFIG_LOCALVERSION="-zyvon"'; do
     grep -qx "$opt" .config || die "config option missing after olddefconfig: $opt"
 done
 log "config OK (BORE, PREEMPT, HZ=1000, BBR, hardening)"
@@ -150,11 +160,11 @@ log "build finished (log: $WORKDIR/build.log)"
 
 # ── 6. Report ──────────────────────────────────────────────────────────────
 log "packages:"
-ls -lh "$WORKDIR"/linux-image-*"$VERSION"-promptli*.deb "$WORKDIR"/linux-headers-*"$VERSION"-promptli*.deb 2>/dev/null || true
+ls -lh "$WORKDIR"/linux-image-*"$VERSION"-zyvon*.deb "$WORKDIR"/linux-headers-*"$VERSION"-zyvon*.deb 2>/dev/null || true
 
 if [ "$INSTALL" = "1" ]; then
     log "installing the new kernel"
-    dpkg -i "$WORKDIR"/linux-image-*"$VERSION"-promptli*.deb "$WORKDIR"/linux-headers-*"$VERSION"-promptli*.deb
+    dpkg -i "$WORKDIR"/linux-image-*"$VERSION"-zyvon*.deb "$WORKDIR"/linux-headers-*"$VERSION"-zyvon*.deb
     update-grub
-    log "done — reboot to use $VERSION-promptli"
+    log "done — reboot to use $VERSION-zyvon"
 fi
