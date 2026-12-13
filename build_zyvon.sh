@@ -43,7 +43,7 @@ if [ -z "${ZYVON_KERNEL_DEB+set}" ]; then
         1|4)
             # The baseline (-march=x86-64) build; other .debs there are older
             # or CPU-specific experiments.
-            _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.8-zyvon_7.3.8-1_amd64.deb}"
+            _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.8-zyvon_7.3.8-2_amd64.deb}"
             [ -f "$_kdeb" ] || _kdeb=""
             if [ -n "$_kdeb" ]; then
                 ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
