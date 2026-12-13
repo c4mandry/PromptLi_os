@@ -117,7 +117,7 @@ chk os-release-id "grep -qx ID=zyvon /etc/os-release && grep -q ^VENDOR_NAME= /e
 chk lsb-release "grep -qx DISTRIB_ID=zyvon /etc/lsb-release"
 chk dpkg-vendor "test \"\$(dpkg-vendor --query Vendor)\" = zyvon && dpkg-vendor --derives-from Debian"
 chk logo-files "test -s /usr/share/zyvon/logo.txt && test -s /usr/share/pixmaps/zyvon.svg"
-chk zyvon-fetch "zyvon-fetch | grep -q \"OS -> zyvon OS\""
+chk zyvon-fetch "zyvon-fetch 2>&1 | grep -q \"OS -> zyvon OS\" && [ \$(zyvon-fetch 2>&1 | grep -c \$(printf '\\342\\226\\210')) -ge 10 ] && ! zyvon-fetch 2>&1 | grep -qi \"awk:\""
 case "$ED" in 1|3|4) chk fastfetch-logo "fastfetch --pipe -c /etc/fastfetch/config.jsonc >/dev/null && grep -q /usr/share/zyvon/logo.txt /etc/skel/.config/fastfetch/config.jsonc" ;; esac
 chk tips "test -s /etc/zyvon/tips && ! test -s /etc/motd && sh -n /usr/local/bin/zyvon-tips && sh -n /usr/local/bin/zyvon-logo"
 chk pointer-pink "grep -q \"176;0m\" /usr/local/bin/zyvon-console-font"
