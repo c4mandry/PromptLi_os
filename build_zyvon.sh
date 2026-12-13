@@ -944,12 +944,19 @@ homes | while IFS=: read -r u h; do
 done
 
 # ── 3. Old commands: promptli-* and zyvun-* are removed ──────
-# Only once nothing refers to them any more. At boot, when this same run
-# just rewrote systemd units (the tty1 getty drop-in calls zyvun-getty on
-# old installs), they are removed on the next run instead: systemd may
-# already hold the old unit definitions for this boot.
+# Only once nothing refers to them any more. When this run just rewrote
+# systemd units (the tty1 getty drop-in calls zyvun-getty on old installs),
+# systemd is reloaded first: at boot this runs before any getty starts, so
+# they start with the new units. If the reload fails, the old commands
+# stay until the next run.
+if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
+    if timeout 90 systemctl daemon-reload 2>/dev/null; then
+        SYSTEMD_CHANGED=0
+        say "systemd reloaded with the renamed units"
+    fi
+fi
 if [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ] && [ "$SYSTEMD_CHANGED" = 1 ]; then
-    say "old commands stay until the next boot (units were just updated)"
+    say "old commands stay until the next boot (systemd reload failed)"
 else
     for f in /usr/local/bin/promptli* /usr/local/bin/zyvun* /usr/local/sbin/promptli* /usr/local/sbin/zyvun*; do
         [ -e "$f" ] || [ -L "$f" ] || continue
@@ -1449,7 +1456,10 @@ awk '/^N: Name=/{n=$0} /^H: Handlers=.*mouse/{sub(/^N: Name=/,"",n); print "  " 
 [ -e /dev/input/mice ] || echo "  [!] /dev/input/mice is missing (kernel without mousedev)"
 if [ ! -x /usr/sbin/gpm ]; then
     echo "Installing gpm ..."
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q gpm || { echo "[!] could not install gpm"; exit 1; }
+    export DEBIAN_FRONTEND=noninteractive
+    L="-o DPkg::Lock::Timeout=300"
+    apt-get $L install -y -q gpm || { apt-get $L update -q && apt-get $L install -y -q gpm; } \
+        || { echo "[!] could not install gpm (no internet?)"; exit 1; }
 fi
 cat > /etc/gpm.conf << 'C'
 # zyvon OS console mouse (see zyvon-mouse)
@@ -1480,6 +1490,27 @@ echo "the mouse moves and hides while you type. Left drag selects, middle click"
 echo "pastes."
 case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
 X
+
+# Machines installed from an ISO without gpm (2.x before 2.5) get it on
+# the first boot with internet after the update; skipped once gpm exists.
+cat > "$INCLUDES/etc/systemd/system/zyvon-mouse-setup.service" << 'X'
+[Unit]
+Description=zyvon OS: install the console mouse (gpm) when it is missing
+ConditionPathExists=!/usr/sbin/gpm
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# No internet yet: retry for ~3 minutes, then again on the next boot.
+ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9; do /usr/local/bin/zyvon-mouse && exit 0; sleep 20; done; exit 0'
+TimeoutStartSec=20min
+
+[Install]
+WantedBy=multi-user.target
+X
+mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/zyvon-mouse-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service"
 
 # ── zyvon-term: plain-console enhancer ────────────────
 # fbterm is NOT used anywhere: its keyboard input is broken on modern
@@ -2245,6 +2276,7 @@ UPDATE_SIZE=0
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf usr/share/consolefonts/zyvon16.psf.gz \
   usr/share/consolefonts/zyvon32.psf.gz usr/local/bin/zyvon-console-font usr/local/bin/zyvon-mouse \
+  etc/systemd/system/zyvon-mouse-setup.service etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service \
   etc/systemd/system/zyvon-console-font.service \
   etc/systemd/system/multi-user.target.wants/zyvon-console-font.service \
   etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
