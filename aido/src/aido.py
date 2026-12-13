@@ -11,7 +11,7 @@ Command-line interface for the AIDO agent.
 - ``aido doctor``     → diagnose backend/model/network/API key
 - ``aido key``        → manage the encrypted remote API key (sudo)
 
-The GUI/tray/voice frontends were removed: promptLi OS is a headless,
+The GUI/tray/voice frontends were removed: zyvon OS is a headless,
 server-focused system, so AIDO lives in the terminal only.
 """
 
@@ -28,7 +28,7 @@ from repl import render_markdown
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aido",
-        description="AIDO — a local, private AI assistant that controls your promptLi OS machine from the terminal.",
+        description="AIDO — a local, private AI assistant that controls your zyvon OS machine from the terminal.",
         epilog=(
             "Examples:\n"
             "  aido                start chatting (aichat-style REPL)\n"

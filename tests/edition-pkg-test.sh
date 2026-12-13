@@ -97,7 +97,7 @@ echo ===SHELL
 ED=$(sed -n "s/^VARIANT_ID=edition-//p" /etc/os-release)
 chk no-zsh "! dpkg -s zsh >/dev/null 2>&1 && ! test -e /usr/share/oh-my-zsh && ! grep -q zsh /etc/passwd"
 chk bashrc-syntax "bash -n /etc/zyvon/bashrc"
-case "$ED" in 1|3)
+case "$ED" in 1|2|3)
   chk login-shell-bash "getent passwd zyvon | grep -q :/bin/bash\$"
   chk skel-bashrc "grep -q /etc/zyvon/bashrc /etc/skel/.bashrc"
   # best of 3: the first start also warms caches (zoxide init), and the matrix may run next to a build
@@ -109,6 +109,19 @@ echo ===MOUSE
 chk console-font-32 "test -s /usr/share/consolefonts/zyvon32.psf.gz && test -x /usr/local/bin/zyvon-console-font"
 chk console-font-unit "test -e /etc/systemd/system/multi-user.target.wants/zyvon-console-font.service"
 chk zyvon-mouse "sh -n /usr/local/bin/zyvon-mouse"
+echo ===ZYVON
+chk no-legacy-cmds "! ls /usr/local/bin /usr/local/sbin | grep -qE \"^(promptli|zyvun)\""
+chk no-legacy-files "! find /etc /opt /usr/local /usr/lib/systemd -xdev \( -name \"*promptli*\" -o -name \"*zyvun*\" \) | grep -q ."
+chk migrate-syntax "sh -n /usr/local/sbin/zyvon-migrate && test -e /etc/systemd/system/multi-user.target.wants/zyvon-migrate.service"
+chk os-release-id "grep -qx ID=zyvon /etc/os-release && grep -q ^VENDOR_NAME= /etc/os-release"
+chk lsb-release "grep -qx DISTRIB_ID=zyvon /etc/lsb-release"
+chk dpkg-vendor "test \"\$(dpkg-vendor --query Vendor)\" = zyvon && dpkg-vendor --derives-from Debian"
+chk logo-files "test -s /usr/share/zyvon/logo.txt && test -s /usr/share/pixmaps/zyvon.svg"
+chk zyvon-fetch "zyvon-fetch | grep -q \"OS -> zyvon OS\""
+case "$ED" in 1|3|4) chk fastfetch-logo "fastfetch --pipe -c /etc/fastfetch/config.jsonc >/dev/null && grep -q /usr/share/zyvon/logo.txt /etc/skel/.config/fastfetch/config.jsonc" ;; esac
+chk tips "test -s /etc/zyvon/tips && ! test -s /etc/motd && sh -n /usr/local/bin/zyvon-tips && sh -n /usr/local/bin/zyvon-logo"
+chk pointer-pink "grep -q \"176;0m\" /usr/local/bin/zyvon-console-font"
+echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
