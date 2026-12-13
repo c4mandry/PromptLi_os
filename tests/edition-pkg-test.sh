@@ -121,6 +121,7 @@ chk zyvon-fetch "zyvon-fetch 2>&1 | grep -q \"OS -> zyvon OS\" && [ \$(zyvon-fet
 case "$ED" in 1|3|4) chk fastfetch-logo "fastfetch --pipe -c /etc/fastfetch/config.jsonc >/dev/null && grep -q /usr/share/zyvon/logo.txt /etc/skel/.config/fastfetch/config.jsonc" ;; esac
 chk tips "test -s /etc/zyvon/tips && ! test -s /etc/motd && sh -n /usr/local/bin/zyvon-tips && sh -n /usr/local/bin/zyvon-logo"
 chk pointer-pink "grep -q \"176;0m\" /usr/local/bin/zyvon-console-font"
+chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -q 'ConditionPathExists=!/usr/sbin/gpm' /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===DONE
