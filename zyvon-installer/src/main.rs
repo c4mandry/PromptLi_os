@@ -17,13 +17,8 @@ use crate::install::InstallOptions;
 
 fn main() {
     let argv0 = std::env::args().next().unwrap_or_default();
-    // Dispatch by argv[0]: the current (zyvon-update) and the legacy
-    // (zyvun-update / promptli-update) names must all behave as the
-    // updater — the old names are symlinks for machines updating from a
-    // pre-rename release.
-    let invoked_as_update = argv0.contains("zyvon-update")
-        || argv0.contains("zyvun-update")
-        || argv0.contains("promptli-update");
+    // Dispatch by argv[0]: zyvon-update is the updater.
+    let invoked_as_update = argv0.contains("zyvon-update");
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 

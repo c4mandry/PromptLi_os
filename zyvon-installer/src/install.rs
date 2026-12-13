@@ -453,15 +453,9 @@ fn blkid_uuid(dev: &str) -> io::Result<String> {
 }
 
 /// The shell new user accounts get, per edition (the live system knows its
-/// edition from os-release): 2 -> dash, 4 -> fish, 1/3 -> bash. Falls back to
-/// bash when the edition is unknown.
+/// edition from os-release): 4 -> fish, 1/2/3 -> bash. Falls back to bash
+/// when the edition is unknown.
 fn edition_shell() -> &'static str {
-    let ok = std::fs::read_to_string("/etc/os-release")
-        .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-2"))
-        .unwrap_or(false);
-    if ok {
-        return "/bin/dash";
-    }
     let ok4 = std::fs::read_to_string("/etc/os-release")
         .map(|t| t.lines().any(|l| l.trim() == "VARIANT_ID=edition-4"))
         .unwrap_or(false);
@@ -478,13 +472,9 @@ fn create_user(
     root_password: &str,
 ) -> io::Result<()> {
     // Use chroot + useradd + chpasswd. The shell follows the edition.
-    // A fresh zyvon install must not inherit leftover legacy users
-    // (promptli / zyvun) from an older live image.
     let shell = edition_shell();
     let mut script = format!(
-        "[ \"$u\" != promptli ] && userdel -r promptli 2>/dev/null || true; \
-         [ \"$u\" != zyvun ] && userdel -r zyvun 2>/dev/null || true; \
-         useradd -m -s {shell} -G sudo,netdev,video {u} 2>/dev/null || true; \
+        "useradd -m -s {shell} -G sudo,netdev,video {u} 2>/dev/null || true; \
          echo '{u}:{p}' | chpasswd",
         u = username,
         p = password

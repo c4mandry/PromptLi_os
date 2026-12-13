@@ -27,7 +27,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const AUR_PKGS: &str = "/var/lib/zyvon/aur-pkgs";
 /// Legacy location from pre-rename releases (still read, merged).
-const AUR_PKGS_LEGACY: &str = "/var/lib/promptli/aur-pkgs";
 
 fn usage() {
     println!(
@@ -297,10 +296,7 @@ fn aur_backend() -> Option<String> {
             continue;
         };
         let banner = String::from_utf8_lossy(&out.stdout);
-        if banner.contains("zyvon OS wrapper")
-            || banner.contains("zyvun OS wrapper")
-            || banner.contains("promptLi OS wrapper")
-        {
+        if banner.contains("zyvon OS wrapper") {
             return Some(c.to_string());
         }
     }
@@ -338,15 +334,11 @@ fn pkg_installed(pkg: &str) -> bool {
 }
 
 fn aur_installed() -> Vec<String> {
-    // Merge the current list with the legacy pre-rename one so machines
-    // updating from a promptli release keep their AUR package tracking.
     let mut out: Vec<String> = Vec::new();
-    for path in [AUR_PKGS, AUR_PKGS_LEGACY] {
-        if let Ok(t) = std::fs::read_to_string(path) {
-            for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if !out.iter().any(|e| e == l) {
-                    out.push(l.to_string());
-                }
+    if let Ok(t) = std::fs::read_to_string(AUR_PKGS) {
+        for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if !out.iter().any(|e| e == l) {
+                out.push(l.to_string());
             }
         }
     }
@@ -567,6 +559,30 @@ fn cmd_search(args: &[String]) {
     }
 }
 
+/// Directory of zyvon "extras": install scripts for zyvon software that no
+/// Debian or AUR repository carries (`<name>.sh`).
+const ZYVON_EXTRAS: &str = "/usr/share/zyvon/extras";
+
+/// The extras install script for `pkg`, if zyvon ships one. Only plain
+/// package names qualify (no paths, no `.deb` files, no version pins).
+fn zyvon_extra(pkg: &str) -> Option<String> {
+    zyvon_extra_in(ZYVON_EXTRAS, pkg)
+}
+
+fn zyvon_extra_in(dir: &str, pkg: &str) -> Option<String> {
+    let plain = !pkg.is_empty()
+        && pkg
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        && !pkg.starts_with('.')
+        && !pkg.ends_with(".deb");
+    if !plain {
+        return None;
+    }
+    let path = format!("{dir}/{pkg}.sh");
+    std::path::Path::new(&path).is_file().then_some(path)
+}
+
 fn cmd_install(args: &[String]) {
     cmd_install_flags(args, false);
 }
@@ -780,8 +796,20 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         }
         let mut ok = false;
 
+        // 0. zyvon extras: software that is in no Debian or AUR repository
+        //    (duxdm, …) installs with its own script, which also adds its
+        //    apt repository so later updates arrive with `pkx update`.
+        if let Some(script) = zyvon_extra(pkg) {
+            println!("[zyvon] installing {pkg} with {script}…");
+            if run(&["sh", &script], true) == 0 && pkg_installed(pkg) {
+                ok = true;
+            } else {
+                eprintln!("pkx: the zyvon install script for {pkg} failed — trying other sources");
+            }
+        }
+
         // 1. apt (Debian repositories).
-        if pkg_in_apt(pkg) {
+        if !ok && pkg_in_apt(pkg) {
             println!("[apt] installing {pkg}…");
             let mut argv: Vec<&str> = vec!["install"];
             argv.extend(&apt_flags);
@@ -932,13 +960,10 @@ fn cmd_update(args: &[String]) {
         rc = 1;
     }
     let _ = apt(&["install", "-f"]);
-    for updater in ["zyvon-update", "promptli-update"] {
-        if find_in_path(updater) {
-            println!("[zyvon] applying the OS release layer…");
-            if run(&[updater, "--apply"], true) != 0 {
-                eprintln!("pkx: OS release layer failed (packages are still updated)");
-            }
-            break;
+    if find_in_path("zyvon-update") {
+        println!("[zyvon] applying the OS release layer…");
+        if run(&["zyvon-update", "--apply"], true) != 0 {
+            eprintln!("pkx: OS release layer failed (packages are still updated)");
         }
     }
     if !p.names.is_empty() {
@@ -1332,20 +1357,12 @@ fn record_aur(pkg: &str) {
         eprintln!("pkx: {e}");
         return;
     }
-    for path in [AUR_PKGS, AUR_PKGS_LEGACY] {
-        // Only keep the legacy file alive when it already exists (machines
-        // updated from a promptli release) — don't recreate it otherwise.
-        if path == AUR_PKGS_LEGACY && !std::path::Path::new(path).exists() {
-            continue;
-        }
-        let Ok(existing) = std::fs::read_to_string(path) else {
-            let _ = std::fs::write(path, format!("{pkg}\n"));
-            continue;
-        };
-        if existing.lines().any(|l| l.trim() == pkg) {
-            continue;
-        }
-        let _ = std::fs::write(path, format!("{existing}{pkg}\n"));
+    let Ok(existing) = std::fs::read_to_string(AUR_PKGS) else {
+        let _ = std::fs::write(AUR_PKGS, format!("{pkg}\n"));
+        return;
+    };
+    if !existing.lines().any(|l| l.trim() == pkg) {
+        let _ = std::fs::write(AUR_PKGS, format!("{existing}{pkg}\n"));
     }
 }
 
@@ -1637,6 +1654,21 @@ fn _flush() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zyvon_extras_only_match_plain_names() {
+        let dir = std::env::temp_dir().join(format!("pkx-extras-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("duxdm.sh"), "#!/bin/sh\n").unwrap();
+        let d = dir.to_str().unwrap();
+        assert_eq!(zyvon_extra_in(d, "duxdm"), Some(format!("{d}/duxdm.sh")));
+        assert_eq!(zyvon_extra_in(d, "sl"), None);
+        assert_eq!(zyvon_extra_in(d, "../duxdm"), None);
+        assert_eq!(zyvon_extra_in(d, "duxdm.deb"), None);
+        assert_eq!(zyvon_extra_in(d, "Duxdm"), None);
+        assert_eq!(zyvon_extra_in(d, ""), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn urlenc_basic() {
