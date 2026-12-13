@@ -1221,11 +1221,16 @@ mkdir -p "$INCLUDES/etc/fish/conf.d"
 cat > "$INCLUDES/etc/fish/conf.d/zyvon.fish" << 'X'
 # zyvon OS (Fast edition) — fish config.
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
+# Plain console: zyvon pink palette + a pink mouse pointer, re-applied
+# before each prompt because `reset` restores the kernel defaults. Printed
+# from an event handler, NOT inside fish_prompt: fish would count these
+# unterminated console codes as 18 visible columns and put the cursor there.
+function __zyvon_console --on-event fish_prompt
+    test "$TERM" = linux; and printf '\e]P5d70a53\e]PDd70a53\e[?176;0m'
+end
+
 function fish_prompt
     set -l last_status $status
-    # Plain console: zyvon pink palette + a pink mouse pointer (re-applied
-    # at each prompt because `reset` restores the kernel defaults).
-    test "$TERM" = linux; and printf '\e]P5d70a53\e]PDd70a53\e[?176;0m'
     set_color green; echo -n (whoami)@(hostname -s)
     set_color cyan; echo -n ' ' (prompt_pwd)
     set_color normal
