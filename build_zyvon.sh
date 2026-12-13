@@ -7,7 +7,7 @@
 set -euo pipefail
 
 # Versioning: major is set by hand and is the EDITION — 1 = fun (bash, beta
-# kernels), 2 = server (dash, sshd, nothing else), 3 = stable user (stable
+# kernels), 2 = server (bash, sshd, nothing else), 3 = stable user (stable
 # kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
 # features/big changes; patch counts every bug fix, however small.
 # VERSION: env wins; otherwise the VERSION file of the checked-out edition
@@ -26,35 +26,34 @@ case "$EDITION" in
     4) EDITION_NAME="Fast" ;;
     *) EDITION_NAME="Fun" ;;
 esac
-# Default interactive shell per edition (2 wants the lightest reliable
-# shell, 4 wants fish; 1/3 use bash with the zyvon config — it is part of
-# every Debian system, so it costs no space, and starts in ~15 ms where the
-# old zsh + Oh My Zsh setup took ~900 ms).
+# Default interactive shell per edition (4 wants fish; 1/2/3 use bash with
+# the zyvon config — it is part of every Debian system, so it costs no
+# space, and starts in ~15 ms. Edition 2 used dash, which has no line
+# editing: arrow keys printed ^[[A instead of moving through history).
 case "$EDITION" in
-    2) DEFAULT_SHELL=/bin/dash ;;
     4) DEFAULT_SHELL=/usr/bin/fish ;;
     *) DEFAULT_SHELL=/bin/bash ;;
 esac
 ISO_NAME="zyvon-os-${VERSION}-amd64"
 # Editions 1 (Fun) and 4 (Fast) ship the zyvon 7.x kernel: default to the
-# prebuilt .deb in output/kernel/ unless PROMPTLI_KERNEL_DEB is set (set it
+# prebuilt .deb in output/kernel/ unless ZYVON_KERNEL_DEB is set (set it
 # to "" to build with Debian's kernel instead).
-if [ -z "${PROMPTLI_KERNEL_DEB+set}" ]; then
+if [ -z "${ZYVON_KERNEL_DEB+set}" ]; then
     case "$EDITION" in
         1|4)
             # The baseline (-march=x86-64) build; other .debs there are older
             # or CPU-specific experiments.
-            _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.5-promptli.2_7.3.5-2_amd64.deb}"
+            _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.8-zyvon_7.3.8-1_amd64.deb}"
             [ -f "$_kdeb" ] || _kdeb=""
             if [ -n "$_kdeb" ]; then
-                PROMPTLI_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
+                ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
                 echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")"
             fi ;;
     esac
 fi
-# Set to 1 when PROMPTLI_KERNEL_DEB bundles a custom kernel — the update
+# Set to 1 when ZYVON_KERNEL_DEB bundles a custom kernel — the update
 # payload then also ships /boot + /lib/modules so pacman -Syu upgrades it.
-PROMPTLI_KERNEL_SHIPPED=0
+ZYVON_KERNEL_SHIPPED=0
 
 echo "================================================"
 echo "  zyvon OS — Native x86_64 ISO Builder"
@@ -73,7 +72,7 @@ echo ""
 # device-node creation inside the chroot (debootstrap/dpkg need /dev/null,
 # /dev/pts, etc.). Build under a real filesystem (/ is ext4) instead.
 BUILD_DIR="/var/tmp/zyvon-build-${VERSION}"
-OUTPUT_DIR="${PROMPTLI_OUTPUT_DIR:-$HOME/zyvon-os-output}"
+OUTPUT_DIR="${ZYVON_OUTPUT_DIR:-$HOME/zyvon-os-output}"
 
 # Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
 # when OUTPUT_DIR points at the directory the live website serves (its
@@ -83,7 +82,7 @@ case "$OUTPUT_DIR" in
     */PromptLi_os/output|*/PromptLi_os/output/)
         echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR is the live-served directory." >&2
         echo "       The build wipes its output dir — use a staging dir" >&2
-        echo "       (e.g. PROMPTLI_OUTPUT_DIR=/var/tmp/outputXXXX)." >&2
+        echo "       (e.g. ZYVON_OUTPUT_DIR=/var/tmp/outputXXXX)." >&2
         exit 1
         ;;
 esac
@@ -211,7 +210,7 @@ rustup intel-microcode amd64-microcode firmware-linux-free"
 
 case "$EDITION" in
     2)
-        # Server: the lightest reliable shell (dash), sshd, server
+        # Server: bash (with line editing + history), sshd, server
         # essentials only. NO zsh, NO fastfetch/fzf/ripgrep stack, NO
         # python, NO wifi/audio/bluetooth drivers or firmware. gpm stays:
         # a mouse on the console (select + paste) costs ~200 KB.
@@ -326,7 +325,7 @@ fi
 # FAST mode strips almost everything non-essential (python tools, the
 # fzf/eza/bat stack, docs, extra packages) but ALWAYS keeps AUR support
 # (pacman/makedeb/mist), the installer/updater, and networking. The login
-# shell stays what the edition ships (bash / fish / dash);
+# shell stays what the edition ships (bash / fish);
 # systemd stays as PID1 (removing it wholesale would break login/network),
 # but its optional timers/services are masked for a faster, lighter boot.
 # NORM mode restores everything — packages from the internet, tools
@@ -465,8 +464,8 @@ fi
 umount /var/tmp/pl-iso-mnt 2>/dev/null || true
 rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
 
-# 3. The login shell is never changed here (bash on 1/3, fish on 4, dash
-#    on 2 — FAST mode leaves it alone too).
+# 3. The login shell is never changed here (bash on 1/2/3, fish on 4 —
+#    FAST mode leaves it alone too).
 
 # 4. Re-enable the units FAST masked (apt timers come back; the build's own
 #    masks — ModemManager, wpa_supplicant, cron, fstrim, e2scrub — stay).
@@ -524,7 +523,7 @@ install -m 0755 "$SCRIPT_DIR_REPO/tools/pacman-wrapper" "$INCLUDES/usr/local/bin
 # Source: prefer the newest of (repo-root checked binary, cargo release
 # build); allow explicit override via env. Choosing the stale of the two
 # would silently ship an old installer — use mtime to pick.
-INSTALLER_SRC="${PROMPTLI_INSTALLER_BIN:-$SCRIPT_DIR_REPO/zyvon-install}"
+INSTALLER_SRC="${ZYVON_INSTALLER_BIN:-$SCRIPT_DIR_REPO/zyvon-install}"
 CARGO_INSTALLER="$SCRIPT_DIR_REPO/zyvon-installer/target/release/zyvon-install"
 if [ -f "$CARGO_INSTALLER" ] && { [ ! -f "$INSTALLER_SRC" ] || [ "$CARGO_INSTALLER" -nt "$INSTALLER_SRC" ]; }; then
     INSTALLER_SRC="$CARGO_INSTALLER"
@@ -540,7 +539,7 @@ fi
 
 # ── pkx: one fast package installer (apt + AUR + more) ──────
 # Ships in EVERY edition as /usr/local/bin/pkx. Built from pkx/ (Cargo).
-PKX_SRC="${PROMPTLI_PKX_BIN:-$SCRIPT_DIR_REPO/pkx/target/release/pkx}"
+PKX_SRC="${ZYVON_PKX_BIN:-$SCRIPT_DIR_REPO/pkx/target/release/pkx}"
 if [ -f "$PKX_SRC" ]; then
     cp "$PKX_SRC" "$INCLUDES/usr/local/bin/pkx"
     chmod +x "$INCLUDES/usr/local/bin/pkx"
@@ -594,18 +593,18 @@ if [ -d "$SCRIPT_DIR_REPO/vendor" ]; then
 fi
 
 # ── Optional custom performance kernel (kernel/build_kernel.sh) ──
-# Opt-in: PROMPTLI_KERNEL_DEB=/path/linux-image-*-zyvon_*.deb
+# Opt-in: ZYVON_KERNEL_DEB=/path/linux-image-*-zyvon_*.deb
 # The chroot hook installs it and drops Debian's kernel so the ISO ships
 # exactly one kernel (the custom one).
-if [ -n "${PROMPTLI_KERNEL_DEB:-}" ]; then
-    if [ ! -f "$PROMPTLI_KERNEL_DEB" ]; then
-        echo "error: PROMPTLI_KERNEL_DEB not found: $PROMPTLI_KERNEL_DEB" >&2
+if [ -n "${ZYVON_KERNEL_DEB:-}" ]; then
+    if [ ! -f "$ZYVON_KERNEL_DEB" ]; then
+        echo "error: ZYVON_KERNEL_DEB not found: $ZYVON_KERNEL_DEB" >&2
         exit 1
     fi
     mkdir -p "$INCLUDES/opt/zyvon/vendor"
-    cp "$PROMPTLI_KERNEL_DEB" "$INCLUDES/opt/zyvon/vendor/zyvon-kernel.deb"
-    PROMPTLI_KERNEL_SHIPPED=1
-    echo "[✓] Custom kernel bundled: $(basename "$PROMPTLI_KERNEL_DEB")"
+    cp "$ZYVON_KERNEL_DEB" "$INCLUDES/opt/zyvon/vendor/zyvon-kernel.deb"
+    ZYVON_KERNEL_SHIPPED=1
+    echo "[✓] Custom kernel bundled: $(basename "$ZYVON_KERNEL_DEB")"
 fi
 
 # ── OS identity: zyvon OS, not "Debian" ────────────────
@@ -623,10 +622,33 @@ VARIANT_ID=edition-${EDITION}
 HOME_URL="https://zyvon.download"
 SUPPORT_URL="https://zyvon.download/info"
 BUG_REPORT_URL="https://github.com/c4mandry/PromptLi_os/issues"
+DOCUMENTATION_URL="https://zyvon.download/info"
+VENDOR_NAME="zyvon"
+VENDOR_URL="https://zyvon.download"
 LOGO=zyvon
-ANSI_COLOR="38;2;187;154;247"
+ANSI_COLOR="38;2;215;10;83"
 X
 ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
+
+# Everything else that names the system: lsb_release/screenfetch-style
+# tools (/etc/lsb-release), remote logins (/etc/issue.net) and dpkg's
+# vendor (dpkg-vendor --query Vendor = zyvon; Parent: Debian keeps
+# Debian's build flags and policies for every package build, AUR included).
+cat > "$INCLUDES/etc/lsb-release" << X
+DISTRIB_ID=zyvon
+DISTRIB_RELEASE=${VERSION}
+DISTRIB_CODENAME=l1-433
+DISTRIB_DESCRIPTION="zyvon OS ${VERSION} (${EDITION_NAME})"
+X
+echo "zyvon OS ${VERSION} (${EDITION_NAME})" > "$INCLUDES/etc/issue.net"
+mkdir -p "$INCLUDES/etc/dpkg/origins"
+cat > "$INCLUDES/etc/dpkg/origins/zyvon" << 'X'
+Vendor: zyvon
+Vendor-URL: https://zyvon.download
+Bugs: https://github.com/c4mandry/PromptLi_os/issues
+Parent: Debian
+X
+ln -sf zyvon "$INCLUDES/etc/dpkg/origins/default"
 
 # ── Branding guard: Debian's base-files rewrites /etc/os-release back to
 # "Debian GNU/Linux 13" on every apt upgrade. Keep a pristine zyvon copy
@@ -639,14 +661,16 @@ cat > "$INCLUDES/usr/local/bin/zyvon-os-release-restore" << 'X'
 # Re-assert zyvon branding if something replaced /etc/os-release
 # (Debian's base-files package does exactly that on apt upgrades).
 # Keeps any fast/norm mode marker the user has set.
+# dpkg vendor: base-files may point origins/default back at debian.
+if [ -f /etc/dpkg/origins/zyvon ] && [ "$(readlink /etc/dpkg/origins/default)" != zyvon ]; then
+    ln -sf zyvon /etc/dpkg/origins/default
+fi
 if grep -q '^ID=zyvon$' /etc/os-release 2>/dev/null; then
     exit 0
 fi
 mode=""
-# Current marker location, plus the legacy promptli one for machines that
-# updated from a pre-rename release.
-[ -e /etc/zyvon/fast ] || [ -e /etc/promptli/fast ] && mode=" fast"
-[ -e /etc/zyvon/norm ] || [ -e /etc/promptli/norm ] && mode=" norm"
+[ -e /etc/zyvon/fast ] && mode=" fast"
+[ -e /etc/zyvon/norm ] && mode=" norm"
 cp /etc/zyvon/zyvon-os-release /etc/os-release
 if [ -n "$mode" ]; then
     sed -i -E "s/^(PRETTY_NAME|VERSION)=\"([^\"]*)\"/\1=\"\2${mode}\"/" /etc/os-release
@@ -676,21 +700,27 @@ ln -sf /usr/lib/systemd/system/zyvon-os-release.service \
 # ── Console login notice (MOTD + /etc/issue) ─────────────
 SHELL_NAME=$(basename "$DEFAULT_SHELL")
 mkdir -p "$INCLUDES/etc"
-cat > "$INCLUDES/etc/motd" << X
+# The login tips used to be /etc/motd (always shown, no way to hide them).
+# They are now /etc/zyvon/tips, printed by the autostart (20-tips.sh) after
+# the logo — `zyvon-tips off` hides them for one user, `sudo zyvon-tips off
+# --all` for everyone. /etc/motd stays empty so login prints nothing twice.
+: > "$INCLUDES/etc/motd"
+mkdir -p "$INCLUDES/etc/zyvon"
+cat > "$INCLUDES/etc/zyvon/tips" << X
 
-  zyvon OS ${VERSION} (${EDITION_NAME}) - minimal server-focused Debian
+  zyvon OS ${VERSION} (${EDITION_NAME})
 
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx update
-  Installer:  zyvon-install   Shell:   ${SHELL_NAME}
-  Terminal:   zyvon-term     Docs:    https://zyvon.download
+  Installer:  zyvon-install      Shell:   ${SHELL_NAME}
+  Mouse:      zyvon-mouse        Docs:    https://zyvon.download
+
+  Hide these tips: zyvon-tips off      Hide the logo: zyvon-logo off
 
 X
-# Export the version for the Rust installer/updater (reads ZYVON_VERSION;
-# the legacy ZYVUN_VERSION / PROMPTLI_VERSION names are kept for tools
-# carried over by machines updating from pre-rename releases).
+# Export the version for the Rust installer/updater (reads ZYVON_VERSION).
 mkdir -p "$INCLUDES/etc/profile.d"
-printf 'export ZYVON_VERSION=%s\nexport ZYVUN_VERSION=%s\nexport PROMPTLI_VERSION=%s\n' "$VERSION" "$VERSION" "$VERSION" > "$INCLUDES/etc/profile.d/zyvon-version.sh"
+printf 'export ZYVON_VERSION=%s\n' "$VERSION" > "$INCLUDES/etc/profile.d/zyvon-version.sh"
 # Admin tools on the PATH for every shell (bash included in FAST mode),
 # Arch-style: /usr/sbin and friends are part of the normal user PATH.
 cat > "$INCLUDES/etc/profile.d/zyvon-path.sh" << 'X'
@@ -791,29 +821,319 @@ vm.swappiness = 100
 kernel.printk = 3 4 1 3
 X
 
-# ── Shells: fastfetch (editions 1/3), fish (edition 4), nothing (2) ──
-if [ "$EDITION" = 1 ] || [ "$EDITION" = 3 ]; then
+# ── zyvon-migrate: bring older installs in line with this release ──
+# Runs after every update (zyvon-update) and at every boot
+# (zyvon-migrate.service), so machines updated by an OLDER updater get the
+# same result after their reboot. Idempotent; steps a user may undo on
+# purpose later (login shell, logo) run once and leave a marker in
+# /var/lib/zyvon/migrate/.
+mkdir -p "$INCLUDES/usr/local/sbin"
+cat > "$INCLUDES/usr/local/sbin/zyvon-migrate" << 'X'; chmod 755 "$INCLUDES/usr/local/sbin/zyvon-migrate"
+#!/bin/sh
+# zyvon-migrate — move a machine installed from an older zyvon / zyvun /
+# promptLi release to the current names and defaults. Safe to run again.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+M=/var/lib/zyvon/migrate
+mkdir -p "$M" /etc/zyvon /var/lib/zyvon
+say() { echo "zyvon-migrate: $*"; }
+# In a chroot (build/test tools), never touch the HOST: the running
+# hostname and systemd belong to the machine outside.
+IN_CHROOT=0
+systemd-detect-virt --quiet --chroot 2>/dev/null && IN_CHROOT=1
+ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/zyvon/zyvon-os-release 2>/dev/null | head -1)
+[ -n "$ED" ] || ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/os-release 2>/dev/null | head -1)
+SYSTEMD_CHANGED=0
 
-# ── fastfetch: custom zyvon logo + identity ───────────
-mkdir -p "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
+# Real user homes (root + regular accounts), from /etc/passwd.
+homes() {
+    awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 != "" && $6 != "/" && $6 != "/nonexistent" {print $1 ":" $6}' /etc/passwd
+}
+
+# ── 1. Old command names inside config files ──────────────────
+# promptli-update / zyvun-getty / /opt/zyvun/... -> the zyvon names. Only
+# command names and the /etc, /opt, /usr/local/bin paths are rewritten —
+# never anything else (a home called /home/zyvun stays as it is).
+CMDS='install|update|v|term|kb|fast|norm|getty|os-release-restore|console-font|mouse|boot|bootkey|recovery|setup|cursor|resolvconf'
+OLDRX="(promptli|zyvun)-($CMDS)\\b|/usr/local/bin/(promptli|zyvun)\\b|/(etc|opt)/(promptli|zyvun)\\b"
+rewrite() {
+    grep -qIE "$OLDRX" "$1" 2>/dev/null || return 0
+    sed -i -E "s#(promptli|zyvun)-($CMDS)\\b#zyvon-\\2#g; s#/usr/local/bin/(promptli|zyvun)\\b#/usr/local/bin/zyvon#g; s#/(etc|opt)/(promptli|zyvun)\\b#/\\1/zyvon#g" "$1"
+    say "old names replaced in $1"
+    case "$1" in /etc/systemd/*|/usr/lib/systemd/*|/lib/systemd/*) SYSTEMD_CHANGED=1 ;; esac
+}
+for d in /etc/systemd /usr/lib/systemd/system /etc/apt/apt.conf.d /etc/kernel \
+         /etc/initramfs /etc/initramfs-tools /etc/grub.d /etc/cron.d /etc/sudoers.d \
+         /etc/profile.d /etc/fish /etc/skel /etc/zyvon /etc/zyvun /etc/promptli \
+         /usr/local/bin /usr/local/sbin; do
+    [ -d "$d" ] || continue
+    find "$d" -xdev -type f -size -512k 2>/dev/null > "$M/.files"
+    while read -r f; do
+        case "$f" in /usr/local/sbin/zyvon-migrate) continue ;; esac
+        rewrite "$f"
+    done < "$M/.files"
+done
+rm -f "$M/.files"
+for f in /etc/default/grub /etc/crontab /etc/profile /etc/bash.bashrc; do
+    [ -f "$f" ] && rewrite "$f"
+done
+homes | while IFS=: read -r u h; do
+    for f in "$h/.bashrc" "$h/.profile" "$h/.bash_profile" "$h/.bash_aliases" \
+             "$h/.config/fish/config.fish"; do
+        [ -f "$f" ] && rewrite "$f"
+    done
+done
+
+# ── 2. Files and units with old names ─────────────────────────
+# zyvun-cursor.service -> zyvon-cursor.service, 90-zyvun.conf -> 90-zyvon.conf,
+# getty@tty1.service.d/zyvun-getty.conf -> zyvon-getty.conf, … When the
+# zyvon file already exists (shipped by this release) the old one goes;
+# otherwise it is renamed. Symlinks (enabled units) keep pointing at the
+# renamed unit, so what was enabled stays enabled.
+newname() { printf '%s' "$1" | sed 's/promptli/zyvon/g; s/zyvun/zyvon/g'; }
+migrate_path() {
+    old=$1
+    new="$(dirname "$old")/$(newname "$(basename "$old")")"
+    [ "$old" = "$new" ] && return 0
+    if [ -L "$old" ]; then
+        if [ -e "$new" ] || [ -L "$new" ]; then rm -f "$old"
+        else ln -s "$(newname "$(readlink "$old")")" "$new" && rm -f "$old"; fi
+    elif [ -d "$old" ]; then
+        if [ -d "$new" ]; then cp -an "$old/." "$new/" 2>/dev/null; rm -rf "$old"
+        else mv "$old" "$new"; fi
+    elif [ -e "$new" ]; then rm -f "$old"
+    else mv "$old" "$new"; fi
+    say "$old -> $new"
+    case "$old" in /etc/systemd/*|/usr/lib/systemd/*|/lib/systemd/*) SYSTEMD_CHANGED=1 ;; esac
+}
+for d in /etc/systemd /usr/lib/systemd/system /etc/sysctl.d /etc/apt/apt.conf.d \
+         /etc/profile.d /etc/sudoers.d /etc/tmpfiles.d /etc/udev/rules.d \
+         /etc/initramfs-tools /etc/kernel /etc/grub.d /etc/zyvun /etc/promptli \
+         /etc/skel /opt/zyvun /opt/promptli; do
+    [ -d "$d" ] || continue
+    find "$d" -xdev -depth \( -name '*promptli*' -o -name '*zyvun*' \) 2>/dev/null > "$M/.list"
+    while read -r p; do migrate_path "$p"; done < "$M/.list"
+done
+rm -f "$M/.list"
+# Old top-level dirs: their contents go to the zyvon dir (nothing that is
+# already there gets overwritten), then the old dir is removed.
+for pair in /etc/zyvun:/etc/zyvon /etc/promptli:/etc/zyvon /opt/zyvun:/opt/zyvon \
+            /opt/promptli:/opt/zyvon /var/lib/zyvun:/var/lib/zyvon; do
+    old=${pair%%:*}; new=${pair##*:}
+    [ -d "$old" ] && [ ! -L "$old" ] || continue
+    mkdir -p "$new" && cp -an "$old/." "$new/" 2>/dev/null && rm -rf "$old" && say "$old merged into $new"
+done
+# The AUR package list moved from /var/lib/promptli to /var/lib/zyvon.
+if [ -f /var/lib/promptli/aur-pkgs ]; then
+    cat /var/lib/promptli/aur-pkgs /var/lib/zyvon/aur-pkgs 2>/dev/null | sed '/^$/d' | sort -u > /var/lib/zyvon/aur-pkgs.new \
+        && mv /var/lib/zyvon/aur-pkgs.new /var/lib/zyvon/aur-pkgs
+fi
+if [ -d /var/lib/promptli ]; then
+    cp -an /var/lib/promptli/. /var/lib/zyvon/ 2>/dev/null; rm -rf /var/lib/promptli && say "/var/lib/promptli merged into /var/lib/zyvon"
+fi
+rm -f /etc/zyvon/promptli-os-release /etc/zyvon/zyvun-os-release
+# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon.
+homes | while IFS=: read -r u h; do
+    for o in "$h/.config/zyvun" "$h/.config/promptli"; do
+        [ -d "$o" ] && [ ! -L "$o" ] || continue
+        mkdir -p "$h/.config/zyvon" && cp -an "$o/." "$h/.config/zyvon/" 2>/dev/null \
+            && chown -R "$(stat -c %u:%g "$h")" "$h/.config/zyvon" && rm -rf "$o" \
+            && say "$o merged into $h/.config/zyvon"
+    done
+done
+
+# ── 3. Old commands: promptli-* and zyvun-* are removed ──────
+# Only once nothing refers to them any more. At boot, when this same run
+# just rewrote systemd units (the tty1 getty drop-in calls zyvun-getty on
+# old installs), they are removed on the next run instead: systemd may
+# already hold the old unit definitions for this boot.
+if [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ] && [ "$SYSTEMD_CHANGED" = 1 ]; then
+    say "old commands stay until the next boot (units were just updated)"
+else
+    for f in /usr/local/bin/promptli* /usr/local/bin/zyvun* /usr/local/sbin/promptli* /usr/local/sbin/zyvun*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        new="$(dirname "$f")/$(newname "$(basename "$f")")"
+        if [ -e "$new" ]; then rm -f "$f" && say "removed $f (now $(basename "$new"))"
+        else mv "$f" "$new" && say "$f renamed to $new"; fi
+    done
+fi
+
+# ── 4. Hostname from the old live images ──────────────────────
+H=$(cat /etc/hostname 2>/dev/null)
+if [ "$H" = zyvun ] || [ "$H" = promptli ]; then
+    echo zyvon > /etc/hostname
+    sed -i -E "s/^(127\.0\.1\.1[[:space:]]+)$H\b/\1zyvon/" /etc/hosts
+    grep -qE '^127\.0\.1\.1[[:space:]]' /etc/hosts || echo '127.0.1.1	zyvon' >> /etc/hosts
+    [ "$IN_CHROOT" = 1 ] || hostname zyvon 2>/dev/null || true
+    say "hostname $H -> zyvon"
+fi
+
+# ── 5. Login shell: bash on editions 1-3 (once) ───────────────
+# Edition 2 used dash: no line editing, so the arrow keys printed ^[[A.
+if [ "$ED" != 4 ] && [ ! -e "$M/shell-bash-1" ] && [ -x /bin/bash ]; then
+    homes | while IFS=: read -r u h; do
+        sh_=$(getent passwd "$u" | cut -d: -f7)
+        case "$sh_" in
+            /bin/dash|/usr/bin/dash|/bin/sh|/usr/bin/sh)
+                usermod -s /bin/bash "$u" 2>/dev/null && say "login shell of $u: $sh_ -> bash" ;;
+            *) continue ;;
+        esac
+        [ -d "$h" ] || continue
+        own=$(stat -c %u:%g "$h")
+        if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+            if [ -f "$h/.bashrc" ]; then
+                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+            else
+                cp /etc/skel/.bashrc "$h/.bashrc"
+            fi
+            chown "$own" "$h/.bashrc"
+        fi
+        if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
+            cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+        fi
+    done
+    sed -i -E 's|^SHELL=(/usr)?/bin/(dash|sh)$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null
+    : > "$M/shell-bash-1"
+fi
+
+# ── 6. The new zyvon logo, forced on once ─────────────────────
+# Every user's fastfetch config is replaced by the zyvon one (the old file
+# is kept as config.jsonc.old) and the logo is switched back on. After
+# this, your own changes stay — `zyvon-logo off` hides it for good.
+if [ ! -e "$M/logo-1" ] && [ -f /etc/fastfetch/config.jsonc ]; then
+    homes | while IFS=: read -r u h; do
+        [ -d "$h" ] || continue
+        own=$(stat -c %u:%g "$h")
+        c="$h/.config/fastfetch/config.jsonc"
+        if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
+            cp -f "$c" "$c.old"
+        fi
+        mkdir -p "$h/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
+        chown -R "$own" "$h/.config/fastfetch"
+        rm -f "$h/.config/zyvon/logo-off"
+    done
+    : > "$M/logo-1"
+    say "new zyvon logo on for every user"
+fi
+
+# ── 7. Old kernel: 7.3.5-promptli.2 goes once 7.x-zyvon has booted ──
+# Never touches the running kernel: only runs when the zyvon kernel is
+# the one that booted (so it is known to work on this machine).
+case "$(uname -r)" in
+    *-zyvon*)
+        KGONE=0
+        for k in /lib/modules/*promptli*; do
+            [ -d "$k" ] || continue
+            rel=$(basename "$k")
+            [ "$rel" = "$(uname -r)" ] && continue
+            pk=$(dpkg -S "/boot/vmlinuz-$rel" 2>/dev/null | cut -d: -f1)
+            if [ -n "$pk" ]; then
+                DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "$pk" "linux-headers-$rel" >/dev/null 2>&1 \
+                    || DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "$pk" >/dev/null 2>&1
+            fi
+            rm -rf "/lib/modules/$rel" "/usr/lib/modules/$rel"
+            rm -f "/boot/vmlinuz-$rel" "/boot/initrd.img-$rel" "/boot/config-$rel" "/boot/System.map-$rel"
+            KGONE=1
+            say "removed the old kernel $rel"
+        done
+        if [ "$KGONE" = 1 ]; then
+            update-grub >/dev/null 2>&1 || true
+            [ -x /usr/local/bin/zyvon-boot ] && /usr/local/bin/zyvon-boot setup >/dev/null 2>&1 || true
+        fi ;;
+esac
+
+# ── 8. Identity: os-release, dpkg vendor ──────────────────────
+[ -x /usr/local/bin/zyvon-os-release-restore ] && /usr/local/bin/zyvon-os-release-restore
+
+if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
+    systemctl daemon-reload 2>/dev/null || true
+fi
+exit 0
+X
+cat > "$INCLUDES/etc/systemd/system/zyvon-migrate.service" << 'X'
+[Unit]
+Description=zyvon: move older installs to the current names and defaults
+After=local-fs.target
+Before=systemd-user-sessions.service getty.target zyvon-console-font.service
+
+[Service]
+Type=oneshot
+Environment=ZYVON_MIGRATE_BOOT=1
+ExecStart=/usr/local/sbin/zyvon-migrate
+
+[Install]
+WantedBy=multi-user.target
+X
+ln -sf /etc/systemd/system/zyvon-migrate.service \
+    "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-migrate.service"
+
+# ── zyvon extras: packages pkx installs with a script ───
+# Some zyvon software is in no Debian or AUR repository. For those,
+# `pkx install <name>` (and `pacman -S <name>`) runs
+# /usr/share/zyvon/extras/<name>.sh, which sets the package up properly
+# (its own apt repository, so `pkx update` updates it later).
+mkdir -p "$INCLUDES/usr/share/zyvon/extras"
+cat > "$INCLUDES/usr/share/zyvon/extras/duxdm.sh" << 'X'
+#!/bin/sh
+# duxdm — the zyvon TUI display manager (Rust): console login + a menu to
+# pick your desktop. Installed from its signed apt repository, so later
+# versions arrive with `pkx update` like every other package.
+set -e
+REPO_URL="https://zyvon.download/duxdm-repo"
+KEYRING=/etc/apt/keyrings/duxdm.gpg
+LIST=/etc/apt/sources.list.d/duxdm.list
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+echo "[duxdm] adding the duxdm apt repository"
+mkdir -p /etc/apt/keyrings
+curl -fsSL --retry 2 "$REPO_URL/keyring.gpg" -o "$KEYRING.tmp"
+mv "$KEYRING.tmp" "$KEYRING"
+chmod 644 "$KEYRING"
+printf 'deb [signed-by=%s] %s stable main\n' "$KEYRING" "$REPO_URL" > "$LIST"
+apt-get update -o Dir::Etc::sourcelist="$LIST" -o Dir::Etc::sourceparts=- \
+    -o APT::Get::List-Cleanup=0 -qq
+echo "[duxdm] installing"
+# Noninteractive: xserver-xorg-core's keyboard-configuration would
+# otherwise stop on a debconf dialog on minimal systems.
+DEBIAN_FRONTEND=noninteractive apt-get install -y duxdm
+echo
+echo "duxdm is installed. It takes over tty1 from the next boot"
+echo "(start it now: sudo systemctl start duxdm)."
+echo "Back to the plain login: sudo systemctl disable duxdm"
+X
+chmod 755 "$INCLUDES/usr/share/zyvon/extras/duxdm.sh"
+
+# ── zyvon logo (all editions) ───────────────────────────
+# tools/branding/zyvon-logo.txt is the canonical art: fastfetch's custom
+# logo format, $1 = the white frame, $2 = the pink stroke. Every edition
+# shows it in every new terminal: fastfetch where installed (1/3/4),
+# zyvon-fetch (plain sh, no extra packages) on edition 2.
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/branding/zyvon-logo.txt" "$INCLUDES/usr/share/zyvon/logo.txt"
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/branding/zyvon-logo.svg" "$INCLUDES/usr/share/zyvon/zyvon-logo.svg"
+# LOGO=zyvon in os-release: desktops and system tools look the icon up by name.
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/branding/zyvon-logo.svg" "$INCLUDES/usr/share/pixmaps/zyvon.svg"
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/branding/zyvon-logo.svg" "$INCLUDES/usr/share/icons/hicolor/scalable/apps/zyvon.svg"
+
+# Colours: the stroke is #d70a6c in true-colour terminals — on the Linux
+# console the kernel maps it to bright magenta, which zyvon sets to the
+# brand pink #d70a53 (zyvon-console-font), so both look right.
+mkdir -p "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/xdg/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
 cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
-// zyvon OS fastfetch config — custom logo + clean output.
-// Monochrome logo: pin color 1 to the terminal default and disable bold
-// (brightColor) — the art renders in plain foreground color. The logo width
-// is capped so the info block sits NEXT to it (horizontal) even on an
-// 80-column console.
+// zyvon OS fastfetch config. Logo: /usr/share/zyvon/logo.txt.
+// Your own copy is ~/.config/fastfetch/config.jsonc: change it freely.
 {
     "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
     "logo": {
-        "type": "data",
-        "source": "::::::::: :::   ::: :::     ::: :::    ::: ::::    :::\n          :+:  :+:   :+: :+:     :+: :+:    :+: :+:+:   :+:\n        +:+    +:+  +:+  +:+     +:+  +:+    +:+  :+:+:+  +:+\n      +#+      +#++:   +#+     +#+   +#+    +#+   +#+ +#+ +#\n    +#+        +#+     +#+   +#+    +#+    +#+   +#+  +#+#+#\n  #+#         #+#      #+#+#+#     #+#    #+#    #+#   #+#+#\n#########    ###        ###      ########     ###    ####",
-        "padding": { "left": 0, "right": 1 },
+        "type": "file",
+        "source": "/usr/share/zyvon/logo.txt",
+        "padding": { "left": 1, "right": 3 },
         "position": "left",
-        "color": { "1": "default" }
+        "color": { "1": "bright_white", "2": "38;2;215;10;108" }
     },
     "display": {
         "separator": " -> ",
-        "brightColor": false
+        "brightColor": false,
+        "color": { "keys": "38;2;215;10;108", "title": "bright_white" }
     },
     "modules": [
         "title",
@@ -833,16 +1153,70 @@ cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
 }
 X
 cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/config.jsonc"
+# fastfetch also searches XDG_CONFIG_DIRS (/etc/xdg): same file there.
+cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/xdg/fastfetch/config.jsonc"
 
-elif [ "$EDITION" = 4 ]; then
+# zyvon-fetch: the logo + system info without fastfetch (edition 2 ships
+# no fastfetch; the other editions use it as a fallback).
+cat > "$INCLUDES/usr/local/bin/zyvon-fetch" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-fetch"
+#!/bin/sh
+# zyvon OS — logo + system info (like fastfetch, in plain sh).
+LOGO=/usr/share/zyvon/logo.txt
+[ -r "$LOGO" ] || exit 0
+E=$(printf '\033')
+W="$E[97m"; P="$E[38;2;215;10;108m"; R="$E[0m"
+. /etc/os-release 2>/dev/null
+up=$(awk '{s=int($1); d=int(s/86400); h=int(s%86400/3600); m=int(s%3600/60);
+      if (d) printf "%d days, ", d; if (h) printf "%d hours, ", h; printf "%d mins", m}' /proc/uptime)
+pk=$(dpkg-query -f '.\n' -W 2>/dev/null | wc -l)
+cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)
+mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d MiB / %d MiB", (t-a)/1024, t/1024}' /proc/meminfo)
+disk=$(df -h / 2>/dev/null | awk 'NR==2{print $3" / "$2" ("$5")"}')
+ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+u=$(id -un); h=$(hostname)
+INFO=$(mktemp)
+{
+    printf '%s%s@%s%s\n' "$W" "$u" "$h" "$R"
+    printf '%s@%s\n' "$u" "$h" | sed 's/./-/g'
+    printf '%sOS%s -> %s\n' "$P" "$R" "${PRETTY_NAME:-zyvon OS} $(uname -m)"
+    printf '%sKernel%s -> Linux %s\n' "$P" "$R" "$(uname -r)"
+    printf '%sUptime%s -> %s\n' "$P" "$R" "$up"
+    printf '%sPackages%s -> %s (dpkg)\n' "$P" "$R" "$pk"
+    printf '%sShell%s -> %s\n' "$P" "$R" "$(basename "${SHELL:-sh}")"
+    [ -n "$cpu" ] && printf '%sCPU%s -> %s\n' "$P" "$R" "$cpu"
+    printf '%sMemory%s -> %s\n' "$P" "$R" "$mem"
+    printf '%sDisk (/)%s -> %s\n' "$P" "$R" "$disk"
+    [ -n "$ip" ] && printf '%sLocal IP%s -> %s\n' "$P" "$R" "$ip"
+} > "$INFO"
+# Logo on the left (24 columns wide), info on the right. The width is
+# counted on the art with the $1/$2 markers and every 3-byte block glyph
+# counted as one column, so this works in byte-oriented awks (mawk) too.
+awk -v W="$W" -v P="$P" -v R="$R" -v INFO="$INFO" '
+    BEGIN { n = 0; while ((getline l < INFO) > 0) info[n++] = l }
+    {
+        line = $0; vis = line
+        gsub(/\$[12]/, "", vis)
+        blocks = gsub(/\342\226\210/, "", vis)
+        pad = 24 - (blocks + length(vis)); if (pad < 0) pad = 0
+        gsub(/\$1/, W, line); gsub(/\$2/, P, line)
+        printf " %s%s%" pad "s   %s\n", line, R, "", (NR - 1 < n ? info[NR - 1] : "")
+    }
+    END { for (j = NR; j < n; j++) printf " %24s   %s\n", "", info[j] }
+' "$LOGO"
+rm -f "$INFO"
+X
 
-# Edition 4: fish config — plain, fast, with a console-friendly prompt.
-mkdir -p "$INCLUDES/etc/fish/conf.d" "$INCLUDES/etc/fastfetch" "$INCLUDES/etc/skel/.config/fastfetch"
+# ── Shells: fish config (edition 4) ─────────────────────
+if [ "$EDITION" = 4 ]; then
+mkdir -p "$INCLUDES/etc/fish/conf.d"
 cat > "$INCLUDES/etc/fish/conf.d/zyvon.fish" << 'X'
 # zyvon OS (Fast edition) — fish config.
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 function fish_prompt
     set -l last_status $status
+    # Plain console: zyvon pink palette + a pink mouse pointer (re-applied
+    # at each prompt because `reset` restores the kernel defaults).
+    test "$TERM" = linux; and printf '\e]P5d70a53\e]PDd70a53\e[?176;0m'
     set_color green; echo -n (whoami)@(hostname -s)
     set_color cyan; echo -n ' ' (prompt_pwd)
     set_color normal
@@ -852,14 +1226,14 @@ function fish_prompt
     echo -n '> '
 end
 
-# No stock "Welcome to fish" banner: the MOTD + fastfetch greet instead.
+# No stock "Welcome to fish" banner: the zyvon logo + tips greet instead.
 set -g fish_greeting
 
-# zyvon autostart on interactive login shells (fastfetch prints the system
-# info). The scripts are POSIX sh; `sh script` is not interactive, so tell
-# them explicitly (ZYVON_AUTOSTART=1) or their guard skips everything.
-if status is-login; and status is-interactive; and not set -q PROMPTLI_AUTOSTART_RAN
-    set -gx PROMPTLI_AUTOSTART_RAN 1
+# zyvon autostart (logo, tips, keymap) in every new terminal: login shells
+# and top-level shells (a new terminal window), not in a shell started from
+# another shell. The scripts are POSIX sh; `sh script` is not interactive,
+# so tell them explicitly (ZYVON_AUTOSTART=1) or their guard skips them.
+if status is-interactive; and begin; status is-login; or test "$SHLVL" -le 1; end
     for f in /etc/zyvon/autostart.d/*.sh ~/.config/zyvon/autostart.d/*.sh
         test -x $f; and env ZYVON_AUTOSTART=1 sh $f
     end
@@ -871,31 +1245,15 @@ alias ll='ls -l'
 alias la='ls -la'
 alias reload='exec fish'
 X
-# Fastfetch with the zyvon logo (monochrome, terminal default color).
-# The SAME canonical art everywhere — never alter the logo.
-cat > "$INCLUDES/etc/fastfetch/config.jsonc" << 'X'
-{
-    "logo": {
-        "type": "data",
-        "source": "⠀⠀⠀⠀⠀⢀⣠⣤⣶⣶⣿⣿⣿⣶⣶⣤⡀⠀⠀⠀⠀\n⠀⠀⠀⠀⣴⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀⠀⠀\n⠀⠀⠀⣼⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣧⠀⠀\n⠀⠀⢠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡄⠀\n⠀⠀⢸⣿⣿⣿⣿⣿⡏⢸⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀\n⠀⠀⠘⣿⣿⣟⡿⢿⣷⢸⠞⠛⢽⣾⣛⡟⣿⣿⣿⠁⠀\n⠀⠀⠀⠻⣿⡟⢶⡿⡿⠀⠀⠀⠀⠹⠯⠏⢸⣿⣿⠀⠀\n⠀⠀⠀⠀⠛⣾⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣼⣿⡏⠀⠀\n⠀⠀⠀⠀⠀⣿⣿⣄⠀⠀⠈⠍⠀⠀⢀⣼⣿⣿⡇⠀⠀\n⠀⠀⠀⠀⠀⠈⠀⠘⢉⠖⠠⠤⠤⠀⠈⡌⣿⡏⠀⠀⠀\n⠀⠀⠀⠀⠀⢀⡠⠔⠊⠀⠀⠀⠀⠀⠀⠈⣿⡀⠀⠀⠀\n⠀⡠⠂⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠈⠁⠂⢄\n⢰⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⣆⠀⠀⠈",
-        "padding": { "left": 2 },
-        "color": { "1": "default" }
-    },
-    "display": { "separator": " ➜ ", "brightColor": false },
-    "modules": ["title", "separator", "os", "host", "kernel", "uptime", "packages", "shell", "cpu", "memory", "disk", "localip"]
-}
-X
-cp "$INCLUDES/etc/fastfetch/config.jsonc" "$INCLUDES/etc/skel/.config/fastfetch/config.jsonc"
-
 fi
 
 
 # ── bash: the zyvon interactive config (all editions; the login shell on
-#    1 and 3). Replaces the old zsh + Oh My Zsh + starship setup, which
+#    1, 2 and 3). Replaces the old zsh + Oh My Zsh + starship setup, which
 #    took ~900 ms to start every shell and ~70 MB of disk.
 mkdir -p "$INCLUDES/etc/zyvon" "$INCLUDES/etc/skel"
 cat > "$INCLUDES/etc/zyvon/bashrc" << 'X'
-# zyvon OS — interactive bash (editions 1 and 3).
+# zyvon OS — interactive bash (editions 1, 2 and 3).
 # Built for speed: nothing here starts a program while the shell starts
 # or while the prompt is drawn (the git branch is read straight from
 # .git/HEAD). Your own additions go in ~/.bashrc, after the line that
@@ -981,6 +1339,11 @@ __zyvon_prompt() {
     [ $rc -ne 0 ] && __zyvon_status=" ✗$rc"
     __zyvon_git
     history -a
+    # Plain console: zyvon pink palette + a pink mouse pointer. Re-applied
+    # at every prompt (printf is a builtin: no cost) because `reset`
+    # restores the kernel defaults.
+    [ "$TERM" = linux ] && printf '\033]P5d70a53\033]PDd70a53\033[?176;0m'
+    return $rc
 }
 PROMPT_COMMAND="__zyvon_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 if [ "$EUID" -eq 0 ]; then _pc='\[\e[1;31m\]#'; else _pc='\[\e[1;32m\]$'; fi
@@ -990,10 +1353,11 @@ unset _pc
 # Plain console: visible, blinking text cursor.
 [ "$TERM" = linux ] && printf '\033[?25h\033[?12h'
 
-# zyvon autostart (once per login shell): fastfetch and the keymap.
-# Drop scripts in /etc/zyvon/autostart.d/ or ~/.config/zyvon/autostart.d/.
-if shopt -q login_shell && [ -z "${PROMPTLI_AUTOSTART_RAN:-}" ]; then
-    export PROMPTLI_AUTOSTART_RAN=1
+# zyvon autostart (logo, tips, keymap) in every new terminal: login shells
+# and top-level shells (a new terminal window) — not in a shell started
+# from another shell. Drop scripts in /etc/zyvon/autostart.d/ or
+# ~/.config/zyvon/autostart.d/.
+if shopt -q login_shell || [ "${SHLVL:-1}" -le 1 ]; then
     for _f in /etc/zyvon/autostart.d/*.sh "$HOME"/.config/zyvon/autostart.d/*.sh; do
         [ -x "$_f" ] && . "$_f"
     done
@@ -1043,10 +1407,18 @@ if [ "$WANT" = auto ]; then
     done
 fi
 FONT=/usr/share/consolefonts/zyvon$WANT.psf.gz
-[ -f "$FONT" ] || exit 0
 [ "$(id -u)" = 0 ] || exit 0
 for t in 1 2 3 4 5 6; do
-    [ -e /dev/tty$t ] && setfont -C /dev/tty$t "$FONT" 2>/dev/null
+    [ -e /dev/tty$t ] || continue
+    [ -f "$FONT" ] && setfont -C /dev/tty$t "$FONT" 2>/dev/null
+    # Mouse pointer: gpm marks the pointer cell by XOR-ing its colours with
+    # the console's "complement mask" — by default that turns one blank
+    # cell dim grey, which on a big screen nobody could find. ESC[?176;0m
+    # makes the pointer a bright zyvon-pink block (pink background, bright
+    # text; 512-glyph font layout). Palette 5/13 (magenta) = zyvon pink
+    # #d70a53, also used by the logo. Set after setfont: a font change
+    # switches the attribute layout.
+    printf '\033]P5d70a53\033]PDd70a53\033[?176;0m' > /dev/tty$t 2>/dev/null
 done
 exit 0
 X
@@ -1099,8 +1471,11 @@ if [ -t 0 ]; then
     if [ "${n:-0}" -gt 0 ]; then echo "movement received."
     else echo "nothing received - is the mouse plugged in?"; fi
 fi
-echo "The pointer is a block one character in size; it shows when the mouse"
-echo "moves and hides while you type. Left drag selects, middle click pastes."
+# Make the pointer the bright pink block on this console right away.
+case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) printf '\033]P5d70a53\033]PDd70a53\033[?176;0m' ;; esac
+echo "The pointer is a bright pink block, one character in size; it shows when"
+echo "the mouse moves and hides while you type. Left drag selects, middle click"
+echo "pastes."
 case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
 X
 
@@ -1167,15 +1542,74 @@ X
 # ── Autostart config system ──────────────────────────────
 mkdir -p "$INCLUDES/etc/zyvon/autostart.d" "$INCLUDES/etc/skel/.config/zyvon/autostart.d"
 cat > "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh" << 'X'
-# zyvon autostart — runs in interactive login shells (bash/fish).
+# zyvon autostart — the logo, in every new terminal (bash/fish).
 # POSIX syntax so it works both sourced from bash and run via sh from fish.
+# Hidden only by the user's own choice: `zyvon-logo off`.
 case "$-${ZYVON_AUTOSTART:-}" in
     *i*|*1) : ;;
     *) return 0 2>/dev/null || exit 0 ;;
 esac
-command -v fastfetch >/dev/null 2>&1 && fastfetch
+if [ ! -e "$HOME/.config/zyvon/logo-off" ]; then
+    if command -v fastfetch >/dev/null 2>&1; then
+        fastfetch
+    elif [ -x /usr/local/bin/zyvon-fetch ]; then
+        /usr/local/bin/zyvon-fetch
+    fi
+fi
 X
 chmod +x "$INCLUDES/etc/zyvon/autostart.d/10-welcome.sh"
+
+cat > "$INCLUDES/etc/zyvon/autostart.d/20-tips.sh" << 'X'
+# zyvon autostart — the login tips (/etc/zyvon/tips). Off for one user:
+# `zyvon-tips off`; off for everyone: `sudo zyvon-tips off --all`.
+case "$-${ZYVON_AUTOSTART:-}" in
+    *i*|*1) : ;;
+    *) return 0 2>/dev/null || exit 0 ;;
+esac
+if [ ! -e "$HOME/.config/zyvon/tips-off" ] && [ ! -e /etc/zyvon/tips-off ] \
+   && [ ! -e "$HOME/.hushlogin" ]; then
+    cat /etc/zyvon/tips 2>/dev/null
+fi
+X
+chmod +x "$INCLUDES/etc/zyvon/autostart.d/20-tips.sh"
+
+# zyvon-tips / zyvon-logo: switch the login tips and the logo on or off.
+cat > "$INCLUDES/usr/local/bin/zyvon-tips" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-tips"
+#!/bin/sh
+# zyvon OS — login tips on/off.
+#   zyvon-tips             show the tips now
+#   zyvon-tips off|on      for you
+#   sudo zyvon-tips off|on --all   for every user
+U="$HOME/.config/zyvon/tips-off"; G=/etc/zyvon/tips-off
+case "${1:-}" in
+    "") cat /etc/zyvon/tips; exit 0 ;;
+    off|on) ;;
+    *) echo "usage: zyvon-tips [on|off] [--all]" >&2; exit 2 ;;
+esac
+if [ "${2:-}" = --all ]; then
+    [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+    if [ "$1" = off ]; then : > "$G"; else rm -f "$G"; fi
+    echo "Login tips: $1 for every user."
+else
+    if [ "$1" = off ]; then mkdir -p "${U%/*}" && : > "$U"; else rm -f "$U"; fi
+    echo "Login tips: $1."
+    [ "$1" = on ] && [ -e "$G" ] && echo "(they are still off for everyone: sudo zyvon-tips on --all)"
+fi
+exit 0
+X
+cat > "$INCLUDES/usr/local/bin/zyvon-logo" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-logo"
+#!/bin/sh
+# zyvon OS — the logo shown in every new terminal.
+#   zyvon-logo           show it now
+#   zyvon-logo off|on    hide / show it in new terminals (for you)
+F="$HOME/.config/zyvon/logo-off"
+case "${1:-}" in
+    "") if command -v fastfetch >/dev/null 2>&1; then exec fastfetch; else exec zyvon-fetch; fi ;;
+    off) mkdir -p "${F%/*}" && : > "$F"; echo "Logo: off in new terminals (zyvon-logo on brings it back)." ;;
+    on) rm -f "$F"; echo "Logo: on." ;;
+    *) echo "usage: zyvon-logo [on|off]" >&2; exit 2 ;;
+esac
+X
 
 # Apply the user's chosen (post-login) keymap on the local console only,
 # if one was recorded by the installer at /etc/zyvon/keymap. The login
@@ -1197,10 +1631,9 @@ chmod +x "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh"
 cat > "$INCLUDES/opt/zyvon/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvon/setup.sh"
 #!/bin/sh
 # zyvon first-boot setup: user, default shell, AUR tooling.
-# Shell follows the edition: 2 -> dash, 4 -> fish, 1/3 -> bash.
+# Shell follows the edition: 4 -> fish, 1/2/3 -> bash.
 SHELL_BIN=/bin/bash
 case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
-    edition-2) SHELL_BIN=/bin/dash ;;
     edition-4) SHELL_BIN=/usr/bin/fish ;;
 esac
 if ! id zyvon >/dev/null 2>&1; then
@@ -1577,8 +2010,6 @@ printf '\033[?25;12h' > "/dev/$TTY" 2>/dev/null || true
 exec /sbin/agetty --noclear --login-program /bin/login "$TTY" 115200 linux
 GTY
 chmod +x /usr/local/bin/zyvon-getty
-# Legacy name from the promptli era (kept as a symlink for old scripts).
-ln -sf zyvon-getty /usr/local/bin/promptli-getty
 mkdir -p /etc/systemd/system/getty@tty1.service.d
 cat > /etc/systemd/system/getty@tty1.service.d/zyvon-getty.conf << 'DROP'
 [Service]
@@ -1637,14 +2068,14 @@ if ! id zyvon >/dev/null 2>&1; then
 fi
 chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
-# ── Optional custom kernel (opt-in via PROMPTLI_KERNEL_DEB) ──
+# ── Optional custom kernel (opt-in via ZYVON_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
 # Debian's linux-image so the ISO ships exactly one kernel.
 if [ -f /opt/zyvon/vendor/zyvon-kernel.deb ]; then
     echo "  [*] Installing custom zyvon performance kernel..."
     # The kernel release comes from the .deb itself (linux-image-<KREL>):
     # never guess it from a name pattern (the old *-zyvon* glob never matched
-    # 7.3.5-promptli.2, so Debian's kernel stayed and was the one booted).
+    # an older release name, so Debian's kernel stayed and was the one booted).
     ZK_PKG=$(dpkg-deb -f /opt/zyvon/vendor/zyvon-kernel.deb Package 2>/dev/null)
     ZK_REL=${ZK_PKG#linux-image-}
     apt-mark manual initramfs-tools 2>/dev/null || true
@@ -1737,8 +2168,6 @@ if [ "$EDITION" = 2 ]; then
     for u in ssh-keygen.service sshd-keygen.service; do
         [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
-    # dash is the user shell — make sure chsh accepts it.
-    grep -qx /bin/dash /etc/shells || echo /bin/dash >> /etc/shells
     echo "[✓] Edition 2 sshd enabled"
 fi
 
@@ -1788,38 +2217,6 @@ echo ""
 echo "[*] Building ISO (this takes 10-20 minutes)..."
 echo ""
 
-# ── Legacy command names (compat symlinks) ──────
-# zyvon OS renamed every promptli-* tool to zyvon-*. Machines that update
-# from a promptli or zyvun release still have scripts, autostart entries
-# and muscle memory on the old names — keep them working as symlinks.
-# Runs here (not earlier) so every zyvon-* tool already exists in INCLUDES.
-for pair in \
-    "zyvon-install:promptli-install" \
-    "zyvon-update:promptli-update" \
-    "zyvon-v:promptli-v" \
-    "zyvon-term:promptli-term" \
-    "zyvon-kb:promptli-kb" \
-    "zyvon-fast:promptli-fast" \
-    "zyvon-norm:promptli-norm" \
-    "zyvon-getty:promptli-getty" \
-    "zyvon-os-release-restore:promptli-os-release-restore" \
-    "zyvon:promptli" \
-    "zyvon-install:zyvun-install" \
-    "zyvon-update:zyvun-update" \
-    "zyvon-v:zyvun-v" \
-    "zyvon-term:zyvun-term" \
-    "zyvon-kb:zyvun-kb" \
-    "zyvon-fast:zyvun-fast" \
-    "zyvon-norm:zyvun-norm" \
-    "zyvon-getty:zyvun-getty" \
-    "zyvon-os-release-restore:zyvun-os-release-restore" \
-    "zyvon:zyvun"; do
-    new="${pair%%:*}"; old="${pair##*:}"
-    [ -e "$INCLUDES/usr/local/bin/$new" ] || continue
-    ln -sf "$new" "$INCLUDES/usr/local/bin/$old"
-    echo "[✓] Legacy alias: $old -> $new"
-done
-
 lb build 2>&1 | tee "$BUILD_DIR/build.log"
 
 # Copy output
@@ -1855,18 +2252,16 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   usr/local/bin/zyvon-kb usr/local/bin/zyvon-fast usr/local/bin/zyvon-norm \
   usr/local/bin/zyvon-install usr/local/bin/zyvon-update usr/local/bin/zyvon-getty \
   usr/local/bin/zyvon-v usr/local/bin/zyvon-os-release-restore \
-  usr/local/bin/zyvun usr/local/bin/zyvun-term \
-  usr/local/bin/zyvun-kb usr/local/bin/zyvun-fast usr/local/bin/zyvun-norm \
-  usr/local/bin/zyvun-install usr/local/bin/zyvun-update usr/local/bin/zyvun-getty \
-  usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
   usr/lib/systemd/system/zyvon-os-release.service \
   etc/systemd/system/multi-user.target.wants/zyvon-os-release.service \
-  usr/local/bin/promptli usr/local/bin/promptli-term \
-  usr/local/bin/promptli-kb usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
-  usr/local/bin/promptli-install usr/local/bin/promptli-update usr/local/bin/promptli-getty \
-  usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
   usr/local/bin/mist usr/local/bin/pkx \
-  usr/share/makedeb/makedeb-rs"
+  usr/share/makedeb/makedeb-rs \
+  usr/local/sbin/zyvon-migrate etc/systemd/system/zyvon-migrate.service \
+  etc/systemd/system/multi-user.target.wants/zyvon-migrate.service \
+  usr/share/zyvon usr/share/pixmaps/zyvon.svg usr/share/icons/hicolor/scalable/apps/zyvon.svg \
+  usr/local/bin/zyvon-fetch usr/local/bin/zyvon-tips usr/local/bin/zyvon-logo etc/zyvon/tips \
+  etc/fastfetch etc/xdg/fastfetch etc/skel \
+  etc/lsb-release etc/issue.net etc/dpkg/origins/zyvon etc/dpkg/origins/default"
 # AUR integration files: shipped when present (the wrapper also recreates
 # them on its first root run, so an older payload never leaves them stale).
 for _opt in usr/local/bin/makepkg etc/apt/apt.conf.d/99zyvon-alpm usr/share/makepkg/source/git.sh; do
@@ -1874,11 +2269,10 @@ for _opt in usr/local/bin/makepkg etc/apt/apt.conf.d/99zyvon-alpm usr/share/make
 done
 case "$EDITION" in
     1|3)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel \
-          usr/local/bin/locakhost"
+        UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost"
         ;;
     4)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fastfetch etc/skel etc/fish \
+        UPDATE_PATHS="$UPDATE_PATHS etc/fish \
           usr/local/bin/zyvon-boot usr/local/bin/zyvon-bootkey usr/local/bin/zyvon-recovery \
           etc/systemd/system/zyvon-bootkey.service etc/systemd/system/zyvon-recovery.service \
           etc/systemd/system/zyvon-boot-sync.service etc/grub.d/01_zyvon \
@@ -1891,19 +2285,17 @@ esac
 # only touches the zyvon layer updates in seconds. When the comparison
 # is inconclusive (no previous manifest / no field), ship the kernel paths
 # — never shrink the payload on a guess.
-KERNEL_IN_PAYLOAD="$PROMPTLI_KERNEL_SHIPPED"
+KERNEL_IN_PAYLOAD="$ZYVON_KERNEL_SHIPPED"
 KERNEL_RELEASE=""
-if [ "$PROMPTLI_KERNEL_SHIPPED" = 1 ]; then
-    # The bundled kernel deb keeps its historical release name (7.3.5-promptli.2) —
-    # match either the old or the new LOCALVERSION.
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E 'zyvon|promptli' | head -1 || true)
+if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
+    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E -- '-zyvon' | head -1 || true)
     # Compare against the same edition's previous manifest: machines on
     # edition 2/3/4 update from latest-2.json / latest-3.json / latest-4.json,
     # so the kernel-in-payload decision must use that edition's own history.
     if [ "$EDITION" != 1 ]; then
-        PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest-${EDITION}.json}"
+        PREV_MANIFEST="${ZYVON_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest-${EDITION}.json}"
     else
-        PREV_MANIFEST="${PROMPTLI_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest.json}"
+        PREV_MANIFEST="${ZYVON_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest.json}"
     fi
     if [ -f "$PREV_MANIFEST" ] && [ -n "$KERNEL_RELEASE" ]; then
         PREV_KREL=$(python3 -c "import json,sys; m=json.load(open('$PREV_MANIFEST')); print(m.get('kernel_release') or '')" 2>/dev/null || true)
@@ -1944,34 +2336,6 @@ X
 chmod +x "$BUILD_DIR/chroot/etc/initramfs-tools/hooks/zz-grub-rebrand"
 UPDATE_PATHS="$UPDATE_PATHS etc/initramfs-tools/hooks/zz-grub-rebrand"
 if [ -d "$BUILD_DIR/chroot" ]; then
-    # Belt-and-braces: every legacy promptli-* symlink must exist before the
-    # tar below (a missing one would abort the payload — a shipped bug once).
-    for pair in \
-        "zyvon-install:promptli-install" \
-        "zyvon-update:promptli-update" \
-        "zyvon-v:promptli-v" \
-        "zyvon-term:promptli-term" \
-        "zyvon-kb:promptli-kb" \
-        "zyvon-fast:promptli-fast" \
-        "zyvon-norm:promptli-norm" \
-        "zyvon-getty:promptli-getty" \
-        "zyvon-os-release-restore:promptli-os-release-restore" \
-        "zyvon:promptli" \
-        "zyvon-install:zyvun-install" \
-        "zyvon-update:zyvun-update" \
-        "zyvon-v:zyvun-v" \
-        "zyvon-term:zyvun-term" \
-        "zyvon-kb:zyvun-kb" \
-        "zyvon-fast:zyvun-fast" \
-        "zyvon-norm:zyvun-norm" \
-        "zyvon-getty:zyvun-getty" \
-        "zyvon-os-release-restore:zyvun-os-release-restore" \
-        "zyvon:zyvun"; do
-        _new="${pair%%:*}"; _old="${pair##*:}"
-        [ -e "$BUILD_DIR/chroot/usr/local/bin/$_new" ] || continue
-        ln -sf "$_new" "$BUILD_DIR/chroot/usr/local/bin/$_old"
-done
-
     echo "[*] Building update payload $UPDATE_NAME ..."
     # shellcheck disable=SC2086
     tar --zstd -cf "$UPDATE_PATH" -C "$BUILD_DIR/chroot" $UPDATE_PATHS
@@ -2022,7 +2386,7 @@ if [ -f "$ISO_PATH" ]; then
     "Fixed Debian 13's makepkg git source bug (git clone ---mirror) — every -git AUR package failed before",
     "Go and Rust AUR packages build: Go fetches the toolchain a module needs, Rust uses rustup when no toolchain is installed; Python packages install where Debian's python3 finds them",
     "pacman -Ss / -Si search and show Debian AND the AUR; pkx 0.7.0 routes Arch names (python-foo, gtk3, …) through the same resolver",
-    "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (dash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
+    "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (bash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
     "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
     "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; kernel files only ship when the kernel changed",

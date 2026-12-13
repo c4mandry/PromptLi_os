@@ -47,14 +47,14 @@ Chaotic-AUR.
 
 ```sh
 git checkout 2.x                      # pick the edition
-sudo ./build_promptli.sh              # or: sudo env VERSION=2.3.0 ./build_promptli.sh
+sudo ./build_zyvon.sh              # or: sudo env VERSION=2.3.0 ./build_zyvon.sh
 ```
 
-Output goes to `PROMPTLI_OUTPUT_DIR` (default `~/zyvon-os-output`). The
+Output goes to `ZYVON_OUTPUT_DIR` (default `~/zyvon-os-output`). The
 build refuses to write into `output/`, which is the live website directory:
 stage into `/var/tmp/output*` and copy the release in afterwards. Editions 1 and 4
-bundle `output/kernel/linux-image-7.3.5-promptli.2_7.3.5-2_amd64.deb` unless
-`PROMPTLI_KERNEL_DEB` is set.
+bundle `output/kernel/linux-image-7.3.8-zyvon_7.3.8-1_amd64.deb` unless
+`ZYVON_KERNEL_DEB` is set.
 
 ## Test
 

@@ -329,7 +329,7 @@ fn apply_update_payload(
 fn finish_release_layer() {
     proc::run_capture_combined(
         "sh",
-        &["-c", "chmod +x /usr/local/bin/pacman /usr/local/bin/pkx /usr/local/bin/zyvon* /usr/local/bin/zyvun* /usr/local/bin/promptli* /usr/local/bin/locakhost 2>/dev/null || true; \
+        &["-c", "chmod +x /usr/local/bin/pacman /usr/local/bin/pkx /usr/local/bin/zyvon* /usr/local/bin/locakhost 2>/dev/null || true; \
                    ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1); \
                    if [ -n \"$ALPM\" ] && [ ! -e \"${ALPM%.so.*}.so\" ] && [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then \
                        ln -sf \"$ALPM\" /usr/lib/x86_64-linux-gnu/libalpm.so; \
@@ -517,6 +517,19 @@ fn finish_release_layer() {
                update-grub 2>&1 || true"#,
         ],
     );
+
+    // zyvon-migrate (shipped in the payload): removes the old promptli /
+    // zyvun names, moves edition 2 from dash to bash, forces the new logo
+    // on once, cleans up the old kernel, … It also runs at every boot
+    // (zyvon-migrate.service), so machines updated by an OLDER updater
+    // get the same result after their reboot.
+    let out = proc::run_capture_combined(
+        "sh",
+        &["-c", "[ -x /usr/local/sbin/zyvon-migrate ] && /usr/local/sbin/zyvon-migrate 2>&1 || true"],
+    );
+    if !out.trim().is_empty() {
+        println!("{}", out.trim_end());
+    }
 }
 
 /// Legacy path: download the full ISO and unsquashfs the zyvon-owned
@@ -550,13 +563,10 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
     // Unsquash the zyvon-owned paths into / (overwrites in place).
     // /etc/os-release is handled separately below so the fast/norm mode
     // suffix survives the upgrade.
-    let paths = "opt/zyvon opt/zyvun opt/promptli etc/fastfetch etc/skel etc/zyvon/bashrc \
-                 etc/zyvon/autostart.d etc/zyvun/autostart.d etc/promptli/autostart.d \
+    let paths = "opt/zyvon etc/fastfetch etc/skel etc/zyvon/bashrc \
+                 etc/zyvon/autostart.d \
                  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh \
-                 etc/profile.d/zyvun-version.sh etc/profile.d/zyvun-path.sh \
-                 etc/profile.d/promptli-version.sh etc/profile.d/promptli-path.sh \
-                 etc/zyvon/zyvon-os-release etc/zyvon/promptli-os-release \
-                 etc/zyvun/zyvun-os-release \
+                 etc/zyvon/zyvon-os-release \
                  etc/apt/apt.conf.d/99zyvon-os-release \
                  usr/lib/systemd/system/zyvon-os-release.service \
                  etc/systemd/system/multi-user.target.wants/zyvon-os-release.service \
@@ -565,16 +575,7 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
                  usr/local/bin/zyvon-fast usr/local/bin/zyvon-norm \
                  usr/local/bin/zyvon-v usr/local/bin/zyvon-os-release-restore \
                  usr/local/bin/zyvon-install usr/local/bin/zyvon-update \
-                 usr/local/bin/zyvon-getty \
-                 usr/local/bin/promptli usr/local/bin/promptli-term usr/local/bin/promptli-kb \
-                 usr/local/bin/promptli-fast usr/local/bin/promptli-norm \
-                 usr/local/bin/promptli-v usr/local/bin/promptli-os-release-restore \
-                 usr/local/bin/promptli-install usr/local/bin/promptli-update \
-                 usr/local/bin/promptli-getty usr/local/bin/locakhost \
-                 usr/local/bin/zyvun usr/local/bin/zyvun-term usr/local/bin/zyvun-kb \
-                 usr/local/bin/zyvun-fast usr/local/bin/zyvun-norm \
-                 usr/local/bin/zyvun-v usr/local/bin/zyvun-os-release-restore \
-                 usr/local/bin/zyvun-install usr/local/bin/zyvun-update usr/local/bin/zyvun-getty \
+                 usr/local/bin/zyvon-getty usr/local/bin/locakhost \
                  usr/local/bin/pkx usr/local/bin/mist usr/share/makedeb/makedeb-rs \
                  boot lib/modules";
     let out = proc::run_capture_combined(
