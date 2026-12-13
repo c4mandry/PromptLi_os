@@ -17,12 +17,9 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
 pub const DEFAULT_SITE_URL: &str = "https://zyvon.download";
 
 /// The running OS version. Looked up in order of authority:
-///   1. ZYVON_VERSION env (set at login via /etc/profile.d); the legacy
-///      PROMPTLI_VERSION name is still honored on machines that haven't
-///      updated since the rename.
-///   2. /etc/profile.d/zyvon-version.sh (or the legacy
-///      promptli-version.sh) — written at install time and refreshed by
-///      every release payload. Survives a base-files-clobbered os-release
+///   1. ZYVON_VERSION env (set at login via /etc/profile.d).
+///   2. /etc/profile.d/zyvon-version.sh — written at install time and
+///      refreshed by every release payload. Survives a base-files-clobbered os-release
 ///      and works under sudo (where the env var is stripped).
 ///   3. /etc/zyvon/zyvon-os-release — the branded guard copy.
 ///   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
@@ -30,17 +27,13 @@ pub const DEFAULT_SITE_URL: &str = "https://zyvon.download";
 /// edition like "13" from the Debian version — the edition guard then
 /// blocked ALL updates silently ("pacman -Syu does nothing").
 
-/// Parse `ZYVON_VERSION=<ver>` (or the legacy `ZYVUN_VERSION=` /
-///      `PROMPTLI_VERSION=` names from pre-rename releases)
-/// from a profile.d-style shell file.
+/// Parse `ZYVON_VERSION=<ver>` from a profile.d-style shell file.
 pub fn version_from_profile_sh(content: &str) -> Option<String> {
     for line in content.lines() {
-        for prefix in ["ZYVON_VERSION=", "ZYVUN_VERSION=", "PROMPTLI_VERSION="] {
-            if let Some(v) = line.split(prefix).nth(1) {
-                let v = v.trim().trim_end_matches(';').trim_matches('"');
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
+        if let Some(v) = line.split("ZYVON_VERSION=").nth(1) {
+            let v = v.trim().trim_end_matches(';').trim_matches('"');
+            if !v.is_empty() {
+                return Some(v.to_string());
             }
         }
     }
@@ -48,18 +41,14 @@ pub fn version_from_profile_sh(content: &str) -> Option<String> {
 }
 
 pub fn distro_version() -> String {
-    for env in ["ZYVON_VERSION", "ZYVUN_VERSION", "PROMPTLI_VERSION"] {
-        if let Ok(v) = std::env::var(env)
-            && !v.trim().is_empty()
-        {
-            return v;
-        }
+    if let Ok(v) = std::env::var("ZYVON_VERSION")
+        && !v.trim().is_empty()
+    {
+        return v;
     }
     for path in [
         "/etc/profile.d/zyvon-version.sh",
-        "/etc/profile.d/promptli-version.sh",
         "/etc/zyvon/zyvon-os-release",
-        "/etc/zyvon/promptli-os-release",
         "/etc/os-release",
     ] {
         let Ok(content) = std::fs::read_to_string(path) else {
@@ -169,7 +158,7 @@ mod tests {
             version_from_profile_sh("export ZYVON_VERSION=\"2.0.4\";\n"),
             Some("2.0.4".to_string())
         );
-        assert_eq!(version_from_profile_sh("export PROMPTLI_VERSION=1.35.0\n"), Some("1.35.0".to_string()));
+        assert_eq!(version_from_profile_sh("export PROMPTLI_VERSION=1.35.0\n"), None);
         assert_eq!(version_from_profile_sh("PATH=/usr/bin\n"), None);
         assert_eq!(version_from_profile_sh("export ZYVON_VERSION=\n"), None);
         assert_eq!(version_from_profile_sh(""), None);

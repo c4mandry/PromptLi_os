@@ -26,11 +26,11 @@ const DANGER: Color = Color::Rgb(0xf7, 0x76, 0x8e);
 
 type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
-/// Append a line to /tmp/zyvon-install-debug.log when PROMPTLI_TUI_DEBUG
+/// Append a line to /tmp/zyvon-install-debug.log when ZYVON_TUI_DEBUG
 /// is set (used to diagnose terminal input problems; inert otherwise).
 fn tui_debug(msg: &str) {
     use std::io::Write;
-    if std::env::var_os("PROMPTLI_TUI_DEBUG").is_none() {
+    if std::env::var_os("ZYVON_TUI_DEBUG").is_none() {
         return;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new()

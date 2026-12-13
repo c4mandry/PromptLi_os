@@ -32,11 +32,10 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.1.0"
+PACMAN_WRAPPER_VERSION="3.2.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
-AUR_LIST_LEGACY=/var/lib/promptli/aur-pkgs
 AUR_META="$ZYVON_STATE/aur-meta"
 REAL_MAKEPKG=/usr/bin/makepkg
 
@@ -580,8 +579,6 @@ pick_build_user() {
     if [ -z "$_u" ] || [ "$_u" = root ] || ! id "$_u" >/dev/null 2>&1; then
         if id zyvon >/dev/null 2>&1; then
             _u=zyvon
-        elif id zyvun >/dev/null 2>&1; then
-            _u=zyvun
         else
             _u=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 65534 {print $1; exit}')
         fi
@@ -1200,20 +1197,16 @@ install_arch_archive() {
 record_aur_pkg() {
     [ -n "$1" ] || return 0
     mkdir -p "$ZYVON_STATE" 2>/dev/null || return 0
-    for _path in "$AUR_LIST" "$AUR_LIST_LEGACY"; do
-        # Keep the legacy file alive only on machines that have it.
-        [ "$_path" = "$AUR_LIST_LEGACY" ] && [ ! -e "$_path" ] && continue
-        grep -qx "$1" "$_path" 2>/dev/null || printf '%s\n' "$1" >> "$_path"
-    done
+    grep -qx "$1" "$AUR_LIST" 2>/dev/null || printf '%s\n' "$1" >> "$AUR_LIST"
 }
 
 aur_installed_list() {
-    { cat "$AUR_LIST" "$AUR_LIST_LEGACY" 2>/dev/null; } | sed '/^$/d' | sort -u
+    { cat "$AUR_LIST" 2>/dev/null; } | sed '/^$/d' | sort -u
 }
 
 # Drop entries (and metadata) of AUR packages that are no longer installed.
 prune_aur_list() {
-    for _path in "$AUR_LIST" "$AUR_LIST_LEGACY"; do
+    for _path in "$AUR_LIST"; do
         [ -e "$_path" ] || continue
         _tmp="${_path}.tmp.$$"
         : > "$_tmp"
@@ -1448,9 +1441,6 @@ CONF
         mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
         echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
     fi
-    if [ -f /var/lib/promptli/aur-pkgs ] && [ ! -f "$AUR_LIST" ]; then
-        mkdir -p "$ZYVON_STATE" && cp /var/lib/promptli/aur-pkgs "$AUR_LIST"
-    fi
 }
 
 # ── Upgrades ────────────────────────────────────────────────────────
@@ -1664,6 +1654,20 @@ install_pkgs() {
             continue
         fi
 
+        # zyvon extras (duxdm, …): zyvon software that no Debian or AUR
+        # repository carries installs with its own script.
+        case "$_pkg" in
+            *[!a-z0-9+.-]*|.*) ;;
+            *)
+                if [ -z "$_repo" ] && [ "$_dlonly" -eq 0 ] && [ -f "/usr/share/zyvon/extras/$_pkg.sh" ]; then
+                    log ":: installing $_pkg with the zyvon install script"
+                    if sh "/usr/share/zyvon/extras/$_pkg.sh" && pkg_installed "$_pkg"; then
+                        continue
+                    fi
+                    warn "the zyvon install script for $_pkg failed — trying other sources"
+                fi ;;
+        esac
+
         # Debian: the exact name or its Arch→Debian mapping (python-foo →
         # python3-foo, pacman → pacman-package-manager, …). Dependencies that
         # makepkg -s / yay pass with --asdeps also get their -dev headers.
@@ -1726,13 +1730,10 @@ full_update() {
     apt_do upgrade || _f=1
     apt_do install -f || true
     dpkg --configure -a >/dev/null 2>&1 || true
-    for _up in zyvon-update promptli-update; do
-        if command -v "$_up" >/dev/null 2>&1; then
-            log ":: applying the zyvon OS release layer"
-            "$_up" --apply || warn "zyvon OS release layer failed (packages are still updated)"
-            break
-        fi
-    done
+    if command -v zyvon-update >/dev/null 2>&1; then
+        log ":: applying the zyvon OS release layer"
+        zyvon-update --apply || warn "zyvon OS release layer failed (packages are still updated)"
+    fi
     if [ -n "$(aur_installed_list)" ]; then
         ensure_tools
         aur_upgrade || _f=1

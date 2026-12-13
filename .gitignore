@@ -4,8 +4,8 @@
 uzip/
 
 # Build artifacts
-zyvun-os/build/work/
-zyvun-os/build/output/
+zyvon-os/build/work/
+zyvon-os/build/output/
 
 # ISO + release artifacts (large / generated at build time)
 output/
@@ -13,7 +13,7 @@ output/
 # Compiled Rust binaries (build from zyvon-installer/ and pkx/; releases
 # carry the binaries — they never go into git)
 zyvon-install
-promptli-install
+zyvon-install
 zyvon-installer/target/
 pkx/target
 

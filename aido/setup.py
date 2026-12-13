@@ -2,7 +2,7 @@
 
 Installs the flat src/ modules as top-level Python modules and provides the
 ``aido`` console command. The GUI/tray/voice frontends were removed — AIDO is
-terminal-only on promptLi OS (a headless, server-focused system).
+terminal-only on zyvon OS (a headless, server-focused system).
 
 Light install:  pip install .          (PyYAML + requests only)
 Full LLM:       pip install .[llm]     (+ llama-cpp-python)
