@@ -1165,7 +1165,9 @@ LOGO=/usr/share/zyvon/logo.txt
 [ -r "$LOGO" ] || exit 0
 E=$(printf '\033')
 W="$E[97m"; P="$E[38;2;215;10;108m"; R="$E[0m"
-. /etc/os-release 2>/dev/null
+# Only PRETTY_NAME, read in a subshell: os-release also sets LOGO=zyvon,
+# which would replace the logo path above.
+PRETTY_NAME=$(. /etc/os-release 2>/dev/null; printf '%s' "$PRETTY_NAME")
 up=$(awk '{s=int($1); d=int(s/86400); h=int(s%86400/3600); m=int(s%3600/60);
       if (d) printf "%d days, ", d; if (h) printf "%d hours, ", h; printf "%d mins", m}' /proc/uptime)
 pk=$(dpkg-query -f '.\n' -W 2>/dev/null | wc -l)
