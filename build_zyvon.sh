@@ -1073,6 +1073,34 @@ TCF
     say "repaired /etc/tmpfiles.d/debian.conf"
 fi
 
+# ── 10. The live image's default account ──────────────────────
+# Older installers copied the live account (zyvon/zyvon, zyvun/zyvun,
+# promptli/promptli — all in sudo, reachable over SSH) onto the installed
+# system next to the user's own account. Remove it only when it is
+# clearly that leftover: another real user exists, its password is still
+# the factory default (its own name), and nobody is logged in as it.
+# Not by process: Docker containers often run as uid 1000 too.
+REAL_USERS=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 {print $1}')
+for lu in zyvon zyvun promptli; do
+    id "$lu" >/dev/null 2>&1 || continue
+    printf '%s\n' $REAL_USERS | grep -qvx "$lu" || continue
+    h=$(getent shadow "$lu" | cut -d: -f2)
+    case "$h" in '$'*) ;; *) continue ;; esac
+    perl -e 'exit((crypt($ARGV[0], $ARGV[1]) eq $ARGV[1]) ? 0 : 1)' "$lu" "$h" 2>/dev/null || continue
+    loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | grep -qx "$lu" && continue
+    who 2>/dev/null | awk '{print $1}' | grep -qx "$lu" && continue
+    home=$(getent passwd "$lu" | cut -d: -f6)
+    # Anything besides the default dotfiles in the home is kept (moved to
+    # /root) instead of deleted.
+    if [ -d "$home" ] && [ -n "$(find "$home" -mindepth 1 -maxdepth 1 ! -name '.*' 2>/dev/null | head -1)" ]; then
+        mv "$home" "/root/old-home-$lu" 2>/dev/null && say "kept the files of $lu in /root/old-home-$lu"
+    fi
+    if userdel -f -r "$lu" 2>/dev/null || userdel -f "$lu" 2>/dev/null; then
+        rm -rf "/home/$lu"
+        say "removed the default live account $lu (password was still $lu)"
+    fi
+done
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1411,32 +1439,39 @@ X
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon16.psf.gz" \
     "$INCLUDES/usr/share/consolefonts/zyvon16.psf.gz"
 
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon24.psf.gz" \
+    "$INCLUDES/usr/share/consolefonts/zyvon24.psf.gz"
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon32.psf.gz" \
     "$INCLUDES/usr/share/consolefonts/zyvon32.psf.gz"
 
-# ── Big screens: 16x32 font (and a 16x32 mouse pointer) ──
+# ── Big screens: 12x24 / 16x32 fonts (and a matching mouse pointer) ──
 # 8x16 text on a 1920+ pixel screen is tiny, and gpm's pointer is one
 # character cell — on a big monitor it was easy to never see it at all.
-# /etc/zyvon/console-font: auto (default) | 16 | 32
+# 16x32 on 1440p was too big (160x45), so 1080p/1440p get 12x24.
+# /etc/zyvon/console-font: auto (default) | 16 | 24 | 32
 cat > "$INCLUDES/usr/local/bin/zyvon-console-font" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-console-font"
 #!/bin/sh
 # zyvon OS — pick the console font for the screen size.
 #   zyvon-console-font          apply the configured choice (boot does this)
-#   zyvon-console-font 16|32    use this size from now on
+#   zyvon-console-font 16|24|32 use this size from now on
 #   zyvon-console-font auto     choose by screen width again (default)
 CONF=/etc/zyvon/console-font
 if [ -n "${1:-}" ]; then
-    case "$1" in 16|32|auto) ;; *) echo "usage: zyvon-console-font [16|32|auto]" >&2; exit 2 ;; esac
+    case "$1" in 16|24|32|auto) ;; *) echo "usage: zyvon-console-font [16|24|32|auto]" >&2; exit 2 ;; esac
     [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
     echo "$1" > "$CONF"
 fi
 WANT=$(cat "$CONF" 2>/dev/null || echo auto)
 if [ "$WANT" = auto ]; then
+    # Aim for roughly 160-240 columns: 8x16 below 1900 px, 12x24 on
+    # 1080p/1440p (160 / 213 columns), 16x32 from 3200 px (4K: 240).
     WANT=16
     for f in /sys/class/graphics/fb*/virtual_size; do
         [ -r "$f" ] || continue
         IFS=, read -r w _h < "$f"
-        [ "${w:-0}" -ge 1920 ] && WANT=32
+        if [ "${w:-0}" -ge 3200 ]; then WANT=32
+        elif [ "${w:-0}" -ge 1900 ]; then WANT=24
+        fi
         break
     done
 fi
@@ -1694,14 +1729,20 @@ SHELL_BIN=/bin/bash
 case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
     edition-4) SHELL_BIN=/usr/bin/fish ;;
 esac
-if ! id zyvon >/dev/null 2>&1; then
+# The live account (zyvon / zyvon) only belongs on a system with no real
+# user: an installed machine has the installer's user, and the installer
+# removed zyvon there — never bring it back.
+OTHER_USERS=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "zyvon"' | wc -l)
+if [ "$OTHER_USERS" = 0 ] && ! id zyvon >/dev/null 2>&1; then
     useradd -m -s "$SHELL_BIN" -G sudo,netdev,video zyvon
     echo "zyvon:zyvon" | chpasswd
 fi
-# Always sync /etc/skel into the user + root homes (bashrc, ...)
-# in case the live overlay or a pre-existing home is missing them.
-cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
-chown -R zyvon:zyvon /home/zyvon 2>/dev/null || true
+# Sync /etc/skel into the live user + root homes (bashrc, ...) in case the
+# live overlay or a pre-existing home is missing them.
+if id zyvon >/dev/null 2>&1 && [ -d /home/zyvon ]; then
+    cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
+    chown -R zyvon:zyvon /home/zyvon 2>/dev/null || true
+fi
 cp -f /etc/skel/.bashrc /root/.bashrc 2>/dev/null || true
 chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # No extra Python deps are needed at first boot.
@@ -2324,6 +2365,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
   usr/share/consolefonts/zyvon16.psf.gz \
+  usr/share/consolefonts/zyvon24.psf.gz \
   usr/share/consolefonts/zyvon32.psf.gz usr/local/bin/zyvon-console-font usr/local/bin/zyvon-mouse \
   etc/systemd/system/zyvon-mouse-setup.service etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service \
   etc/systemd/system/zyvon-console-font.service \
