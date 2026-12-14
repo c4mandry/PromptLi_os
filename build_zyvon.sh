@@ -514,6 +514,9 @@ X
 # with the real makepkg (and converted to .deb). The wrapper lives in
 # tools/pacman-wrapper so it can be syntax-checked and tested on its own.
 install -m 0755 "$SCRIPT_DIR_REPO/tools/pacman-wrapper" "$INCLUDES/usr/local/bin/pacman"
+# zyvon-session: start graphical sessions from the console, and (run by
+# pkx / pacman after installs) add the X server + helpers a WM needs.
+install -m 0755 "$SCRIPT_DIR_REPO/tools/zyvon-session" "$INCLUDES/usr/local/bin/zyvon-session"
 
 # ── Rust installer + updater ────────────────────────────────
 # The installer is built from zyvon-installer/ (Cargo) and installed as:
@@ -2373,7 +2376,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
-  usr/local/bin/pacman usr/local/bin/zyvon usr/local/bin/zyvon-term \
+  usr/local/bin/pacman usr/local/bin/zyvon-session usr/local/bin/zyvon usr/local/bin/zyvon-term \
   usr/local/bin/zyvon-kb usr/local/bin/zyvon-fast usr/local/bin/zyvon-norm \
   usr/local/bin/zyvon-install usr/local/bin/zyvon-update usr/local/bin/zyvon-getty \
   usr/local/bin/zyvon-v usr/local/bin/zyvon-os-release-restore \

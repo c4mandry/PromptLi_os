@@ -76,14 +76,14 @@ pub fn run_fix_identity() -> io::Result<i32> {
         .map(|t| !t.lines().any(|l| l.trim() == "ID=zyvon"))
         .unwrap_or(true);
     if !broken {
-        println!("✅ /etc/os-release is already the zyvon one — nothing to fix.");
+        println!("✓ /etc/os-release is already the zyvon one — nothing to fix.");
         return Ok(0);
     }
 
     // Preferred: the branded guard copy shipped since 1.35.0.
     if std::path::Path::new("/etc/zyvon/zyvon-os-release").is_file() {
         if proc::run("/usr/local/bin/zyvon-os-release-restore", &[]).is_ok() {
-            println!("✅ Restored /etc/os-release from the zyvon guard copy.");
+            println!("✓ Restored /etc/os-release from the zyvon guard copy.");
             return Ok(0);
         }
     }
@@ -103,7 +103,7 @@ pub fn run_fix_identity() -> io::Result<i32> {
         "NAME=\"zyvon OS\"\n{pretty}\nVERSION_ID=\"{current}\"\nVERSION=\"{current} (Fun)\"\nID=zyvon\nID_LIKE=debian\n{variant}\n"
     );
     std::fs::write(osrel, content)?;
-    println!("✅ /etc/os-release repaired (version {current}).");
+    println!("✓ /etc/os-release repaired (version {current}).");
     println!("   Now run:  sudo zyvon-update --apply   (or sudo pacman -Syu)");
     Ok(0)
 }
@@ -184,7 +184,7 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
                     eprintln!("       apt packages were updated; re-run `sudo zyvon-update --apply` to retry the release upgrade.");
                     return Ok(0);
                 }
-                println!("✅ zyvon OS updated to {latest}. Reboot to finish.");
+                println!("✓ zyvon OS updated to {latest}. Reboot to finish.");
             } else if let Err(e) = r {
                 eprintln!("zyvon release upgrade failed: {e}");
             }
@@ -201,12 +201,12 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
                 .unwrap_or("");
             if !manifest_ver.is_empty() && !same_edition(manifest_ver, &current) {
                 eprintln!();
-                eprintln!("⚠️  The installed version reads '{current}', which doesn't match the");
+                eprintln!("! The installed version reads '{current}', which doesn't match the");
                 eprintln!("   {manifest_ver} release edition. /etc/os-release was probably overwritten");
                 eprintln!("   by a Debian package (base-files).");
                 eprintln!("   Fix it with:  sudo zyvon-update --fix-identity");
             } else if code == 0 {
-                println!("✅ zyvon OS updated. Reboot if the kernel was upgraded.");
+                println!("✓ zyvon OS updated. Reboot if the kernel was upgraded.");
             }
         }
     }

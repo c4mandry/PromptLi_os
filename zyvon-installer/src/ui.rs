@@ -464,8 +464,8 @@ fn start_install(terminal: &mut Term, cfg: &mut Config, lines: &mut Vec<String>)
         let _ = terminal.draw(|f| draw_progress(f, lines));
     });
     match result {
-        Ok(_) => lines.push("✅ Done. Remove the install medium and reboot.".to_string()),
-        Err(e) => lines.push(format!("❌ ERROR: {e}")),
+        Ok(_) => lines.push("✓ Done. Remove the install medium and reboot.".to_string()),
+        Err(e) => lines.push(format!("✗ ERROR: {e}")),
     }
     cfg.installed = true;
 }
@@ -909,16 +909,16 @@ fn draw_progress(f: &mut ratatui::Frame, lines: &[String]) {
 fn draw_done(f: &mut ratatui::Frame, lines: &[String]) {
     let failed = lines
         .last()
-        .map(|l| l.starts_with("❌"))
+        .map(|l| l.starts_with("✗"))
         .unwrap_or(false);
     let header = if failed {
         Line::from(Span::styled(
-            " ❌ Installation failed.",
+            " ✗ Installation failed.",
             Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
         ))
     } else {
         Line::from(Span::styled(
-            " ✅ Installation complete.",
+            " ✓ Installation complete.",
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
         ))
     };

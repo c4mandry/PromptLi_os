@@ -842,8 +842,11 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                     // SAFETY: single-threaded at this point; only this
                     // process's environment is changed, for the child.
                     unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
+                    // pkx runs zyvon-session setup itself after the install.
+                    unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
                     let rc = run(&argv, true);
                     unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
+                    unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
                     if rc == 0 {
                         ok = true;
                     } else if aur_exists(pkg) == Some(true) {
@@ -899,10 +902,24 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         if !ok {
             eprintln!("pkx: could not install '{pkg}' (apt, AUR, deb-get, Chaotic-AUR)");
             failed = true;
+        } else {
+            session_setup(pkg);
         }
     }
     if failed {
         exit(1);
+    }
+}
+
+/// A window manager or desktop from the AUR/apt only brings itself: on a
+/// console-only system there is no X server, no terminal and none of the
+/// helpers its default config calls, so it starts to an empty screen.
+/// zyvon-session adds those when the package ships a session file (and
+/// does nothing for every other package).
+fn session_setup(pkg: &str) {
+    const ZS: &str = "/usr/local/bin/zyvon-session";
+    if std::path::Path::new(ZS).exists() {
+        let _ = run(&[ZS, "setup", pkg], true);
     }
 }
 
