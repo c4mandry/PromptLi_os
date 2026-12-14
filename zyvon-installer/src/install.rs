@@ -300,7 +300,8 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     // can't lock them out at the password prompt.
     std::fs::write(
         &vconsole,
-        "KEYMAP=us\nFONT=Uni2-Terminus16\n",
+        // zyvon16 has the braille cells the logo is drawn with.
+        "KEYMAP=us\nFONT=zyvon16\n",
     )?;
     // Record the user's chosen layout as the post-login default.
     std::fs::create_dir_all(root.join("etc/zyvon"))?;
@@ -335,7 +336,7 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
              d /run/lock 1777 root root -\n\
              L+ /etc/mtab - - - - ../proc/self/mounts\n\
              L+ /etc/default/locale - - - - ../locale.conf\n\
-             f /etc/vconsole.conf 0644 root root - KEYMAP=us\nFONT=Uni2-Terminus16\n\n".to_string(),
+             f /etc/vconsole.conf 0644 root root - KEYMAP=us\\nFONT=zyvon16\\n\n".to_string(),
     )?;
     Ok(())
 }
@@ -427,7 +428,10 @@ fn enable_serial_console(root: &Path) -> io::Result<()> {
     ensure(
         &mut content,
         "GRUB_CMDLINE_LINUX",
-        "console=tty0 console=ttyS0,115200",
+        // The LAST console= is /dev/console (emergency shell, boot status),
+        // so the screen goes last; ttyS0 still gets kernel messages and a
+        // login prompt where a real serial port exists (VMs, servers).
+        "console=ttyS0,115200 console=tty0",
     );
     ensure(&mut content, "GRUB_TERMINAL", "console serial");
     ensure(

@@ -1053,6 +1053,26 @@ esac
 # ── 8. Identity: os-release, dpkg vendor ──────────────────────
 [ -x /usr/local/bin/zyvon-os-release-restore ] && /usr/local/bin/zyvon-os-release-restore
 
+# ── 9. tmpfiles: the installer wrote real line breaks ─────────
+# Installs made before 1.41.1/2.5.1/3.5.1/4.6.1 have "FONT=..." on its own line in
+# /etc/tmpfiles.d/debian.conf (systemd-tmpfiles: "Syntax error" at every
+# boot, and a recreated vconsole.conf would lose the font). Only our own
+# file (zyvon/zyvun/promptli marker on line 1) is rewritten.
+TF=/etc/tmpfiles.d/debian.conf
+if head -n1 "$TF" 2>/dev/null | grep -qE '^# (zyvon|zyvun|promptli):' && grep -qE '^(FONT|KEYMAP)=' "$TF"; then
+    cat > "$TF" << 'TCF'
+# zyvon: shadows Debian's debian.conf — keeps the console keymap instead
+# of re-symlinking /etc/vconsole.conf to /etc/default/keyboard.
+L /run/shm - - - - /dev/shm
+d /run/sendsigs.omit.d 0755 root root -
+d /run/lock 1777 root root -
+L+ /etc/mtab - - - - ../proc/self/mounts
+L+ /etc/default/locale - - - - ../locale.conf
+f /etc/vconsole.conf 0644 root root - KEYMAP=us\nFONT=zyvon16\n
+TCF
+    say "repaired /etc/tmpfiles.d/debian.conf"
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1992,6 +2012,18 @@ DHCP=yes
 [DHCP]
 RouteMetric=10
 NET
+# Virtual links also have Type=ether, so without this the rule above grabs
+# container veths (Docker, Podman, LXC, nspawn) and VM taps, runs DHCP on
+# them and pulls them out of their bridge: containers can't reach each
+# other. This file sorts first and makes networkd leave them alone.
+cat > /etc/systemd/network/05-zyvon-virtual.network << 'NET'
+# zyvon: container and VM links belong to the tool that made them.
+[Match]
+Name=veth* docker* br-???????????? virbr* vnet* tap* lxc* lxcbr* podman* cni* ve-* vb-* vz-* flannel* cali* vxlan*
+
+[Link]
+Unmanaged=yes
+NET
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
 # ── Ensure resolv.conf at boot ─────────────────────────────
@@ -2029,6 +2061,16 @@ rm -f /lib/systemd/system-generators/live-config-getty-generator
 # clients). TERM=linux gives the plain ASCII prompt everywhere.
 mkdir -p /etc/systemd/system/serial-getty@.service.d
 printf '[Service]\nEnvironment=TERM=linux\n' > /etc/systemd/system/serial-getty@.service.d/term.conf
+# Installed systems boot with console=ttyS0, so systemd starts a serial login
+# on every machine. Most laptops have only a placeholder ttyS0 with no UART
+# behind it: agetty then fails ("failed to get terminal attributes") and is
+# restarted every 10s forever. Only start it when the port really answers
+# (QEMU's emulated UART does, so serial login in test VMs keeps working).
+cat > /etc/systemd/system/serial-getty@.service.d/zyvon-present.conf << 'GETTY'
+[Service]
+# zyvon: no login prompt on serial ports that are not really there
+ExecCondition=/bin/sh -c 'exec stty -F /dev/%I >/dev/null 2>&1'
+GETTY
 
 # ── tty1: reliable plain-console login ──────────────────
 # tty1 always logs in via the plain Linux console. fbterm's keyboard input
@@ -2279,7 +2321,9 @@ UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
 # the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
-  etc/sysctl.d/90-zyvon.conf usr/share/consolefonts/zyvon16.psf.gz \
+  etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
+  etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
+  usr/share/consolefonts/zyvon16.psf.gz \
   usr/share/consolefonts/zyvon32.psf.gz usr/local/bin/zyvon-console-font usr/local/bin/zyvon-mouse \
   etc/systemd/system/zyvon-mouse-setup.service etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service \
   etc/systemd/system/zyvon-console-font.service \
