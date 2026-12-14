@@ -8,14 +8,19 @@
 `run` logs in on ttyS0 when needed, runs the command under sh, prints its
 output between markers and exits with the command's status. Far more
 reliable than typing on the VGA console of a loaded host.
+Login: $ZYVON_VM_USER / $ZYVON_VM_PASS (default zyvon / the user name).
 """
+import os
 import re
 import socket
 import sys
 import time
 
 SOCK, MODE = sys.argv[1], sys.argv[2]
-USER = PASS = "zyvon"
+# The installer removes the live account (zyvon/zyvon) from installed
+# systems, so log in as the user the VM was installed with.
+USER = os.environ.get("ZYVON_VM_USER", "zyvon")
+PASS = os.environ.get("ZYVON_VM_PASS", USER)
 
 
 class Serial:
