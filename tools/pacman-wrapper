@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.2.0"
+PACMAN_WRAPPER_VERSION="3.3.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -841,8 +841,13 @@ aur_plan() {
     aur_clone "$_base" "$_dir" || { warn "could not download $_base from the AUR"; return 1; }
     srcinfo_ensure "$_dir" || { warn "$_base has no readable .SRCINFO"; return 1; }
 
+    # Runtime deps need their -dev headers only when something is compiled:
+    # a PKGBUILD without build() (nearly every -bin) just repackages files,
+    # and visual-studio-code-bin pulled ~140 -dev packages for nothing.
+    _dkind=runtime
+    grep -qE '^[[:space:]]*build[[:space:]]*\([[:space:]]*\)' "$_dir/PKGBUILD" 2>/dev/null && _dkind=build
     for _d in $(srcinfo_get "$_dir" "$_name" depends); do
-        plan_dep "$_d" build || return 1
+        plan_dep "$_d" "$_dkind" || return 1
     done
     for _d in $(srcinfo_get "$_dir" "$_name" makedepends); do
         plan_dep "$_d" build || return 1
@@ -1718,6 +1723,23 @@ install_pkgs() {
         _failed=1
     done
     alpm_sync
+    # A window manager / desktop brings only itself: zyvon-session adds the
+    # X server, a terminal and the helpers its default config calls (a
+    # no-op for packages without a session file). Not for dependencies, and
+    # pkx runs it itself.
+    if [ "$_dlonly" -eq 0 ] && [ "$PACMAN_ASDEPS" -eq 0 ] && [ -z "${ZYVON_NO_SESSION_SETUP:-}" ] \
+       && [ -x /usr/local/bin/zyvon-session ]; then
+        _skip=0
+        for _pkg in "$@"; do
+            if [ "$_skip" -eq 1 ]; then _skip=0; continue; fi
+            case "$_pkg" in
+                --config|--root|--dbpath|--cachedir|--overwrite) _skip=1; continue ;;
+                -*) continue ;;
+            esac
+            _pkg="${_pkg#*/}"; _pkg="${_pkg%%[<>=]*}"
+            [ -n "$_pkg" ] && pkg_installed "$_pkg" && /usr/local/bin/zyvon-session setup "$_pkg"
+        done
+    fi
     return "$_failed"
 }
 

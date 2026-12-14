@@ -276,7 +276,7 @@ fn install_and_report(cfg: &Config) -> i32 {
     match install::run_install(&opts, ui::print_step) {
         Ok(state) => {
             println!();
-            println!("✅ Installation complete.");
+            println!("✓ Installation complete.");
             println!("   Hostname:  {}", opts.hostname);
             println!("   User:      {}", opts.username);
             if !state.token.is_empty() {
@@ -291,7 +291,7 @@ fn install_and_report(cfg: &Config) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("❌ Installation failed: {e}");
+            eprintln!("✗ Installation failed: {e}");
             1
         }
     }

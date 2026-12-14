@@ -1,0 +1,190 @@
+#!/bin/sh
+# zyvon-session — start a graphical session (window manager / desktop)
+# from the console. zyvon OS boots to a text console; this is the bridge
+# to anything graphical installed with pkx / pacman (leftwm, i3, sway, …).
+#
+#   zyvon-session              pick one of the installed sessions and start it
+#   zyvon-session <name>       start that session (e.g. zyvon-session leftwm)
+#   zyvon-session list         show the installed sessions
+#   zyvon-session setup [pkg]  (root; pkx and pacman run it after installs)
+#                              install what graphical sessions need to run:
+#                              X server, input, fonts, a terminal, and the
+#                              helpers the known window managers call
+#
+# Inside the session it also switches each screen to its highest refresh
+# rate at the current resolution (X often starts at 60 Hz), unless
+# ~/.config/zyvon/keep-refresh-rate exists.
+set -u
+
+XS=/usr/share/xsessions
+WS=/usr/share/wayland-sessions
+SELF=/usr/local/bin/zyvon-session
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'zyvon-session: %s\n' "$*" >&2; exit 1; }
+
+# "name<TAB>type<TAB>file" for every installed session
+sessions() {
+    for d in "$XS" "$WS"; do
+        [ -d "$d" ] || continue
+        t=x11; [ "$d" = "$WS" ] && t=wayland
+        for f in "$d"/*.desktop; do
+            [ -f "$f" ] || continue
+            grep -qi '^Hidden=true' "$f" && continue
+            printf '%s\t%s\t%s\n' "$(basename "$f" .desktop)" "$t" "$f"
+        done
+    done
+}
+
+desktop_exec() { sed -n 's/^Exec=//p' "$1" | head -1 | sed 's/ *%[a-zA-Z]//g'; }
+desktop_name() { n=$(sed -n 's/^Name=//p' "$1" | head -1); printf '%s' "${n:-$(basename "$1" .desktop)}"; }
+
+# ── setup: what every X session needs, plus per-WM helpers ─────────
+X_BASE="xserver-xorg-core xserver-xorg-input-libinput xinit xauth x11-xserver-utils x11-utils
+dbus-x11 libgl1-mesa-dri fonts-dejavu-core alacritty"
+
+# Helpers the WM's default configuration calls (without them its keys do
+# nothing and the screen stays empty).
+wm_helpers() {
+    case "$1" in
+        leftwm*)        echo "polybar suckless-tools feh" ;;   # basic_polybar theme, dmenu
+        i3|i3-wm|i3-*)  echo "i3status suckless-tools" ;;
+        bspwm*)         echo "sxhkd suckless-tools polybar" ;;
+        dwm*)           echo "suckless-tools stterm" ;;
+        awesome*)       echo "suckless-tools" ;;
+        herbstluftwm*)  echo "suckless-tools" ;;
+        qtile*|xmonad*|openbox*|fluxbox*|icewm*) echo "suckless-tools" ;;
+        sway*|hyprland*|river*|niri*) echo "foot wofi" ;;
+        *) echo "" ;;
+    esac
+}
+
+pkg_sessions() {   # session files a package ships
+    dpkg -L "$1" 2>/dev/null | grep -E "^($XS|$WS)/[^/]+\.desktop$"
+}
+
+apt_install() {
+    missing=""
+    for p in "$@"; do
+        case " $missing " in *" $p "*) continue ;; esac
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' && continue
+        apt-cache show "$p" >/dev/null 2>&1 || continue
+        missing="$missing $p"
+    done
+    [ -z "$missing" ] && return 0
+    say "[zyvon] installing for graphical sessions:$missing"
+    # shellcheck disable=SC2086
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q $missing
+}
+
+cmd_setup() {
+    [ "$(id -u)" = 0 ] || exec sudo "$SELF" setup "$@"
+    pkg="${1:-}"
+    if [ -n "$pkg" ]; then
+        files=$(pkg_sessions "$pkg")
+        [ -n "$files" ] || exit 0          # not a session package: nothing to do
+    else
+        files=$(sessions | cut -f3)
+        [ -n "$files" ] || { say "no graphical sessions installed (try: pkx install leftwm)"; exit 0; }
+    fi
+    need_x=0; extra=""
+    for f in $files; do
+        case "$f" in "$XS"/*) need_x=1 ;; esac
+        extra="$extra $(wm_helpers "$(basename "$f" .desktop)")"
+        [ -n "$pkg" ] && extra="$extra $(wm_helpers "$pkg")"
+    done
+    base=""
+    [ "$need_x" = 1 ] && base="$X_BASE"
+    # shellcheck disable=SC2086
+    apt_install $base $extra || { say "[zyvon] could not install everything (no internet?) — run: sudo zyvon-session setup"; exit 1; }
+    for f in $files; do
+        say "[zyvon] $(desktop_name "$f") is ready. Start it from the console with: zyvon-session $(basename "$f" .desktop)"
+    done
+}
+
+# ── inside the X session ──────────────────────────────────────────
+best_refresh() {
+    [ -e "$HOME/.config/zyvon/keep-refresh-rate" ] && return 0
+    command -v xrandr >/dev/null 2>&1 || return 0
+    # For each connected output: the line of its current mode (marked *)
+    # lists every rate of that resolution — pick the highest.
+    xrandr --query 2>/dev/null | awk '
+        /^[^ ]+ connected/ { out=$1; next }
+        /^[^ ]/            { out=""; next }
+        out != "" && /\*/ {
+            res=$1; best=0
+            for (i=2; i<=NF; i++) { r=$i; gsub(/[*+]/, "", r); if (r+0 > best+0) best=r }
+            print out, res, best; out=""
+        }' | while read -r o res rate; do
+        xrandr --output "$o" --mode "$res" --rate "$rate" 2>/dev/null
+    done
+}
+
+first_run_fixes() {   # <session name>
+    case "$1" in
+        leftwm*)
+            # leftwm draws nothing without a theme: start with the polybar one.
+            t="$HOME/.config/leftwm/themes"
+            if [ ! -e "$t/current" ] && [ -d /usr/share/leftwm/themes/basic_polybar ]; then
+                mkdir -p "$t" && ln -s /usr/share/leftwm/themes/basic_polybar "$t/current"
+            fi ;;
+    esac
+}
+
+cmd_run() {   # inside startx: __run <name>
+    name="$1"
+    f=$(sessions | awk -F'\t' -v n="$name" '$1 == n {print $3; exit}')
+    [ -n "$f" ] || die "no session $name"
+    best_refresh
+    first_run_fixes "$name"
+    ex=$(desktop_exec "$f")
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ ! -S "/run/user/$(id -u)/bus" ] && command -v dbus-run-session >/dev/null 2>&1; then
+        exec dbus-run-session -- sh -c "exec $ex"
+    fi
+    exec sh -c "exec $ex"
+}
+
+# ── start ─────────────────────────────────────────────────────────
+cmd_start() {
+    name="${1:-}"
+    list=$(sessions)
+    [ -n "$list" ] || die "no graphical sessions installed. Install one, e.g.: pkx install leftwm"
+    if [ -z "$name" ]; then
+        n=$(printf '%s\n' "$list" | wc -l)
+        if [ "$n" = 1 ]; then
+            name=$(printf '%s\n' "$list" | cut -f1)
+        else
+            say "Graphical sessions:"
+            i=0
+            printf '%s\n' "$list" | while IFS="$(printf '\t')" read -r sn st sf; do
+                i=$((i + 1)); printf '  %d) %-16s %s (%s)\n' "$i" "$sn" "$(desktop_name "$sf")" "$st"
+            done
+            printf 'Start which one? [1-%s] ' "$n"; read -r pick
+            name=$(printf '%s\n' "$list" | sed -n "${pick}p" | cut -f1)
+            [ -n "$name" ] || die "nothing picked"
+        fi
+    fi
+    line=$(printf '%s\n' "$list" | awk -F'\t' -v n="$name" '$1 == n')
+    [ -n "$line" ] || die "no session '$name' (see: zyvon-session list)"
+    type=$(printf '%s' "$line" | cut -f2); file=$(printf '%s' "$line" | cut -f3)
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && die "already inside a graphical session"
+    if [ "$type" = wayland ]; then
+        first_run_fixes "$name"
+        exec sh -c "exec $(desktop_exec "$file")"
+    fi
+    command -v startx >/dev/null 2>&1 || die "the X server is missing — run: sudo zyvon-session setup"
+    vt=$(tty | sed -n 's|^/dev/tty\([0-9][0-9]*\)$|\1|p')
+    say "Starting $(desktop_name "$file")… (log: ~/.local/share/xorg/Xorg.*.log)"
+    if [ -n "$vt" ]; then
+        exec startx "$SELF" __run "$name" -- "vt$vt" -keeptty
+    fi
+    exec startx "$SELF" __run "$name"
+}
+
+case "${1:-}" in
+    setup)       shift; cmd_setup "$@" ;;
+    list)        sessions | while IFS="$(printf '\t')" read -r n t f; do printf '%-16s %-8s %s\n' "$n" "$t" "$(desktop_name "$f")"; done ;;
+    __run)       shift; cmd_run "$@" ;;
+    -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)           cmd_start "$@" ;;
+esac
