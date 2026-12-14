@@ -125,6 +125,8 @@ chk pointer-pink "grep -q \"176;0m\" /usr/local/bin/zyvon-console-font"
 chk networkd-veth "grep -q \"^Unmanaged=yes\" /etc/systemd/network/05-zyvon-virtual.network && grep -q \"veth\\*\" /etc/systemd/network/05-zyvon-virtual.network && grep -q \"docker\\*\" /etc/systemd/network/05-zyvon-virtual.network"
 chk serial-getty-present "grep -q \"^ExecCondition=.*stty -F /dev/%I\" /etc/systemd/system/serial-getty@.service.d/zyvon-present.conf"
 chk tmpfiles-syntax "! systemd-tmpfiles --dry-run --create /etc/tmpfiles.d/debian.conf 2>&1 | grep -qi \"syntax error\" && grep -qF \"KEYMAP=us\\nFONT=zyvon16\\n\" /etc/tmpfiles.d/debian.conf"
+chk zyvon-session "[ -x /usr/local/bin/zyvon-session ] && sh -n /usr/local/bin/zyvon-session && zyvon-session --help | grep -q setup"
+chk console-font-24 "[ -f /usr/share/consolefonts/zyvon24.psf.gz ] && grep -q \"WANT=24\" /usr/local/bin/zyvon-console-font"
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
