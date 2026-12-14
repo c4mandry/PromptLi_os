@@ -1411,32 +1411,39 @@ X
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon16.psf.gz" \
     "$INCLUDES/usr/share/consolefonts/zyvon16.psf.gz"
 
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon24.psf.gz" \
+    "$INCLUDES/usr/share/consolefonts/zyvon24.psf.gz"
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon32.psf.gz" \
     "$INCLUDES/usr/share/consolefonts/zyvon32.psf.gz"
 
-# ── Big screens: 16x32 font (and a 16x32 mouse pointer) ──
+# ── Big screens: 12x24 / 16x32 fonts (and a matching mouse pointer) ──
 # 8x16 text on a 1920+ pixel screen is tiny, and gpm's pointer is one
 # character cell — on a big monitor it was easy to never see it at all.
-# /etc/zyvon/console-font: auto (default) | 16 | 32
+# 16x32 on 1440p was too big (160x45), so 1080p/1440p get 12x24.
+# /etc/zyvon/console-font: auto (default) | 16 | 24 | 32
 cat > "$INCLUDES/usr/local/bin/zyvon-console-font" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-console-font"
 #!/bin/sh
 # zyvon OS — pick the console font for the screen size.
 #   zyvon-console-font          apply the configured choice (boot does this)
-#   zyvon-console-font 16|32    use this size from now on
+#   zyvon-console-font 16|24|32 use this size from now on
 #   zyvon-console-font auto     choose by screen width again (default)
 CONF=/etc/zyvon/console-font
 if [ -n "${1:-}" ]; then
-    case "$1" in 16|32|auto) ;; *) echo "usage: zyvon-console-font [16|32|auto]" >&2; exit 2 ;; esac
+    case "$1" in 16|24|32|auto) ;; *) echo "usage: zyvon-console-font [16|24|32|auto]" >&2; exit 2 ;; esac
     [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
     echo "$1" > "$CONF"
 fi
 WANT=$(cat "$CONF" 2>/dev/null || echo auto)
 if [ "$WANT" = auto ]; then
+    # Aim for roughly 160-240 columns: 8x16 below 1900 px, 12x24 on
+    # 1080p/1440p (160 / 213 columns), 16x32 from 3200 px (4K: 240).
     WANT=16
     for f in /sys/class/graphics/fb*/virtual_size; do
         [ -r "$f" ] || continue
         IFS=, read -r w _h < "$f"
-        [ "${w:-0}" -ge 1920 ] && WANT=32
+        if [ "${w:-0}" -ge 3200 ]; then WANT=32
+        elif [ "${w:-0}" -ge 1900 ]; then WANT=24
+        fi
         break
     done
 fi
@@ -2324,6 +2331,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
   usr/share/consolefonts/zyvon16.psf.gz \
+  usr/share/consolefonts/zyvon24.psf.gz \
   usr/share/consolefonts/zyvon32.psf.gz usr/local/bin/zyvon-console-font usr/local/bin/zyvon-mouse \
   etc/systemd/system/zyvon-mouse-setup.service etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service \
   etc/systemd/system/zyvon-console-font.service \

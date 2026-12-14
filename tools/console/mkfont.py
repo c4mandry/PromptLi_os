@@ -4,8 +4,9 @@
 The Linux console holds at most 512 glyphs. Debian's default (Fixed 8x16)
 has no braille, so the zyvon logo (braille art, printed by fastfetch at
 every login) and btop's graphs came out as rows of diamonds. This picks
-512 glyphs from Terminus 8x16 or 16x32 (xfonts-terminus, ter-u16n_unicode /
-ter-u32n_unicode; the 16x32 one is used on screens 1920 pixels wide and up):
+512 glyphs from Terminus 8x16, 12x24 or 16x32 (xfonts-terminus,
+ter-u16n_unicode / ter-u24n_unicode / ter-u32n_unicode; zyvon-console-font
+picks the size from the screen):
 
     ASCII, Latin-1, all 256 braille patterns, box drawing (light, rounded,
     double), block elements, common punctuation/arrows/check marks, then
@@ -16,6 +17,7 @@ mapped onto it in the unicode table (heavy box lines -> light, ➜ -> →,
 ✔ -> ✓ ...), which costs no glyph slots.
 
 Usage: mkfont.py ter-u16n.bdf zyvon16.psf.gz
+       mkfont.py ter-u24n.bdf zyvon24.psf.gz
        mkfont.py ter-u32n.bdf zyvon32.psf.gz
 (get the BDF with: pcf2bdf -o ter-u16n.bdf ter-u16n_unicode.pcf)
 """
@@ -33,7 +35,7 @@ def parse_bdf(path):
     text = open(path, encoding="latin-1").read()
     fbb = re.search(r"^FONTBOUNDINGBOX (\d+) (\d+) (-?\d+) (-?\d+)", text, re.M)
     fw, fh, _, fy = map(int, fbb.groups())
-    assert (fw, fh) in ((8, 16), (16, 32)), f"need an 8x16 or 16x32 font, got {fw}x{fh}"
+    assert (fw, fh) in ((8, 16), (12, 24), (16, 32)), f"need an 8x16, 12x24 or 16x32 font, got {fw}x{fh}"
     W, H = fw, fh
     rowbytes = (W + 7) // 8
     ascent = fh + fy
@@ -53,7 +55,9 @@ def parse_bdf(path):
                 v, bits = int(r, 16), len(r) * 4
                 v = v >> (bits - W) if bits > W else v << (W - bits)
                 cell[y] = v & ((1 << W) - 1)
-        glyphs[enc] = b"".join(c.to_bytes(rowbytes, "big") for c in cell)
+        # PSF rows are padded on the right (12-pixel rows use 16 bits).
+        pad = rowbytes * 8 - W
+        glyphs[enc] = b"".join((c << pad).to_bytes(rowbytes, "big") for c in cell)
     return glyphs
 
 
