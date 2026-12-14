@@ -2362,31 +2362,15 @@ case "$EDITION" in
           etc/kernel/postinst.d/zz-zyvon-boot etc/initramfs/post-update.d/zz-zyvon-boot"
         ;;
 esac
-# Kernel paths only ship in the payload when the bundled kernel ACTUALLY
-# changed vs the last published release (compared via the served manifest's
-# kernel_release). Unchanged kernels keep the payload tiny — a release that
-# only touches the zyvon layer updates in seconds. When the comparison
-# is inconclusive (no previous manifest / no field), ship the kernel paths
-# — never shrink the payload on a guess.
+# A bundled kernel always ships in the payload. Updaters apply only the
+# newest payload (no catch-up through skipped releases), so leaving the
+# kernel out when it is "unchanged since the last release" stranded every
+# machine that skipped the release which brought it: e.g. 1.40.0 -> 1.41.1
+# would keep the old promptli kernel forever. ~230 MB more per update.
 KERNEL_IN_PAYLOAD="$ZYVON_KERNEL_SHIPPED"
 KERNEL_RELEASE=""
 if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
     KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E -- '-zyvon' | head -1 || true)
-    # Compare against the same edition's previous manifest: machines on
-    # edition 2/3/4 update from latest-2.json / latest-3.json / latest-4.json,
-    # so the kernel-in-payload decision must use that edition's own history.
-    if [ "$EDITION" != 1 ]; then
-        PREV_MANIFEST="${ZYVON_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest-${EDITION}.json}"
-    else
-        PREV_MANIFEST="${ZYVON_PREV_MANIFEST:-/home/ufi/promptlix/PromptLi_os/output/latest.json}"
-    fi
-    if [ -f "$PREV_MANIFEST" ] && [ -n "$KERNEL_RELEASE" ]; then
-        PREV_KREL=$(python3 -c "import json,sys; m=json.load(open('$PREV_MANIFEST')); print(m.get('kernel_release') or '')" 2>/dev/null || true)
-        if [ -n "$PREV_KREL" ] && [ "$PREV_KREL" = "$KERNEL_RELEASE" ]; then
-            KERNEL_IN_PAYLOAD=0
-            echo "[i] kernel $KERNEL_RELEASE unchanged since last release — payload excludes /boot + /lib/modules"
-        fi
-    fi
 fi
 if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
     UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
