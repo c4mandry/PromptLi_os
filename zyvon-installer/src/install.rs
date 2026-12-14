@@ -124,6 +124,16 @@ pub fn run_install(
     mut progress: impl FnMut(&str),
 ) -> io::Result<InstallState> {
     let target_dir = Path::new("/mnt/zyvon-target");
+    // Refuse a bad username BEFORE the disk is wiped.
+    if !valid_username(&opts.username) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid username {:?}: use lowercase letters, digits, _ or -, starting with a letter",
+                opts.username
+            ),
+        ));
+    }
 
     progress("Partitioning disk");
     let disk = crate::disk::discover_disks(1024 * 1024 * 1024)?
@@ -469,27 +479,80 @@ fn edition_shell() -> &'static str {
     "/bin/bash"
 }
 
+/// Debian's rule for login names (adduser's default NAME_REGEX), lowercase
+/// only: a letter or _, then letters, digits, _ or -, at most 32 chars.
+pub fn valid_username(u: &str) -> bool {
+    let mut cs = u.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_lowercase() || c == '_')
+        && u.len() <= 32
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        && u != "root"
+}
+
+/// `chpasswd` inside the target, with "name:password" on stdin (never on a
+/// command line, where a quote or `$` in the password would break it).
+fn chpasswd(root: &Path, user: &str, password: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(proc::resolve_cmd("chroot"))
+        .args([root.to_str().unwrap_or(""), "chpasswd"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("chpasswd: no stdin"))?
+        .write_all(format!("{user}:{password}\n").as_bytes())?;
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "chpasswd for {user} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
 fn create_user(
     root: &Path,
     username: &str,
     password: &str,
     root_password: &str,
 ) -> io::Result<()> {
-    // Use chroot + useradd + chpasswd. The shell follows the edition.
+    if !valid_username(username) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid username {username:?}"),
+        ));
+    }
+    // The shell follows the edition. The name is validated above, so it is
+    // safe inside the script; passwords only ever go through stdin.
     let shell = edition_shell();
-    let mut script = format!(
-        "useradd -m -s {shell} -G sudo,netdev,video {u} 2>/dev/null || true; \
-         echo '{u}:{p}' | chpasswd",
-        u = username,
-        p = password
+    // The live image's own account (zyvon, password zyvon, in sudo) was
+    // copied along with the rootfs: remove it (and older live names) unless
+    // it IS the user's account, so the system has exactly the user created.
+    let script = format!(
+        "id {u} >/dev/null 2>&1 || useradd -m -s {shell} -G sudo,netdev,video {u}; \
+         usermod -s {shell} -aG sudo,netdev,video {u}; \
+         for lu in zyvon zyvun promptli; do \
+           [ \"$lu\" = {u} ] && continue; \
+           id \"$lu\" >/dev/null 2>&1 || continue; \
+           userdel -r \"$lu\" 2>/dev/null || userdel \"$lu\"; \
+           rm -rf \"/home/$lu\"; \
+         done; true",
+        u = username
     );
+    run("chroot", &[root.to_str().unwrap_or(""), "/bin/sh", "-c", &script])?;
+    chpasswd(root, username, password)?;
     if root_password.is_empty() {
         // Lock root (sudo via the primary user only).
-        script.push_str("; passwd -l root 2>/dev/null || true");
+        let _ = run("chroot", &[root.to_str().unwrap_or(""), "passwd", "-l", "root"]);
     } else {
-        script.push_str(&format!("; echo 'root:{rp}' | chpasswd", rp = root_password));
+        chpasswd(root, "root", root_password)?;
     }
-    run("chroot", &[root.to_str().unwrap_or(""), "/bin/sh", "-c", &script])?;
     Ok(())
 }
 
@@ -606,4 +669,23 @@ fn uuid_simple() -> String {
 
 fn chrono_stamp() -> String {
     proc::run_capture_combined("date", &["-u", "+%Y-%m-%dT%H:%M:%SZ"]).trim().to_string()
+}
+
+#[cfg(test)]
+mod username_tests {
+    use super::valid_username;
+
+    #[test]
+    fn accepts_normal_names() {
+        for u in ["ufi", "zyvon", "a", "_svc", "robert-p", "user_2", "abcdefghijklmnopqrstuvwxyz012345"] {
+            assert!(valid_username(u), "{u} should be valid");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_names() {
+        for u in ["", "root", "Ufi", "1abc", "-abc", "a b", "a'b", "a;rm", "$(x)", "ü", "abcdefghijklmnopqrstuvwxyz0123456"] {
+            assert!(!valid_username(u), "{u:?} should be rejected");
+        }
+    }
 }

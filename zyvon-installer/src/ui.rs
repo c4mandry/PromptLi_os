@@ -203,7 +203,15 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
         // ── Text input routing (before generic navigation) ──
         let mut consumed = false;
         if let Input::Text(buf) = &mut input {
-            let edit = edit_text(buf, key);
+            let mut edit = edit_text(buf, key);
+            // An invalid username is not accepted: the box stays open and
+            // shows the rule (see draw_text_prompt).
+            if matches!(edit, Edit::Commit)
+                && matches!(screen, Screen::Username)
+                && !crate::install::valid_username(buf.trim())
+            {
+                edit = Edit::Keep;
+            }
             match edit {
                 Edit::Keep => consumed = true,
                 Edit::Commit | Edit::Cancel => {
@@ -812,6 +820,10 @@ fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Confi
             (v, false)
         }
     };
+    let bad_user = label == "Username"
+        && editing
+        && !buf.trim().is_empty()
+        && !crate::install::valid_username(buf.trim());
     let masked = screen_label_mask(label) && !buf.is_empty();
     let shown = if masked { "*".repeat(buf.chars().count()) } else { buf };
     let mut text = vec![
@@ -821,6 +833,14 @@ fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Confi
         Line::from(""),
         Line::from(Span::styled("  Enter to confirm, Esc to cancel", Style::default().fg(Color::Gray))),
     ];
+    if label == "Username" && editing {
+        let bad = bad_user;
+        text.push(Line::from(""));
+        text.push(Line::from(Span::styled(
+            "  lowercase letters, digits, _ or -, starting with a letter",
+            Style::default().fg(if bad { Color::Red } else { Color::Gray }),
+        )));
+    }
     if masked && !editing {
         text[2] = Line::from(Span::styled("  •••••••• (set)", Style::default().fg(Color::Green)));
     }

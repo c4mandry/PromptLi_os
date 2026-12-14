@@ -1073,6 +1073,34 @@ TCF
     say "repaired /etc/tmpfiles.d/debian.conf"
 fi
 
+# ── 10. The live image's default account ──────────────────────
+# Older installers copied the live account (zyvon/zyvon, zyvun/zyvun,
+# promptli/promptli — all in sudo, reachable over SSH) onto the installed
+# system next to the user's own account. Remove it only when it is
+# clearly that leftover: another real user exists, its password is still
+# the factory default (its own name), and nobody is logged in as it.
+# Not by process: Docker containers often run as uid 1000 too.
+REAL_USERS=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 {print $1}')
+for lu in zyvon zyvun promptli; do
+    id "$lu" >/dev/null 2>&1 || continue
+    printf '%s\n' $REAL_USERS | grep -qvx "$lu" || continue
+    h=$(getent shadow "$lu" | cut -d: -f2)
+    case "$h" in '$'*) ;; *) continue ;; esac
+    perl -e 'exit((crypt($ARGV[0], $ARGV[1]) eq $ARGV[1]) ? 0 : 1)' "$lu" "$h" 2>/dev/null || continue
+    loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | grep -qx "$lu" && continue
+    who 2>/dev/null | awk '{print $1}' | grep -qx "$lu" && continue
+    home=$(getent passwd "$lu" | cut -d: -f6)
+    # Anything besides the default dotfiles in the home is kept (moved to
+    # /root) instead of deleted.
+    if [ -d "$home" ] && [ -n "$(find "$home" -mindepth 1 -maxdepth 1 ! -name '.*' 2>/dev/null | head -1)" ]; then
+        mv "$home" "/root/old-home-$lu" 2>/dev/null && say "kept the files of $lu in /root/old-home-$lu"
+    fi
+    if userdel -f -r "$lu" 2>/dev/null || userdel -f "$lu" 2>/dev/null; then
+        rm -rf "/home/$lu"
+        say "removed the default live account $lu (password was still $lu)"
+    fi
+done
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1701,14 +1729,20 @@ SHELL_BIN=/bin/bash
 case "$(. /etc/os-release 2>/dev/null; echo "$VARIANT_ID")" in
     edition-4) SHELL_BIN=/usr/bin/fish ;;
 esac
-if ! id zyvon >/dev/null 2>&1; then
+# The live account (zyvon / zyvon) only belongs on a system with no real
+# user: an installed machine has the installer's user, and the installer
+# removed zyvon there — never bring it back.
+OTHER_USERS=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "zyvon"' | wc -l)
+if [ "$OTHER_USERS" = 0 ] && ! id zyvon >/dev/null 2>&1; then
     useradd -m -s "$SHELL_BIN" -G sudo,netdev,video zyvon
     echo "zyvon:zyvon" | chpasswd
 fi
-# Always sync /etc/skel into the user + root homes (bashrc, ...)
-# in case the live overlay or a pre-existing home is missing them.
-cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
-chown -R zyvon:zyvon /home/zyvon 2>/dev/null || true
+# Sync /etc/skel into the live user + root homes (bashrc, ...) in case the
+# live overlay or a pre-existing home is missing them.
+if id zyvon >/dev/null 2>&1 && [ -d /home/zyvon ]; then
+    cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
+    chown -R zyvon:zyvon /home/zyvon 2>/dev/null || true
+fi
 cp -f /etc/skel/.bashrc /root/.bashrc 2>/dev/null || true
 chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # No extra Python deps are needed at first boot.
