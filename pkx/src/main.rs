@@ -176,6 +176,21 @@ fn find_in_path(bin: &str) -> bool {
     false
 }
 
+/// "==> [######..............] (2/6) brave-bin": `done` packages of `total`
+/// finished, the bar filled by that share.
+fn step_line(done: usize, total: usize, name: &str) -> String {
+    const W: usize = 20;
+    let fill = if total == 0 { W } else { done * W / total };
+    format!(
+        "==> [{}{}] ({}/{}) {}",
+        "#".repeat(fill),
+        ".".repeat(W - fill),
+        done + 1,
+        total,
+        name
+    )
+}
+
 /// apt-get with the flags that make non-interactive installs survivable:
 /// wait for a busy dpkg lock, keep existing conffiles, no prompts.
 fn apt(argv: &[&str]) -> i32 {
@@ -186,6 +201,10 @@ fn apt(argv: &[&str]) -> i32 {
         "Dpkg::Options::=--force-confdef",
         "-o",
         "Dpkg::Options::=--force-confold",
+        // The progress bar `apt` shows; apt-get draws it only when asked
+        // (and only on a terminal).
+        "-o",
+        "Dpkg::Progress-Fancy=1",
         "-y",
     ];
     args.extend_from_slice(argv);
@@ -774,7 +793,12 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         eprintln!("pkx: apt update failed — continuing with the existing lists");
     }
     let mut failed = false;
-    for pkg in pkgs {
+    let total = pkgs.len();
+    for (i, pkg) in pkgs.into_iter().enumerate() {
+        // Several packages: say which one of how many is being worked on.
+        if total > 1 {
+            println!("\n{}", step_line(i, total, pkg));
+        }
         if apt_direct_opts || apt_only_name(pkg) {
             let arg = if pkg.ends_with(".deb") && !pkg.contains('/') {
                 format!("./{pkg}")
@@ -1670,6 +1694,13 @@ fn _flush() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn step_line_fills_by_share() {
+        assert_eq!(super::step_line(0, 4, "a"), "==> [....................] (1/4) a");
+        assert_eq!(super::step_line(2, 4, "c"), "==> [##########..........] (3/4) c");
+        assert_eq!(super::step_line(0, 1, "x"), "==> [....................] (1/1) x");
+    }
+
     use super::*;
 
     #[test]
