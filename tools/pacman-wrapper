@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.3.0"
+PACMAN_WRAPPER_VERSION="3.4.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -45,7 +45,10 @@ warn() { printf '  [!] %s\n' "$*" >&2; }
 # ── apt helpers ─────────────────────────────────────────────────────
 # Lock waits: a boot-time unattended-upgrade or another install must not
 # make every subsequent install fail with "Could not get lock".
-APT_OPTS="-o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+# Dpkg::Progress-Fancy: the green "Progress: [ 42%] [####....]" bar the `apt`
+# command shows (apt-get only draws it when asked; it stays off when output
+# is not a terminal, so logs and pipes are unaffected).
+APT_OPTS="-o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Progress-Fancy=1"
 apt_do() {
     _ow=""
     [ -n "${PACMAN_OVERWRITE:-}" ] && _ow="-o Dpkg::Options::=--force-overwrite"
@@ -667,7 +670,7 @@ ensure_tools() {
     [ -n "$_need" ] || return 0
     log ":: installing build tools:$_need"
     # shellcheck disable=SC2086
-    apt_do install $_need >/dev/null || apt_do install $_need
+    apt_do -qq install $_need || apt_do install $_need
 }
 
 # ── Work area ───────────────────────────────────────────────────────
@@ -863,7 +866,7 @@ ensure_rust() {
     grep -qx rust "$WORK/flags" || return 0
     if ! command -v cargo >/dev/null 2>&1; then
         log ":: installing rustup (Rust toolchain manager)"
-        apt_do install rustup >/dev/null || apt_do install rustup || return 1
+        apt_do -qq install rustup || apt_do install rustup || return 1
     fi
     if command -v rustup >/dev/null 2>&1; then
         run_builder "$BUILD_HOME" "rustup toolchain list 2>/dev/null | grep -q stable || rustup toolchain install stable --profile minimal; rustup default stable >/dev/null" \
@@ -953,12 +956,36 @@ aur_install() {
     for _t in "$@"; do
         aur_plan "$_t" "$_reason" || { _rc=$?; warn "cannot install '$_t' from the AUR"; return "$_rc"; }
     done
-    install_apt_plan
-    ensure_rust
+    # Progress: one step for the Debian dependencies (when any are missing)
+    # plus one per AUR package base to build, shown as a bar before each.
+    _nb=$(grep -c . "$WORK/order" 2>/dev/null) || _nb=0
+    _deps=0; [ -s "$WORK/apt" ] && _deps=1
+    grep -qx rust "$WORK/flags" 2>/dev/null && ! command -v cargo >/dev/null 2>&1 && _deps=1
+    _tot=$((_nb + _deps)); _done=0
+    if [ "$_deps" -eq 1 ]; then
+        aur_step "$_done" "$_tot" "Debian dependencies"
+        install_apt_plan
+        ensure_rust
+        _done=1
+    else
+        install_apt_plan; ensure_rust
+    fi
     while IFS= read -r _b; do
+        aur_step "$_done" "$_tot" "build $_b"
         build_base "$_b" || return 1
+        _done=$((_done + 1))
     done < "$WORK/order"
+    [ "$_tot" -gt 1 ] && aur_step "$_tot" "$_tot" "done"
     return 0
+}
+
+# aur_step <done> <total> <what>: ":: [#####...............] 1/4 build foo"
+aur_step() {
+    [ "$2" -gt 1 ] || return 0
+    _f=$(($1 * 20 / $2))
+    _bar=$(printf '%*s' "$_f" '' | tr ' ' '#')$(printf '%*s' $((20 - _f)) '' | tr ' ' '.')
+    if [ "$1" -ge "$2" ]; then log ":: [$_bar] 100% $3"
+    else log ":: [$_bar] $(($1 * 100 / $2))% step $(($1 + 1))/$2: $3"; fi
 }
 
 # ── .deb conversion ─────────────────────────────────────────────────
