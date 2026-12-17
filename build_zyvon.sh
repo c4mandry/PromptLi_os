@@ -714,7 +714,7 @@ cat > "$INCLUDES/etc/zyvon/tips" << X
   zyvon OS ${VERSION} (${EDITION_NAME})
 
   Packages:   pkx install pkg    (apt + AUR in one command)
-  Search:     pkx search pkg     Update:  pkx update
+  Search:     pkx search pkg     Update:  pkx -Syu
   Installer:  zyvon-install      Shell:   ${SHELL_NAME}
   Mouse:      zyvon-mouse        Docs:    https://zyvon.download
 
