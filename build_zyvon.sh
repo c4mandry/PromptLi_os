@@ -63,7 +63,7 @@ echo "This script will:"
 echo "  1. Install build dependencies (live-build etc.)"
 echo "  2. Build a custom, minimal Debian live ISO (edition ${EDITION}: ${EDITION_NAME}; no WM/DE):"
 echo "     - locakHost web server (terminal: just type 'locakhost')"
-echo "     - Rust TUI installer (zyvon-install); updates via pkx update / pacman -Syu"
+echo "     - Rust TUI installer (zyvon-install); updates via pkx -Syu / pacman -Syu"
 echo "     - pkx: one package installer for apt + AUR (ships in every edition)"
 echo "  3. Output: zyvon-os-${VERSION}-amd64.iso"
 echo ""
@@ -312,7 +312,7 @@ mkdir -p "$INCLUDES/usr/local/bin"
 cat > "$INCLUDES/usr/local/bin/zyvon" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon"
 #!/bin/sh
 # Quick pointer to the zyvon tooling.
-echo "zyvon OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
+echo "zyvon OS — packages: pkx install <pkg> (apt + AUR); updates: pkx -Syu (or pacman -Syu)"
 X
 if [ "$EDITION" != 2 ]; then
 cat > "$INCLUDES/usr/local/bin/locakhost" << 'X'; chmod +x "$INCLUDES/usr/local/bin/locakhost"
@@ -1130,7 +1130,7 @@ ln -sf /etc/systemd/system/zyvon-migrate.service \
 # Some zyvon software is in no Debian or AUR repository. For those,
 # `pkx install <name>` (and `pacman -S <name>`) runs
 # /usr/share/zyvon/extras/<name>.sh, which sets the package up properly
-# (its own apt repository, so `pkx update` updates it later).
+# (its own apt repository, so `pkx -Syu` updates it later).
 mkdir -p "$INCLUDES/usr/share/zyvon/extras"
 cat > "$INCLUDES/usr/share/zyvon/extras/duxdm.sh" << 'X'
 #!/bin/sh
