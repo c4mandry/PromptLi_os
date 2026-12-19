@@ -127,6 +127,15 @@ chk serial-getty-present "grep -q \"^ExecCondition=.*stty -F /dev/%I\" /etc/syst
 chk tmpfiles-syntax "! systemd-tmpfiles --dry-run --create /etc/tmpfiles.d/debian.conf 2>&1 | grep -qi \"syntax error\" && grep -qF \"KEYMAP=us\\nFONT=zyvon16\\n\" /etc/tmpfiles.d/debian.conf"
 chk zyvon-session "[ -x /usr/local/bin/zyvon-session ] && sh -n /usr/local/bin/zyvon-session && zyvon-session --help | grep -q setup"
 chk console-font-24 "[ -f /usr/share/consolefonts/zyvon24.psf.gz ] && grep -q \"WANT=24\" /usr/local/bin/zyvon-console-font"
+case "$ED" in
+  2)
+    # Server: the letters fonts (Cyrillic, Greek, all European Latin), and a UTF-8 locale that exists.
+    chk console-letters "( for s in 16 24 32; do f=/usr/share/consolefonts/zyvon\$s.psf.gz; zcat \$f | grep -aq Ж && zcat \$f | grep -aq λ && zcat \$f | grep -aq ł || exit 1; done )"
+    chk locale-utf8 "grep -qx LANG=C.UTF-8 /etc/locale.conf && sh -n /etc/profile.d/zyvon-locale.sh"
+    chk locale-ssh-fallback "env -i LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 /bin/sh -c \". /etc/profile.d/zyvon-locale.sh; /usr/bin/env\" > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl" ;;
+  *)
+    chk console-braille "zcat /usr/share/consolefonts/zyvon16.psf.gz | grep -aq ⣿" ;;
+esac
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
