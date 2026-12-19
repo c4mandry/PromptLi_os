@@ -2129,7 +2129,7 @@ case "$OP" in
 
     -h|help|"")
         cat <<'HELP'
-pacman (zyvon OS wrapper 3.0) — Debian packages with apt, AUR packages
+pacman (zyvon OS wrapper) — Debian packages with apt, AUR packages
 built natively with makepkg and installed as real .debs.
 
   pacman -S <pkg>          install: Debian first, then the AUR (its AUR

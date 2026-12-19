@@ -63,7 +63,7 @@ echo "This script will:"
 echo "  1. Install build dependencies (live-build etc.)"
 echo "  2. Build a custom, minimal Debian live ISO (edition ${EDITION}: ${EDITION_NAME}; no WM/DE):"
 echo "     - locakHost web server (terminal: just type 'locakhost')"
-echo "     - Rust TUI installer (zyvon-install); updates via pkx update / pacman -Syu"
+echo "     - Rust TUI installer (zyvon-install); updates via pkx -Syu / pacman -Syu"
 echo "     - pkx: one package installer for apt + AUR (ships in every edition)"
 echo "  3. Output: zyvon-os-${VERSION}-amd64.iso"
 echo ""
@@ -312,7 +312,7 @@ mkdir -p "$INCLUDES/usr/local/bin"
 cat > "$INCLUDES/usr/local/bin/zyvon" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon"
 #!/bin/sh
 # Quick pointer to the zyvon tooling.
-echo "zyvon OS — packages: pkx install <pkg> (apt + AUR); updates: pkx update (or pacman -Syu)"
+echo "zyvon OS — packages: pkx install <pkg> (apt + AUR); updates: pkx -Syu (or pacman -Syu)"
 X
 if [ "$EDITION" != 2 ]; then
 cat > "$INCLUDES/usr/local/bin/locakhost" << 'X'; chmod +x "$INCLUDES/usr/local/bin/locakhost"
@@ -714,7 +714,7 @@ cat > "$INCLUDES/etc/zyvon/tips" << X
   zyvon OS ${VERSION} (${EDITION_NAME})
 
   Packages:   pkx install pkg    (apt + AUR in one command)
-  Search:     pkx search pkg     Update:  pkx update
+  Search:     pkx search pkg     Update:  pkx -Syu
   Installer:  zyvon-install      Shell:   ${SHELL_NAME}
   Mouse:      zyvon-mouse        Docs:    https://zyvon.download
 
@@ -733,6 +733,32 @@ case ":$PATH:" in
 esac
 export PATH
 X
+if [ "$EDITION" = 2 ]; then
+# The Server edition has only the built-in C.UTF-8 locale (no `locales`).
+# SSH hands the client's own LANG/LC_* on (sshd AcceptEnv), and a locale
+# this machine does not have drops every program to plain ASCII: letters
+# like õ ä ж λ come out as ? or \303\265. Swap those for C.UTF-8. Only
+# shell builtins: no process is started (bash startup stays fast).
+cat > "$INCLUDES/etc/profile.d/zyvon-locale.sh" << 'X'
+# zyvon OS — keep text UTF-8, so every letter shows (also over SSH).
+for __zl in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
+            LC_MONETARY LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE \
+            LC_MEASUREMENT LC_IDENTIFICATION; do
+    eval "__zv=\${$__zl-}"
+    case "$__zv" in
+        C.UTF-8|C.utf8|C|POSIX) continue ;;
+        "") [ "$__zl" = LANG ] || continue ;;
+        *)
+            # Installed: a compiled locale dir, or locale-gen's archive.
+            [ -e /usr/lib/locale/locale-archive ] && continue
+            [ -d "/usr/lib/locale/$__zv" ] && continue
+            [ -d "/usr/lib/locale/${__zv%%.*}.utf8" ] && continue ;;
+    esac
+    if [ "$__zl" = LANG ]; then export LANG=C.UTF-8; else unset "$__zl"; fi
+done
+unset __zl __zv
+X
+fi
 cat > "$INCLUDES/etc/issue" << 'X'
 \S{PRETTY_NAME} \n \l
 
@@ -1104,6 +1130,24 @@ for lu in zyvon zyvun promptli; do
     fi
 done
 
+# ── 11. Locale: UTF-8 that this machine really has (edition 2) ─
+# The Server edition has only the built-in C.UTF-8 locale. A missing
+# /etc/locale.conf, or one naming a locale that is not installed, leaves
+# every program in plain ASCII, where letters like õ ä ж do not show.
+if [ "$ED" = 2 ]; then
+    L=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | tr -d '"' | head -1)
+    case "$L" in
+        C.UTF-8|C.utf8) ;;
+        *)
+            if [ -z "$L" ] || ! { [ -e /usr/lib/locale/locale-archive ] || \
+                [ -d "/usr/lib/locale/$L" ] || [ -d "/usr/lib/locale/${L%%.*}.utf8" ]; }; then
+                rm -f /etc/locale.conf
+                echo LANG=C.UTF-8 > /etc/locale.conf
+                say "locale: LANG=C.UTF-8 (was ${L:-not set})"
+            fi ;;
+    esac
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1130,7 +1174,7 @@ ln -sf /etc/systemd/system/zyvon-migrate.service \
 # Some zyvon software is in no Debian or AUR repository. For those,
 # `pkx install <name>` (and `pacman -S <name>`) runs
 # /usr/share/zyvon/extras/<name>.sh, which sets the package up properly
-# (its own apt repository, so `pkx update` updates it later).
+# (its own apt repository, so `pkx -Syu` updates it later).
 mkdir -p "$INCLUDES/usr/share/zyvon/extras"
 cat > "$INCLUDES/usr/share/zyvon/extras/duxdm.sh" << 'X'
 #!/bin/sh
@@ -1435,17 +1479,19 @@ cat > "$INCLUDES/etc/skel/.bashrc" << 'X'
 [ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc
 X
 
-# ── Console font: zyvon16 (Terminus 8x16 + all braille) ──
-# Debian's console fonts have no braille, so the zyvon logo (braille art,
-# printed by fastfetch at every login) rendered as rows of diamonds. Built
-# by tools/console/mkfont.py; used by console-setup AND systemd-vconsole.
-install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon16.psf.gz" \
-    "$INCLUDES/usr/share/consolefonts/zyvon16.psf.gz"
-
-install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon24.psf.gz" \
-    "$INCLUDES/usr/share/consolefonts/zyvon24.psf.gz"
-install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon32.psf.gz" \
-    "$INCLUDES/usr/share/consolefonts/zyvon32.psf.gz"
+# ── Console font: zyvon16/24/32 (Terminus, 512 glyphs) ──
+# The console holds 512 glyphs at most. Editions 1/3/4: Terminus + all
+# braille (Debian's console fonts have none, so btop graphs and braille
+# logos rendered as rows of diamonds). Edition 2 ships no btop/fastfetch,
+# so its "letters" fonts spend those slots on letters instead: every
+# European Latin letter, Cyrillic and Greek. Built by
+# tools/console/mkfont.py; used by console-setup AND systemd-vconsole.
+FONTSET=""
+[ "$EDITION" = 2 ] && FONTSET="-letters"
+for _fs in 16 24 32; do
+    install -D -m 644 "$SCRIPT_DIR_REPO/tools/console/zyvon$_fs$FONTSET.psf.gz" \
+        "$INCLUDES/usr/share/consolefonts/zyvon$_fs.psf.gz"
+done
 
 # ── Big screens: 12x24 / 16x32 fonts (and a matching mouse pointer) ──
 # 8x16 text on a 1920+ pixel screen is tiny, and gpm's pointer is one
@@ -2398,6 +2444,9 @@ done
 case "$EDITION" in
     1|3)
         UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost"
+        ;;
+    2)
+        UPDATE_PATHS="$UPDATE_PATHS etc/profile.d/zyvon-locale.sh"
         ;;
     4)
         UPDATE_PATHS="$UPDATE_PATHS etc/fish \
