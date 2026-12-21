@@ -1,0 +1,13 @@
+[Unit]
+Description=zyvon: fast-boot settings and a tidy firmware boot menu
+Documentation=man:systemd.timer(5) file:/usr/local/sbin/zyvon-boot-tune
+ConditionPathExists=!/run/live/medium
+
+[Service]
+Type=oneshot
+# Nothing to do on most boots: it only checks the firmware entries. Once
+# per release it may rebuild the initramfs (seconds), so no short timeout.
+ExecStart=/usr/local/sbin/zyvon-boot-tune apply --if-needed
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=15min

@@ -206,7 +206,14 @@ grub-pc-bin grub-efi-amd64 grub-efi-amd64-bin efibootmgr os-prober
 pacman-package-manager gnupg
 build-essential binutils fakeroot file gettext gawk libarchive-tools lsb-release zstd
 libssl-dev pkgconf libalpm-dev libarchive-dev libcurl4-openssl-dev libgpgme-dev
-rustup intel-microcode amd64-microcode firmware-linux-free"
+rustup intel-microcode amd64-microcode firmware-linux-free
+systemd-zram-generator earlyoom"
+
+# The console terminal (zyvon-term): foot, full screen in cage, with a
+# real font, colour emoji, true colour and scrollback. cage brings Mesa
+# (the GPU drivers X and Wayland use, too). Editions 1, 3 and 4; the
+# Server edition keeps the plain console.
+PKG_TERM="cage foot fonts-jetbrains-mono fonts-noto-color-emoji"
 
 case "$EDITION" in
     2)
@@ -220,7 +227,7 @@ case "$EDITION" in
         # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
         # minimal), zyvon-fast pre-applied for a 2-second boot.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
-gpm p7zip-full
+gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
 bluez pipewire pipewire-pulse wireplumber alsa-utils
 firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
@@ -230,7 +237,7 @@ firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed"
         # 1 (fun) and 3 (stable user): bash + the modern tool stack + the
         # full driver groups + firmware; 3 also adds tablet helpers.
         PKG_EXTRA="bash-completion
-fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux gpm p7zip-full
+fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
 bluez pipewire pipewire-pulse wireplumber alsa-utils
 firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
@@ -355,16 +362,17 @@ apt-mark manual pacman-package-manager makedeb makedeb-beta mist build-essential
 apt-get purge -y -qq \
     zsh zsh-common zsh-autosuggestions zsh-syntax-highlighting \
     fzf eza bat ripgrep fd-find zoxide btop tmux \
-    fonts-dejavu-core fonts-dejavu-mono \
     python3 python3-minimal python3-pip python3-venv python3-yaml python3-requests \
     man-db manpages unzip p7zip-full htop 2>/dev/null || true
+# (The DejaVu fonts stay: fontconfig needs one of them, and purging them
+# would take fontconfig and with it foot, the console terminal, along.)
 apt-get autoremove -y --purge -qq 2>/dev/null || true
 apt-get clean -qq 2>/dev/null || true
 
 # 2. Remove the AI assistant + python-based extras.
 rm -rf /opt/zyvon/tools /opt/zyvon/zyvon-wallpaper.py
 rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
-rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost /usr/local/bin/zyvon-term
+rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost
 rm -f /etc/skel/.fbtermrc /root/.fbtermrc 2>/dev/null
 
 # 3. Accounts still on zsh (machines from before 1.40) → bash. usermod,
@@ -380,7 +388,7 @@ sed -i 's|^SHELL=.*zsh$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null || tr
 # selected at install time and must keep working in FAST mode.
 for unit in apt-daily.timer apt-daily-upgrade.timer man-db.timer \
             systemd-tmpfiles-clean.timer e2scrub_all.timer e2scrub_reap.service \
-            fstrim.timer ModemManager.service; do
+            ModemManager.service; do
     ln -sf /dev/null "/etc/systemd/system/$unit"
 done
 # Wifi selected at install time → undo the base image's wpa mask.
@@ -468,7 +476,8 @@ rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
 #    FAST mode leaves it alone too).
 
 # 4. Re-enable the units FAST masked (apt timers come back; the build's own
-#    masks — ModemManager, wpa_supplicant, cron, fstrim, e2scrub — stay).
+#    masks — ModemManager, wpa_supplicant, cron, e2scrub — stay; weekly
+#    SSD TRIM stays on, 15 min after boot at the earliest).
 for unit in apt-daily.timer apt-daily-upgrade.timer; do
     rm -f "/etc/systemd/system/$unit"
 done
@@ -476,7 +485,7 @@ done
 # enable timers that zyvon keeps masked (also silences the
 # deb-systemd-helper "preset failed" noise during the installs above).
 for unit in systemd-networkd-wait-online.service NetworkManager-wait-online.service \
-            ModemManager.service man-db.timer fstrim.timer cron.service \
+            ModemManager.service man-db.timer cron.service \
             wpa_supplicant.service e2scrub_all.timer e2scrub_reap.service \
             systemd-tmpfiles-clean.timer; do
     ln -sf /dev/null "/etc/systemd/system/$unit"
@@ -563,6 +572,19 @@ ExecStartPre=
 ExecStartPre=/usr/bin/ssh-keygen -A
 ExecStartPre=/usr/sbin/sshd -t
 X
+
+# ── Fast boot on installed systems (every edition) ──
+# zyvon-boot-tune: small initramfs (no GPU/WiFi firmware), no GRUB menu or
+# wait, the EFI partition mounted on use, no boot-time jobs, one firmware
+# entry "zyvon OS". The installer runs it; its timer (30 s after boot)
+# finishes machines that were updated, and keeps the firmware entries tidy.
+install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-tune" "$INCLUDES/usr/local/sbin/zyvon-boot-tune"
+mkdir -p "$INCLUDES/etc/systemd/system/timers.target.wants"
+for u in zyvon-boot-tune.service zyvon-boot-tune.timer; do
+    install -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u" "$INCLUDES/etc/systemd/system/$u"
+done
+ln -sf /etc/systemd/system/zyvon-boot-tune.timer \
+    "$INCLUDES/etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer"
 
 # ── Edition 4 (Fast): boot straight into zyvon, no bootloader in the way ──
 # UEFI firmware starts the kernel directly (EFI stub, trial-booted once
@@ -802,14 +824,23 @@ chmod +x "$INCLUDES/usr/local/bin/zyvon-v"
 # patched 10_linux (see the customize hook) drops the " GNU/Linux"
 # suffix from menu entries: the installed menu reads
 # "zyvon OS, with Linux <version>".
+# No menu and no wait: hold Shift or press Esc while GRUB starts for the
+# menu; after a boot that did not come up it shows by itself for 10 s
+# (/etc/grub.d/02_zyvon_bootcheck, zyvon-boot-tune). Text console: no
+# graphics mode switch before Linux starts (the installer adds the serial
+# terminal where the machine has a serial port).
 mkdir -p "$INCLUDES/etc/default"
 cat > "$INCLUDES/etc/default/grub" << 'X'
-# zyvon OS GRUB defaults.
+# zyvon OS GRUB defaults. `sudo zyvon-boot-tune menu-next` shows the menu
+# on the next boot.
 GRUB_DEFAULT=0
-GRUB_TIMEOUT=5
+GRUB_TIMEOUT=0
+GRUB_TIMEOUT_STYLE=hidden
+GRUB_RECORDFAIL_TIMEOUT=10
 GRUB_DISTRIBUTOR="zyvon OS"
-GRUB_CMDLINE_LINUX_DEFAULT="quiet"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3"
 GRUB_CMDLINE_LINUX=""
+GRUB_TERMINAL=console
 X
 
 # ── Kernel/network hardening + latency tuning (sysctl) ────
@@ -840,9 +871,12 @@ net.ipv4.conf.default.accept_redirects = 0
 net.ipv4.conf.default.send_redirects = 0
 net.ipv4.tcp_syncookies = 1
 
-# ── Latency / throughput (BBR pacing + zswap) ──
+# ── Latency / throughput (BBR pacing) + memory ──
 net.core.default_qdisc = fq
 vm.swappiness = 100
+# Swap is zram (compressed RAM, /etc/systemd/zram-generator.conf) first:
+# read single pages back, no readahead.
+vm.page-cluster = 0
 
 # ── Terminals: no keystroke injection (TIOCSTI) ──
 # sudo runs commands straight on the terminal (/etc/sudoers.d/zyvon-tty);
@@ -854,6 +888,38 @@ vm.swappiness = 100
 # (warnings like systemd-ssh-generator's used to print into the middle of
 #  the login prompt and of command output; they stay in dmesg/journal)
 kernel.printk = 3 4 1 3
+X
+
+# ── Memory: compressed swap in RAM, and no freezes when it runs out ──
+# zram: memory that programs hold but do not touch shrinks to about a third
+# (zstd), long before anything goes to a disk swap partition (that one has a
+# lower priority). earlyoom: when free RAM and free swap both run low it
+# ends the biggest process (a browser tab, a compiler) at once, instead of
+# the system crawling for minutes. MGLRU keeps the last second's working
+# set in RAM, so the kernel never thrashes either.
+mkdir -p "$INCLUDES/etc/systemd/system/earlyoom.service.d" "$INCLUDES/etc/tmpfiles.d"
+cat > "$INCLUDES/etc/systemd/zram-generator.conf" << 'X'
+# zyvon OS: a compressed swap device in RAM (zram, zstd). See zram-generator.conf(5).
+[zram0]
+zram-size = min(ram, 8192)
+compression-algorithm = zstd
+swap-priority = 100
+X
+cat > "$INCLUDES/etc/systemd/system/earlyoom.service.d/zyvon.conf" << 'X'
+[Service]
+# zyvon: at 4 % free RAM and 10 % free swap, end the biggest process
+# (browsers and compilers first) instead of letting the system freeze.
+# Never systemd, a login, SSH, sudo or the display.
+ExecStart=
+ExecStart=/usr/bin/earlyoom -r 0 -m 4 -s 10 --avoid "^(systemd.*|sshd.*|login|agetty|sudo|Xorg|Xwayland|cage|foot|duxdm|dbus-broker.*|zyvon-.*)$$" --prefer "^(Web Content|Isolated Web Co|chromium|chrome|firefox.*|electron|node|rustc|cc1plus|java)$$"
+X
+cat > "$INCLUDES/etc/tmpfiles.d/zyvon-memory.conf" << 'X'
+# zyvon OS: zram already compresses swapped memory; zswap in front of it
+# would compress everything twice.
+w- /sys/module/zswap/parameters/enabled - - - - N
+# MGLRU: what was used in the last second stays in RAM. When even that does
+# not fit, the kernel ends a process instead of thrashing.
+w- /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
 X
 
 # ── sudo: commands run on your own terminal ──
@@ -924,6 +990,20 @@ SYSTEMD_CHANGED=0
 homes() {
     awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 != "" && $6 != "/" && $6 != "/nonexistent" {print $1 ":" $6}' /etc/passwd
 }
+
+# At boot this runs before the login prompt. Steps 1-3 search /etc,
+# /usr/local and every home (half a second on a real disk): at boot they
+# run only when this script changed since the last boot that ran them.
+# After an update everything runs.
+STAMP=$(cksum < "$0" 2>/dev/null | cut -d' ' -f1)
+QUICK=0
+if [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ] && [ -n "$STAMP" ] && \
+   [ "$(cat "$M/boot-stamp" 2>/dev/null)" = "$STAMP" ]; then
+    QUICK=1
+fi
+DEFERRED=0
+
+if [ "$QUICK" = 0 ]; then
 
 # ── 1. Old command names inside config files ──────────────────
 # promptli-update / zyvun-getty / /opt/zyvun/... -> the zyvon names. Only
@@ -1031,6 +1111,7 @@ if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
 fi
 if [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ] && [ "$SYSTEMD_CHANGED" = 1 ]; then
     say "old commands stay until the next boot (systemd reload failed)"
+    DEFERRED=1
 else
     for f in /usr/local/bin/promptli* /usr/local/bin/zyvun* /usr/local/sbin/promptli* /usr/local/sbin/zyvun*; do
         [ -e "$f" ] || [ -L "$f" ] || continue
@@ -1039,6 +1120,7 @@ else
         else mv "$f" "$new" && say "$f renamed to $new"; fi
     done
 fi
+fi   # QUICK
 
 # ── 4. Hostname from the old live images ──────────────────────
 H=$(cat /etc/hostname 2>/dev/null)
@@ -1205,8 +1287,67 @@ if [ ! -e "$M/ssh-agent-1" ] && [ -f /usr/lib/systemd/user/ssh-agent.socket ]; t
     : > "$M/ssh-agent-1"
 fi
 
+# ── 13. Fast boot (zyvon-boot-tune) ───────────────────────────
+# Small initramfs, no GRUB menu or wait, the EFI partition mounted on use,
+# no boot-time jobs, one firmware entry "zyvon OS". After an update it runs
+# here; at boot its timer does it 30 s later, off the way to the login.
+if [ -x /usr/local/sbin/zyvon-boot-tune ] && [ -f /etc/systemd/system/zyvon-boot-tune.timer ]; then
+    if [ ! -e "$M/boot-tune-1" ]; then
+        mkdir -p /etc/systemd/system/timers.target.wants
+        ln -sf /etc/systemd/system/zyvon-boot-tune.timer /etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer
+        : > "$M/boot-tune-1"
+        SYSTEMD_CHANGED=1
+    fi
+    if [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ "$IN_CHROOT" = 0 ]; then
+        /usr/local/sbin/zyvon-boot-tune apply --if-needed
+    fi
+fi
+
+# ── 14. Memory: zram swap + earlyoom (once; after an update) ────
+# The settings ship in the update; the two small packages come from apt.
+if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/memory-1" ] && \
+   [ -f /etc/systemd/zram-generator.conf ]; then
+    NEED=""
+    for p in systemd-zram-generator earlyoom; do
+        dpkg -s "$p" >/dev/null 2>&1 || NEED="$NEED $p"
+    done
+    if [ -z "$NEED" ] || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            -o Dpkg::Options::=--force-confold $NEED >/dev/null 2>&1; then
+        : > "$M/memory-1"
+        systemctl daemon-reload 2>/dev/null
+        systemctl start dev-zram0.swap 2>/dev/null
+        systemctl enable --now earlyoom.service >/dev/null 2>&1
+        systemd-tmpfiles --create /etc/tmpfiles.d/zyvon-memory.conf 2>/dev/null
+        sysctl -q -w vm.page-cluster=0 2>/dev/null
+        [ -n "$NEED" ] && say "compressed swap in RAM (zram) and earlyoom are on"
+    else
+        say "zram/earlyoom not installed yet (no network?) - the next update tries again"
+    fi
+fi
+
+# ── 15. The console terminal: cage + foot (once; after an update) ──
+# zyvon-term ships in the update; foot, cage (with Mesa) and the fonts
+# come from apt. Editions 1, 3 and 4 (the Server edition stays plain).
+if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/term-1" ] && \
+   [ "$ED" != 2 ] && [ -f /etc/zyvon/foot.ini ]; then
+    NEED=""
+    for p in cage foot fonts-jetbrains-mono fonts-noto-color-emoji; do
+        dpkg -s "$p" >/dev/null 2>&1 || NEED="$NEED $p"
+    done
+    if [ -z "$NEED" ] || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            -o Dpkg::Options::=--force-confold $NEED >/dev/null 2>&1; then
+        : > "$M/term-1"
+        [ -n "$NEED" ] && say "the modern console terminal is installed (log in on a console; zyvon-term off turns it off)"
+    else
+        say "console terminal (cage + foot) not installed yet (no network?) - the next update tries again"
+    fi
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
+fi
+if [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ] && [ "$QUICK" = 0 ] && [ "$DEFERRED" = 0 ] && [ -n "$STAMP" ]; then
+    echo "$STAMP" > "$M/boot-stamp"
 fi
 exit 0
 X
@@ -1406,6 +1547,12 @@ if not set -q SSH_AUTH_SOCK; and set -q XDG_RUNTIME_DIR; and test -S $XDG_RUNTIM
     set -gx SSH_AUTH_SOCK $XDG_RUNTIME_DIR/openssh_agent
 end
 
+# Console login (tty1-tty12): the modern terminal (zyvon-term), foot full
+# screen. Ending it logs out; if it cannot start, the plain console stays.
+if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR; and test -x /usr/local/bin/zyvon-term
+    /usr/local/bin/zyvon-term auto; and exit
+end
+
 # zyvon autostart (logo, tips, keymap) in every new terminal: login shells
 # and top-level shells (a new terminal window), not in a shell started from
 # another shell. The scripts are POSIX sh; `sh script` is not interactive,
@@ -1448,6 +1595,15 @@ export PATH
 # shells), so ssh/git ask for a key's passphrase once per login.
 if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/openssh_agent" ]; then
     export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openssh_agent"
+fi
+
+# Console login (tty1-tty12): the modern terminal, foot full screen with a
+# real font, colours, emoji and scrollback (zyvon-term). Ending it logs
+# out. If it cannot start, this plain console simply carries on.
+# `zyvon-term off` keeps the plain console for you.
+if [ "$TERM" = linux ] && [ -n "${XDG_VTNR:-}" ] && shopt -q login_shell \
+   && [ -x /usr/local/bin/zyvon-term ]; then
+    /usr/local/bin/zyvon-term auto && exit
 fi
 
 # History: big, no duplicates, written after every command (shared
@@ -1695,26 +1851,274 @@ X
 mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/zyvon-mouse-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service"
 
-# ── zyvon-term: plain-console enhancer ────────────────
-# fbterm is NOT used anywhere: its keyboard input is broken on modern
-# kernels. zyvon-term switches the console to UTF-8 + a Unicode font.
+# ── zyvon-term: the modern terminal on the local console ──
+# A console login (tty1-tty12) starts foot full screen in cage: a real
+# font, true colour, emoji, mouse selection and scrollback. The plain
+# Linux console has had no scrollback since kernel 5.9 and draws only 512
+# glyphs. fbterm is NOT used anywhere: its keyboard input is broken on
+# modern kernels. foot is CPU-rendered (pixman), so no GPU driver can stop
+# it; anything that does fail leaves the plain console, once per boot.
 cat > "$INCLUDES/usr/local/bin/zyvon-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-term"
 #!/bin/sh
-# zyvon OS — console enhancer: UTF-8 mode + a Unicode-capable font on the
-# plain Linux console, so the logo and Unicode render properly. fbterm is
-# deliberately NOT used: its keyboard input is broken on modern kernels.
-if [ "$(id -u)" != 0 ]; then
-    exec sudo -E "$0" "$@"
-fi
-printf '\033%%G' > /dev/tty0 2>/dev/null || true
-if command -v setupcon >/dev/null 2>&1; then
-    setupcon --save 2>/dev/null || true
-else
-    setfont /usr/share/consolefonts/zyvon16.psf.gz 2>/dev/null || \
-    setfont /usr/share/consolefonts/Uni2-Terminus16.psf.gz 2>/dev/null || \
-    setfont /usr/share/consolefonts/Uni3-TerminusBold16.psf.gz 2>/dev/null || true
-fi
-echo "Console: UTF-8 mode, Unicode font active."
+# zyvon OS — the modern terminal on the local console.
+# At a console login (tty1-tty12) zyvon starts foot full screen: a real
+# font, true colour, emoji, mouse selection (Ctrl+Shift+C / V copy and
+# paste) and 10000 lines of scrollback (Shift+PageUp / PageDown or the
+# mouse wheel). Ctrl+Alt+F1..F6 still switch consoles; `exit` logs out.
+#
+#   zyvon-term                start it now (from the plain console)
+#   zyvon-term off | on       plain console / modern terminal at login (you)
+#   sudo zyvon-term off --all | on --all     the same for every user
+#   zyvon-term plain          (inside it) to the plain console, still logged in
+#   zyvon-term status         what the next console login does, and why
+#   zyvon-term utf8           plain console: UTF-8 + the zyvon font
+# Off for one boot: add zyvon.term=0 to the kernel command line.
+# Your own look: ~/.config/foot/foot.ini replaces /etc/zyvon/foot.ini.
+VERSION=2.0.0
+C="$HOME/.cache/zyvon"
+LOG="$C/zyvon-term.log"
+FAILED="$C/term-failed"
+U_OFF="$HOME/.config/zyvon/term-off"
+G_OFF=/etc/zyvon/term-off
+BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+WHY=
+
+# On a local text console that this login owns (not su/sudo inside one)?
+on_console() {
+    [ "${TERM:-}" = linux ] || { WHY="not on a local console (tty1-tty12)"; return 1; }
+    T=$(tty 2>/dev/null) || T=
+    case $T in
+        /dev/tty[1-9]|/dev/tty[1-9][0-9]) VT=${T#/dev/tty} ;;
+        *) WHY="not on a local console (tty1-tty12)"; return 1 ;;
+    esac
+    # logind's mark of this console's own login (su - / sudo -i drop it).
+    # Not tty ownership: logind gives the tty back to root when cage ends.
+    [ "${XDG_VTNR:-}" = "$VT" ] || { WHY="this console belongs to another login (su/sudo)"; return 1; }
+}
+
+usable() {
+    on_console || return 1
+    if ! command -v cage >/dev/null 2>&1 || ! command -v foot >/dev/null 2>&1; then
+        WHY="not installed (sudo apt install cage foot fonts-jetbrains-mono)"; return 1
+    fi
+    for d in /dev/dri/card*; do
+        [ -e "$d" ] && return 0
+    done
+    WHY="no graphics device (/dev/dri) — e.g. booted with nomodeset"; return 1
+}
+
+wanted() {
+    case " $(cat /proc/cmdline 2>/dev/null) " in
+        *" zyvon.term=0 "*) WHY="off for this boot (zyvon.term=0)"; return 1 ;;
+    esac
+    [ "${ZYVON_TERM:-}" = 0 ] && { WHY="off (ZYVON_TERM=0)"; return 1; }
+    [ -e "$G_OFF" ] && { WHY="off for every user (sudo zyvon-term on --all)"; return 1; }
+    [ -e "$U_OFF" ] && { WHY="off for you (zyvon-term on)"; return 1; }
+    if [ -n "$BOOT" ] && [ "$(cat "$FAILED" 2>/dev/null)" = "$BOOT" ]; then
+        WHY="it could not start earlier this boot ($LOG)"; return 1
+    fi
+    return 0
+}
+
+# Text size from the screen: about 50 lines whatever the resolution.
+pixelsize() {
+    h=
+    for s in /sys/class/drm/card*-*/status; do
+        [ "$(cat "$s" 2>/dev/null)" = connected ] || continue
+        m=$(head -n 1 "${s%/status}/modes" 2>/dev/null)
+        [ -n "$m" ] || continue
+        h=${m#*x}; h=${h%%[!0-9]*}
+        break
+    done
+    case $h in ''|*[!0-9]*) h=768 ;; esac
+    p=$((h / 60))
+    [ "$p" -lt 15 ] && p=15
+    echo "$p"
+}
+
+# Keyboard layout for Wayland (XKB) from the console setting: zyvon-kb's
+# choice, else /etc/default/keyboard. Console names → XKB (et → ee, ...).
+keyboard() {
+    XKBLAYOUT='' XKBVARIANT='' XKBOPTIONS='' XKBMODEL=''
+    [ -r /etc/default/keyboard ] && . /etc/default/keyboard
+    K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null)
+    [ -n "$K" ] && XKBLAYOUT=$K XKBVARIANT=
+    L=${XKBLAYOUT%%,*}
+    case $L in
+        et) L=ee ;;
+        uk) L=gb ;;
+        cf) L=ca ;;
+        sg|sf|fr_CH|de_CH) L=ch ;;
+        jp106) L=jp ;;
+        br-abnt2) L=br ;;
+        se-*|no-*|dk-*|fi-*|de-*|fr-*|es-*|it-*|pt-*|pl*|hu*|cz-*|sk-*|ru*|ua*|lv*|lt*) L=${L%%[-0-9]*} ;;
+    esac
+    [ -n "$L" ] && [ -e "/usr/share/X11/xkb/symbols/$L" ] || { L=us; XKBVARIANT=; }
+    export XKB_DEFAULT_LAYOUT="$L"
+    [ -n "$XKBVARIANT" ] && export XKB_DEFAULT_VARIANT="$XKBVARIANT"
+    [ -n "$XKBOPTIONS" ] && export XKB_DEFAULT_OPTIONS="$XKBOPTIONS"
+    [ -n "$XKBMODEL" ] && export XKB_DEFAULT_MODEL="$XKBMODEL"
+}
+
+# Run foot in cage on this console. Returns 0 when the user ended it
+# (exit / Ctrl+D: the login shell then logs out), 1 when it could not
+# start or `zyvon-term plain` asked for the plain console.
+run() {
+    mkdir -p "$C"
+    PLAIN="$C/term-plain-$VT"
+    rm -f "$PLAIN"
+    if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/foot/foot.ini" ]; then
+        set --
+    else
+        set -- -c /etc/zyvon/foot.ini -o "font=JetBrains Mono:pixelsize=$(pixelsize)"
+    fi
+    keyboard
+    read -r t0 _ < /proc/uptime
+    # -s: Ctrl+Alt+Fn switches consoles; -d: no window decorations;
+    # -m last: one screen. SHLVL is reset so the shell inside counts as a
+    # new terminal (it shows the logo and tips).
+    env -u SHLVL WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 ZYVON_TERM_VT="$VT" \
+        cage -s -d -m last -- foot "$@" > "$LOG" 2>&1
+    rc=$?
+    read -r t1 _ < /proc/uptime
+    # The console is the plain one again: clear what cage left.
+    printf '\033c'
+    if [ -e "$PLAIN" ]; then
+        rm -f "$PLAIN"
+        echo "Plain console. 'zyvon-term' starts the modern terminal again; 'exit' logs out."
+        return 1
+    fi
+    if [ "$rc" -ne 0 ] && [ "${t1%.*}" -lt $(( ${t0%.*} + 4 )) ]; then
+        [ -n "$BOOT" ] && echo "$BOOT" > "$FAILED"
+        echo "zyvon-term: the modern terminal could not start — staying on the plain console." >&2
+        echo "  Details: $LOG   Stop trying at login: zyvon-term off" >&2
+        return 1
+    fi
+    rm -f "$FAILED"
+    return 0
+}
+
+case "${1:-start}" in
+    auto)
+        # The login shells call this on a console login.
+        wanted && usable || exit 1
+        run
+        ;;
+    start)
+        if [ -n "${ZYVON_TERM_VT:-}" ]; then
+            echo "Already in the modern terminal ('zyvon-term plain' leaves it)."; exit 0
+        fi
+        usable || { echo "zyvon-term: $WHY" >&2; exit 1; }
+        run || exit 1
+        ;;
+    plain)
+        [ -n "${ZYVON_TERM_VT:-}" ] || { echo "zyvon-term plain: run it inside the modern terminal." >&2; exit 1; }
+        mkdir -p "$C" && : > "$C/term-plain-$ZYVON_TERM_VT"
+        # End our foot (an ancestor): cage ends with it and the login shell
+        # carries on in the plain console.
+        p=$$
+        while [ "${p:-1}" -gt 1 ]; do
+            if [ "$(cat "/proc/$p/comm" 2>/dev/null)" = foot ]; then
+                kill "$p"; exit 0
+            fi
+            p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)
+        done
+        echo "zyvon-term plain: foot not found" >&2; exit 1
+        ;;
+    on|off)
+        if [ "${2:-}" = --all ]; then
+            [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+            if [ "$1" = off ]; then : > "$G_OFF"; else rm -f "$G_OFF"; fi
+            echo "Modern console terminal at login: $1 for every user."
+        else
+            if [ "$1" = off ]; then mkdir -p "${U_OFF%/*}" && : > "$U_OFF"; else rm -f "$U_OFF" "$FAILED"; fi
+            echo "Modern console terminal at login: $1."
+            [ "$1" = on ] && [ -e "$G_OFF" ] && echo "(still off for everyone: sudo zyvon-term on --all)"
+        fi
+        ;;
+    status)
+        echo "zyvon-term $VERSION"
+        if wanted; then w=on; else w="off — $WHY"; fi
+        echo "At console login: $w"
+        if [ -n "${ZYVON_TERM_VT:-}" ]; then
+            echo "This terminal: the modern one (console $ZYVON_TERM_VT)"
+        elif usable; then
+            echo "This console: ready"
+        else
+            echo "This console: $WHY"
+        fi
+        ;;
+    utf8)
+        # Plain console: UTF-8 mode + the zyvon font (the old zyvon-term).
+        [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+        printf '\033%%G' > /dev/tty0 2>/dev/null || true
+        if command -v setupcon >/dev/null 2>&1; then
+            setupcon --save 2>/dev/null || true
+        else
+            setfont /usr/share/consolefonts/zyvon16.psf.gz 2>/dev/null || true
+        fi
+        echo "Console: UTF-8 mode, Unicode font active."
+        ;;
+    -v|--version) echo "zyvon-term $VERSION" ;;
+    -h|--help|help) sed -n '2,17s/^# \{0,1\}//p' "$0" ;;
+    *) echo "usage: zyvon-term [start|on|off [--all]|plain|status|utf8]" >&2; exit 2 ;;
+esac
+X
+
+# foot's look: zyvon colours (the logo's black, white and pink), JetBrains
+# Mono (size set from the screen by zyvon-term), big scrollback. Not
+# /etc/xdg/foot/foot.ini: that is foot's own conffile, and changing it
+# would make every foot update ask about it.
+mkdir -p "$INCLUDES/etc/zyvon"
+cat > "$INCLUDES/etc/zyvon/foot.ini" << 'X'
+# zyvon OS — foot on the console (started by zyvon-term). Copy it to
+# ~/.config/foot/foot.ini to make your own (that file then wins).
+[main]
+# xterm-256color: understood by every machine you ssh into.
+term=xterm-256color
+font=JetBrains Mono:size=12
+pad=8x6
+bold-text-in-bright=no
+
+[bell]
+urgent=no
+visual=no
+
+[scrollback]
+lines=10000
+indicator-position=relative
+
+[cursor]
+style=beam
+blink=yes
+beam-thickness=1.5
+
+[mouse]
+hide-when-typing=yes
+
+[colors]
+alpha=1.0
+background=1c1b19
+foreground=fbfaf7
+regular0=1c1b19
+regular1=e0565b
+regular2=8fc16a
+regular3=e5b25d
+regular4=5d9de5
+regular5=d70a53
+regular6=4fc1b8
+regular7=d9d6cf
+bright0=5c5954
+bright1=f2777b
+bright2=a8d98a
+bright3=f2cb85
+bright4=86b8f2
+bright5=f0457f
+bright6=79d8cf
+bright7=fbfaf7
+selection-foreground=fbfaf7
+selection-background=8a0736
+scrollback-indicator=1c1b19 d70a53
 X
 
 # ── zyvon-kb: switch console keymap AFTER login ────────
@@ -2051,7 +2455,7 @@ echo "  [*] Applying boot-speed + RAM tweaks..."
 for unit in systemd-networkd-wait-online.service \
             NetworkManager-wait-online.service \
             ModemManager.service \
-            man-db.timer fstrim.timer \
+            man-db.timer \
             cron.service \
             wpa_supplicant.service \
             e2scrub_all.timer e2scrub_reap.service \
@@ -2105,11 +2509,9 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
 apt-mark manual bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
-# The purge dropped polkit's enable symlink and trixie's polkit.service has
-# no [Install] section (it is D-Bus activated), so `systemctl enable` is a
-# no-op — create the wants symlink directly so it is running at boot.
-ln -sf /lib/systemd/system/polkit.service \
-       /etc/systemd/system/multi-user.target.wants/polkit.service
+# polkit is D-Bus activated (trixie's polkit.service has no [Install]):
+# dbus-broker starts it the first time something asks, so it is not
+# started at boot (zyvon-boot-tune removes an older wants link).
 
 # ── Console keymap/font data must survive autoremove ────────
 # `kbd` (the kernel keymap files in /usr/share/keymaps/i386) and console-setup
@@ -2410,6 +2812,13 @@ FB
     /usr/local/bin/zyvon-boot setup || echo "[!] zyvon-boot setup failed"
 fi
 
+# Boot-speed defaults that suit every machine and the live USB too: gpm
+# without its 1 s sleep, daily/weekly jobs 15 min after boot (never during
+# it), polkit on demand, no ifupdown with nothing to bring up, no per-login
+# Bluetooth media proxy, GRUB's boot check. The installed system gets the
+# rest (initramfs, fstab, firmware entry) from the installer.
+/usr/local/sbin/zyvon-boot-tune image || echo "[!] zyvon-boot-tune image failed"
+
 # Edition 2 (Server): sshd must be on out of the box (the installer also
 # offers --ssh, but a server image should be reachable immediately). The
 # host-key generator unit is enabled too — its name differs between Debian
@@ -2494,6 +2903,7 @@ UPDATE_SIZE=0
 # the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
+  etc/systemd/zram-generator.conf etc/systemd/system/earlyoom.service.d etc/tmpfiles.d/zyvon-memory.conf \
   etc/sudoers.d/zyvon-tty etc/profile.d/zyvon-ssh-agent.sh etc/ssh/ssh_config.d/zyvon.conf \
   etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
   usr/share/consolefonts/zyvon16.psf.gz \
@@ -2515,8 +2925,10 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   usr/share/makedeb/makedeb-rs \
   usr/local/sbin/zyvon-migrate etc/systemd/system/zyvon-migrate.service \
   etc/systemd/system/multi-user.target.wants/zyvon-migrate.service \
+  usr/local/sbin/zyvon-boot-tune etc/systemd/system/zyvon-boot-tune.service \
+  etc/systemd/system/zyvon-boot-tune.timer etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer \
   usr/share/zyvon usr/share/pixmaps/zyvon.svg usr/share/icons/hicolor/scalable/apps/zyvon.svg \
-  usr/local/bin/zyvon-fetch usr/local/bin/zyvon-tips usr/local/bin/zyvon-logo etc/zyvon/tips \
+  usr/local/bin/zyvon-fetch usr/local/bin/zyvon-tips usr/local/bin/zyvon-logo etc/zyvon/tips etc/zyvon/foot.ini \
   etc/fastfetch etc/xdg/fastfetch etc/skel \
   etc/lsb-release etc/issue.net etc/dpkg/origins/zyvon etc/dpkg/origins/default"
 # AUR integration files: shipped when present (the wrapper also recreates
@@ -2582,7 +2994,11 @@ UPDATE_PATHS="$UPDATE_PATHS etc/initramfs-tools/hooks/zz-grub-rebrand"
 if [ -d "$BUILD_DIR/chroot" ]; then
     echo "[*] Building update payload $UPDATE_NAME ..."
     # shellcheck disable=SC2086
-    tar --zstd -cf "$UPDATE_PATH" -C "$BUILD_DIR/chroot" $UPDATE_PATHS
+    # Never the image's initramfs: it is the live USB's (live-boot, every
+    # driver, 110 MB). The updater builds one for a new kernel, and
+    # zyvon-boot-tune keeps it small; an unpacked image initrd would
+    # replace the small one with the big one again.
+    tar --zstd -cf "$UPDATE_PATH" --exclude='boot/initrd.img-*' -C "$BUILD_DIR/chroot" $UPDATE_PATHS
     UPDATE_SHA=$(sha256sum "$UPDATE_PATH" | cut -d' ' -f1)
     UPDATE_SIZE=$(stat -c %s "$UPDATE_PATH")
     echo "[✓] Update payload: $(du -h "$UPDATE_PATH" | cut -f1)"
