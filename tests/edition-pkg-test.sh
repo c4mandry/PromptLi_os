@@ -139,6 +139,15 @@ esac
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 chk duxdm-ctrl-keys "duxdm --help | grep -q Ctrl+Q"
+echo ===NTOP
+# ntop is gone from Debian 13 and its AUR package needs Python 2: pkx says
+# so, installs the successor ntopng from the ntop Debian repo, and the AUR
+# frontend refuses the python2 build in seconds (it used to compile for minutes).
+pkx -Ss ntop >/tmp/s.log 2>&1; chk pkx-search-successor "head -1 /tmp/s.log | grep -q \"ntop → ntopng\""
+S0=$(date +%s); pacman -S --noconfirm ntop >/tmp/t.log 2>&1; S1=$(date +%s)
+chk aur-gone-runtime-fast "grep -q \"needs python2\" /tmp/t.log && [ \$((S1 - S0)) -lt 120 ]"
+chk pkx-gone-python2 "! pkx install python2 >/tmp/t.log 2>&1 && grep -q \"end of life\" /tmp/t.log"
+pkx install ntop >/tmp/t.log 2>&1; chk pkx-ntop-successor "dpkg -s ntopng && grep -q \"installing ntopng instead of ntop\" /tmp/t.log && grep -q apt-stable/trixie/ /etc/apt/sources.list.d/ntop-stable.list" || tail -5 /tmp/t.log
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===TERM
 # The console terminal: foot in cage on editions 1/3/4, plain on 2.
@@ -175,6 +184,9 @@ chk on-demand "[ ! -e /etc/systemd/system/multi-user.target.wants/polkit.service
 chk migrate-quick "grep -q boot-stamp /usr/local/sbin/zyvon-migrate && sh -n /usr/local/sbin/zyvon-migrate"
 # An installed system: what the installer runs in its chroot.
 printf "UUID=0000 / ext4 defaults,noatime 0 1\nUUID=1111 /boot/efi vfat umask=0077 0 1\nUUID=2222 none swap sw 0 0\n" > /etc/fstab
+# smartd enabled (as on a PC that installed smartmontools): it moves to
+# zyvon-later.target, started a minute after the boot.
+ln -sf /usr/lib/systemd/system/smartmontools.service /etc/systemd/system/multi-user.target.wants/smartmontools.service
 zyvon-boot-tune apply > /tmp/tune.log 2>&1; cat /tmp/tune.log
 K=$(ls /lib/modules | sort -V | tail -1)
 chk tune-initramfs-small "[ \$(stat -c %s /boot/initrd.img-\$K) -lt 45000000 ] && grep -qx MODULES=list /etc/initramfs-tools/conf.d/zyvon.conf"
@@ -187,6 +199,8 @@ chk tune-live-gone "! dpkg -s live-boot && ! dpkg -s live-tools"
 chk tune-fstab "grep -q x-systemd.automount /etc/fstab && grep -q sw,nofail /etc/fstab"
 chk tune-grub "grep -q \"loglevel=3\" /etc/default/grub && [ -f /var/lib/zyvon/boot-tune/tuned ]"
 chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small initramfs\""
+chk tune-defer "[ ! -e /etc/systemd/system/multi-user.target.wants/smartmontools.service ] && [ -L /etc/systemd/system/zyvon-later.target.wants/smartmontools.service ] && grep -qx OnBootSec=60s /etc/systemd/system/zyvon-later.timer && [ -L /etc/systemd/system/timers.target.wants/zyvon-later.timer ]"
+chk tune-version "zyvon-boot-tune --version | grep -q \" 1.1\""
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
 rc=${rc:-0}
