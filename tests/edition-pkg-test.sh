@@ -205,6 +205,13 @@ chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small
 chk tune-defer "[ ! -e /etc/systemd/system/multi-user.target.wants/smartmontools.service ] && [ -L /etc/systemd/system/zyvon-later.target.wants/smartmontools.service ] && grep -qx OnBootSec=60s /etc/systemd/system/zyvon-later.timer && [ -L /etc/systemd/system/timers.target.wants/zyvon-later.timer ]"
 chk pcspkr-one-driver "grep -qx \"blacklist snd_pcsp\" /etc/modprobe.d/zyvon-pcspkr.conf"
 chk tune-version "zyvon-boot-tune --version | grep -q \" 1.1\""
+echo ===MIGRATE-REFS
+# A unit written by the user that calls an old /usr/local/sbin/promptli-* script:
+# migrate renames both, and the unit calls the new name (it failed with 203/EXEC).
+printf "#!/bin/sh\ntrue\n" > /usr/local/sbin/promptli-demo.sh; chmod 755 /usr/local/sbin/promptli-demo.sh
+printf "[Service]\nExecStart=/usr/local/sbin/promptli-demo.sh\n" > /etc/systemd/system/promptli-demo.service
+zyvon-migrate > /tmp/mig.log 2>&1
+chk migrate-sbin-refs "grep -qx ExecStart=/usr/local/sbin/zyvon-demo.sh /etc/systemd/system/zyvon-demo.service && test -x /usr/local/sbin/zyvon-demo.sh && ! test -e /usr/local/sbin/promptli-demo.sh" || cat /tmp/mig.log
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
 rc=${rc:-0}

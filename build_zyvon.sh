@@ -1021,13 +1021,15 @@ if [ "$QUICK" = 0 ]; then
 
 # ── 1. Old command names inside config files ──────────────────
 # promptli-update / zyvun-getty / /opt/zyvun/... -> the zyvon names. Only
-# command names and the /etc, /opt, /usr/local/bin paths are rewritten —
-# never anything else (a home called /home/zyvun stays as it is).
+# command names and the /etc, /opt, /usr/local/bin and /usr/local/sbin paths
+# are rewritten — never anything else (a home called /home/zyvun stays as it
+# is). sbin too: step 3 renames /usr/local/sbin/promptli-* as well, and a
+# unit still calling the old name fails with 203/EXEC.
 CMDS='install|update|v|term|kb|fast|norm|getty|os-release-restore|console-font|mouse|boot|bootkey|recovery|setup|cursor|resolvconf'
-OLDRX="(promptli|zyvun)-($CMDS)\\b|/usr/local/bin/(promptli|zyvun)\\b|/(etc|opt)/(promptli|zyvun)\\b"
+OLDRX="(promptli|zyvun)-($CMDS)\\b|/usr/local/s?bin/(promptli|zyvun)\\b|/(etc|opt)/(promptli|zyvun)\\b"
 rewrite() {
     grep -qIE "$OLDRX" "$1" 2>/dev/null || return 0
-    sed -i -E "s#(promptli|zyvun)-($CMDS)\\b#zyvon-\\2#g; s#/usr/local/bin/(promptli|zyvun)\\b#/usr/local/bin/zyvon#g; s#/(etc|opt)/(promptli|zyvun)\\b#/\\1/zyvon#g" "$1"
+    sed -i -E "s#(promptli|zyvun)-($CMDS)\\b#zyvon-\\2#g; s#/usr/local/(s?bin)/(promptli|zyvun)\\b#/usr/local/\\1/zyvon#g; s#/(etc|opt)/(promptli|zyvun)\\b#/\\1/zyvon#g" "$1"
     say "old names replaced in $1"
     case "$1" in /etc/systemd/*|/usr/lib/systemd/*|/lib/systemd/*) SYSTEMD_CHANGED=1 ;; esac
 }
