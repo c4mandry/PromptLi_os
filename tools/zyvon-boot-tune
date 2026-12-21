@@ -1,0 +1,716 @@
+#!/bin/sh
+# zyvon-boot-tune — make an installed zyvon OS boot fast, and keep the
+# firmware boot menu down to one "zyvon OS" entry.
+#
+#   zyvon-boot-tune apply              tune this system now (safe to run again)
+#   zyvon-boot-tune apply --if-needed  only what this version has not done yet
+#                                      (the boot timer and zyvon-migrate use it)
+#   zyvon-boot-tune status             what is tuned, what boots, how long it took
+#   zyvon-boot-tune efi                tidy the firmware boot entries only
+#   zyvon-boot-tune initramfs          rebuild the small initramfs now
+#   zyvon-boot-tune menu-next          show the GRUB menu on the next boot only
+#
+# What `apply` changes, each only when needed:
+#   initramfs  only the drivers that find a disk on any PC (no GPU or WiFi
+#              firmware): about 30 MB instead of 110 MB, so GRUB loads it
+#              in a moment. This PC's own disk drivers are always in it.
+#              The live-boot packages (only the live USB needs them) go.
+#   GRUB       no menu and no wait. Hold Shift or press Esc while it starts
+#              to get the menu; after a boot that did not come up it shows
+#              by itself for 10 s.
+#   fstab      the EFI partition is mounted when something uses it, not
+#              during boot; a missing swap partition never stops the boot.
+#   services   the console mouse starts without its 1 s sleep; daily and
+#              weekly jobs (apt, TRIM, logrotate) run 15 min after boot,
+#              never in the middle of it; nothing starts that this system
+#              does not use (ifupdown with no interfaces, polkit before
+#              anyone asks, a Bluetooth media proxy per login).
+#   EFI        one firmware entry "zyvon OS". The "debian" copy, and the
+#              "UEFI OS" / disk-name entries the firmware makes for the
+#              fallback loader, go once "zyvon OS" has booted this PC.
+#
+# /etc/zyvon/boot.conf:
+#   FAST_BOOT=0       leave the system as it is (apply does nothing)
+#   EFI_TIDY=0        never touch the firmware boot entries
+#   EFI_FALLBACK=keep keep \EFI\BOOT\BOOTX64.EFI (a PC whose firmware forgets
+#                     its boot entries, e.g. after a BIOS update, then still
+#                     finds zyvon; the firmware lists it as "UEFI OS")
+#
+# POSIX sh. Never runs on the live USB, and never writes firmware
+# variables from a chroot (that would change the BUILD machine).
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+VERSION=1.0.0
+# Bump TUNE when `apply` gains a step that machines tuned before need.
+TUNE=1
+CONF=/etc/zyvon/boot.conf
+STATE=/var/lib/zyvon/boot-tune
+ESP=/boot/efi
+LABEL='zyvon OS'
+LABEL_GRUB='zyvon OS (GRUB)'
+LIVE_PKGS='live-boot live-boot-initramfs-tools live-tools live-boot-doc'
+LATER_TIMERS='apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer logrotate.timer fstrim.timer man-db.timer'
+
+QUIET=0
+IMAGE=0
+log() { [ "$QUIET" = 1 ] || printf 'zyvon-boot-tune: %s\n' "$*"; }
+warn() { printf 'zyvon-boot-tune: %s\n' "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+conf() {
+    _v=$(sed -n "s/^$1=[\"']\{0,1\}\([A-Za-z0-9_-]*\).*/\1/p" "$CONF" 2>/dev/null | tail -1)
+    printf '%s' "${_v:-$2}"
+}
+off() { case "$(conf "$1" "$2")" in 0|no|false|off|keep) return 0 ;; esac; return 1; }
+
+in_chroot() {
+    [ "$(stat -c %d:%i / 2>/dev/null)" != "$(stat -c %d:%i /proc/1/root/. 2>/dev/null)" ]
+}
+
+# The live USB (and the image being built) must keep live-boot and its
+# big initramfs. An installed system has / in its fstab; the live image
+# has an empty fstab.
+is_installed() {
+    [ -d /run/live/medium ] && ! in_chroot && return 1
+    awk '$1 !~ /^#/ && $2 == "/" && $3 != "overlay" { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null
+}
+
+is_edition4() { grep -qx 'VARIANT_ID=edition-4' /etc/os-release 2>/dev/null; }
+
+# Edition 4 boots the kernel straight from the firmware (zyvon-boot); its
+# entry is "zyvon OS", so the GRUB one is "zyvon OS (GRUB)" there.
+direct_boot() {
+    case "$(conf DIRECT_BOOT '')" in
+        1|yes|true) return 0 ;;
+        0|no|false) return 1 ;;
+    esac
+    is_edition4
+}
+
+# Write $2 from stdin when it differs; mode $1. Returns 0 when it changed.
+put() {
+    _t=$(mktemp "${2}.zbt.XXXXXX" 2>/dev/null) || { mkdir -p "$(dirname "$2")" && _t=$(mktemp "${2}.zbt.XXXXXX"); } || return 1
+    cat > "$_t"
+    if cmp -s "$_t" "$2" 2>/dev/null; then rm -f "$_t"; return 1; fi
+    chmod "$1" "$_t" && mv -f "$_t" "$2"
+}
+
+installed_pkg() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
+
+# ── initramfs ──────────────────────────────────────────────────────
+initramfs_conf() {
+    cat << 'EOF'
+# zyvon OS (zyvon-boot-tune): a small initramfs. Debian's default (MODULES=most)
+# packs every GPU, WiFi and network driver with its firmware (110 MB) that
+# GRUB has to read before Linux even starts. MODULES=list plus the zyvon hook
+# (hooks/zz-zyvon-portable) keeps what finds a disk on any PC: the system
+# still boots after moving the disk to another machine.
+# MODULES=most here (or FAST_BOOT=0 in /etc/zyvon/boot.conf) undoes it.
+MODULES=list
+COMPRESS=zstd
+EOF
+}
+
+initramfs_hook() {
+    cat << 'EOF'
+#!/bin/sh
+# zyvon OS (zyvon-boot-tune): drivers for every kind of disk controller,
+# USB and keyboard, but no GPU/WiFi/network drivers or their firmware.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+
+grep -q '^MODULES=list' /etc/initramfs-tools/conf.d/zyvon.conf 2>/dev/null || exit 0
+
+auto_add_modules base ide scsi block ata firewire mmc usb_storage
+
+# This PC's own boot disk drivers, whatever they are (zyvon-boot-tune
+# reads them from sysfs).
+if [ -r /etc/zyvon/initramfs-modules ]; then
+    for m in $(sed 's/#.*//' /etc/zyvon/initramfs-modules); do
+        manual_add_modules "$m"
+    done
+fi
+
+# Copy what the groups above queued now, so the trimming below sees it.
+apply_add_modules || exit $?
+
+# SAN/FC and iSCSI-offload adapters (booting from a storage network) bring
+# 6 MB of firmware. A zyvon root is never there.
+MD="${DESTDIR}/lib/modules/${version}/"
+FW="${DESTDIR}/lib/firmware"
+for m in cxgb3i cxgb4i libcxgbi csiostor bnx2i bnx2fc qedi qedf qla2xxx qla4xxx \
+         lpfc bfa fnic snic be2iscsi fcoe libfcoe libfc cxgb4 cxgb3 libcxgb qed cnic; do
+    for f in $(find "$MD" -name "${m}.ko*" 2>/dev/null); do
+        for fw in $(modinfo -F firmware "$f" 2>/dev/null); do
+            rm -f "$FW/$fw" "$FW/$fw".*
+        done
+        rm -f "$f"
+    done
+done
+rm -rf "$FW/cxgb4" "$FW/qed"
+
+# udev's hardware database (12 MB) only names devices; the real system
+# loads it right after the initramfs.
+rm -f "${DESTDIR}/usr/lib/udev/hwdb.bin" "${DESTDIR}/etc/udev/hwdb.bin"
+exit 0
+EOF
+}
+
+# The drivers between the root filesystem and the PCI bus, from sysfs:
+# nvme, ahci, vmd, virtio_blk, usb-storage, a RAID card … whatever this PC
+# really uses, so the small initramfs can never miss its own disk.
+root_drivers() {
+    _src=$(findmnt -no SOURCE / 2>/dev/null | head -1)
+    case "$_src" in /dev/*) ;; *) return 0 ;; esac
+    for _n in $(lsblk -nsro NAME "$_src" 2>/dev/null); do
+        _d=$(readlink -f "/sys/class/block/$_n/device" 2>/dev/null) || continue
+        while [ -n "$_d" ] && [ "$_d" != / ] && [ "$_d" != /sys ] && [ "$_d" != /sys/devices ]; do
+            if [ -L "$_d/driver/module" ]; then
+                _m=$(basename "$(readlink -f "$_d/driver/module")")
+                [ -e "/sys/module/$_m/initstate" ] && echo "$_m"    # loadable, not built in
+            fi
+            _d=${_d%/*}
+        done
+    done | sort -u
+}
+
+tune_initramfs() {
+    command -v update-initramfs >/dev/null 2>&1 || return 0
+    _c=0
+    mkdir -p /etc/initramfs-tools/conf.d /etc/initramfs-tools/hooks /etc/zyvon
+    initramfs_conf | put 644 /etc/initramfs-tools/conf.d/zyvon.conf && _c=1
+    initramfs_hook | put 755 /etc/initramfs-tools/hooks/zz-zyvon-portable && _c=1
+    _mods=$(root_drivers)
+    if [ -n "$_mods" ]; then
+        { echo "# zyvon-boot-tune: drivers of this PC's boot disk (always in the initramfs)"
+          printf '%s\n' $_mods; } | put 644 /etc/zyvon/initramfs-modules && _c=1
+    fi
+    # live-build leaves CRYPTSETUP=yes: dm-crypt and every cipher in each
+    # initramfs, and a cryptsetup probe at every boot. Only for encrypted disks.
+    if [ -f /etc/initramfs-tools/conf.d/cryptsetup ] && \
+       ! grep -qvE '^[[:space:]]*(#|$)' /etc/crypttab 2>/dev/null; then
+        rm -f /etc/initramfs-tools/conf.d/cryptsetup && _c=1
+    fi
+    if purge_live; then _c=1; elif [ "$PURGE_FAILED" = 1 ]; then RETRY=1; fi
+    [ "$_c" = 1 ] || [ "${1:-}" = force ] || return 0
+    log "building the small initramfs (a few seconds per kernel)…"
+    if update-initramfs -u -k all >"$STATE/initramfs.log" 2>&1; then
+        for _i in /boot/initrd.img-*; do
+            [ -f "$_i" ] && log "  $(basename "$_i"): $(du -m "$_i" | cut -f1) MB"
+        done
+    else
+        warn "update-initramfs failed (see $STATE/initramfs.log); the old initramfs stays"
+        tail -n 5 "$STATE/initramfs.log" >&2
+        return 1
+    fi
+}
+
+# live-boot belongs to the live USB. On an installed system it only makes
+# the initramfs bigger and adds a live-media check to every boot.
+PURGE_FAILED=0
+purge_live() {
+    _have=""
+    for _p in $LIVE_PKGS; do installed_pkg "$_p" && _have="$_have $_p"; done
+    [ -n "$_have" ] || return 1
+    # Only those packages, or nothing: never let apt take anything else along.
+    _sim=$(LC_ALL=C apt-get -s purge $_have 2>/dev/null | sed -n 's/^Purg \([^ ]*\).*/\1/p')
+    for _p in $_sim; do
+        case " $LIVE_PKGS " in *" ${_p%%:*} "*) ;; *)
+            warn "not removing live-boot: apt would also remove $_p"; return 1 ;;
+        esac
+    done
+    if DEBIAN_FRONTEND=noninteractive apt-get purge -y -q $_have >"$STATE/purge.log" 2>&1; then
+        log "removed the live-USB packages:$_have"
+        return 0
+    fi
+    warn "could not remove$_have now (see $STATE/purge.log); trying again after the next boot"
+    PURGE_FAILED=1
+    return 1
+}
+
+# ── GRUB ───────────────────────────────────────────────────────────
+# set_kv FILE KEY VALUE: KEY="VALUE" in a shell-style config file.
+set_kv() {
+    case "$3" in *" "*|"") _line="$2=\"$3\"" ;; *) _line="$2=$3" ;; esac
+    if grep -q "^$2=" "$1"; then
+        _cur=$(sed -n "s/^$2=//p" "$1" | tail -1)
+        { [ "$_cur" = "\"$3\"" ] || [ "$_cur" = "$3" ] || [ "$_cur" = "'$3'" ]; } && return 0
+        sed -i "s|^$2=.*|$_line|" "$1"
+    else
+        printf '%s\n' "$_line" >> "$1"
+    fi
+}
+get_kv() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1 | sed "s/^[\"']//; s/[\"']\$//"; }
+del_kv() { grep -q "^$2=" "$1" && sed -i "/^$2=/d" "$1"; return 0; }
+
+# A real serial port at ttyS0 (servers, VMs)? "uart:unknown" = no chip there.
+has_uart0() {
+    [ -r /proc/tty/driver/serial ] || return 0   # cannot tell: keep it
+    awk '$1 == "0:" { if ($2 != "uart:unknown") f = 1 } END { exit !f }' /proc/tty/driver/serial
+}
+
+bootcheck_snippet() {
+    cat << 'EOF'
+#!/bin/sh
+# zyvon OS (zyvon-boot-tune): the menu stays hidden, unless the last boot
+# never came up. GRUB notes each boot here; grub-common.service clears the
+# note once the system is up. A boot that hung or crashed shows the menu
+# for GRUB_RECORDFAIL_TIMEOUT seconds next time (pick another kernel).
+# Only where GRUB can write (plain ext2/3/4 or FAT, no LVM/RAID/LUKS).
+set -e
+if [ -z "${ZYVON_GRUB_CHECK:-}" ]; then     # (tests print it without probing)
+    fs=$(grub-probe --target=fs /boot/grub 2>/dev/null || true)
+    abstraction=$(grub-probe --target=abstraction /boot/grub 2>/dev/null || true)
+    case "$fs" in ext2|fat) ;; *) exit 0 ;; esac
+    [ -z "$abstraction" ] || exit 0
+fi
+cat << 'G'
+if [ -n "${have_grubenv}" ]; then
+  if [ -z "${boot_once}" ]; then
+    set recordfail=1
+    save_env recordfail
+  fi
+fi
+G
+EOF
+}
+
+menu_snippet() {
+    cat << 'EOF'
+#!/bin/sh
+# zyvon OS: `zyvon-boot-tune menu-next` shows the GRUB menu once on the next boot.
+cat <<'G'
+if [ "${zyvon_menu}" = "1" ]; then
+  set zyvon_menu=0
+  save_env zyvon_menu
+  set timeout_style=menu
+  set timeout=30
+fi
+G
+EOF
+}
+
+tune_grub() {
+    _f=/etc/default/grub
+    [ -f "$_f" ] || return 0
+    _before=$(cksum < "$_f")
+    set_kv "$_f" GRUB_TIMEOUT 0
+    set_kv "$_f" GRUB_RECORDFAIL_TIMEOUT 10
+    # quiet + loglevel=3: only real errors on the screen (and on a serial
+    # console, where every line costs time at 115200 baud).
+    case " $(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT) " in
+        "  "|" quiet ") set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "quiet loglevel=3" ;;
+    esac
+    # The installer used to add a serial console on every PC. With no
+    # serial chip it does nothing useful; take it out.
+    if [ "$IMAGE" = 0 ] && ! has_uart0; then
+        _cl=$(get_kv "$_f" GRUB_CMDLINE_LINUX)
+        _new=$(printf ' %s ' "$_cl" | sed -E 's/ console=ttyS0[^ ]*/ /g; s/  +/ /g')
+        # console=tty0 alone is the default; with another console= it stays.
+        [ "$(printf '%s' "$_new" | grep -o 'console=' | wc -l)" = 1 ] && \
+            _new=$(printf '%s' "$_new" | sed -E 's/ console=tty0 / /')
+        _new=$(printf '%s' "$_new" | sed -E 's/^ +//; s/ +$//')
+        [ "$_new" != "$_cl" ] && set_kv "$_f" GRUB_CMDLINE_LINUX "$_new"
+        case "$(get_kv "$_f" GRUB_TERMINAL)" in
+            *serial*) set_kv "$_f" GRUB_TERMINAL console; del_kv "$_f" GRUB_SERIAL_COMMAND ;;
+        esac
+    fi
+    # Hidden: Esc or Shift while GRUB starts shows the menu. With a serial
+    # terminal GRUB's hidden wait polls the port for 3 s, so there the menu
+    # style with no wait is used (same speed; `menu-next` and a failed boot
+    # still show the menu).
+    case "$(get_kv "$_f" GRUB_TERMINAL)" in
+        *serial*) set_kv "$_f" GRUB_TIMEOUT_STYLE menu ;;
+        *) set_kv "$_f" GRUB_TIMEOUT_STYLE hidden ;;
+    esac
+    _snip=0
+    bootcheck_snippet | put 755 /etc/grub.d/02_zyvon_bootcheck && _snip=1
+    menu_snippet | put 755 /etc/grub.d/01_zyvon && _snip=1
+    # GRUB updates must not add their own "zyvon" firmware entry next to
+    # "zyvon OS", or put \EFI\BOOT back (zyvon-boot-tune efi keeps both right).
+    if command -v debconf-set-selections >/dev/null 2>&1 && installed_pkg grub-efi-amd64; then
+        printf '%s\n' 'grub-efi-amd64 grub2/update_nvram boolean false' \
+                      'grub-efi-amd64 grub2/force_efi_extra_removable boolean false' \
+            | debconf-set-selections 2>/dev/null || true
+    fi
+    if [ "$_before" != "$(cksum < "$_f")" ] || [ "$_snip" = 1 ] || [ -e "$STATE/grub-pending" ]; then
+        if [ "$IMAGE" = 0 ] && [ -f /boot/grub/grub.cfg ] && command -v update-grub >/dev/null 2>&1; then
+            if ! update-grub >"$STATE/grub.log" 2>&1; then
+                : > "$STATE/grub-pending"     # try again on the next run
+                warn "update-grub failed (see $STATE/grub.log); the old GRUB menu stays"
+                return 1
+            fi
+            rm -f "$STATE/grub-pending"
+        fi
+        log "GRUB: no menu, no wait (hold Shift or press Esc for the menu)"
+    fi
+    return 0
+}
+
+# ── fstab ──────────────────────────────────────────────────────────
+tune_fstab() {
+    _f=/etc/fstab
+    [ -f "$_f" ] || return 0
+    _new=$(awk '
+        BEGIN { OFS = "\t" }
+        $1 ~ /^#/ || NF < 4 { print; next }
+        # The EFI partition: mounted on first use (GRUB/kernel updates),
+        # unmounted after a minute idle: no fsck + mount during boot.
+        $2 == "/boot/efi" && $3 == "vfat" && $4 !~ /x-systemd\.automount/ {
+            $4 = $4 ",noauto,x-systemd.automount,x-systemd.idle-timeout=60"
+            if ($6 == "1") $6 = "2"
+            print; next
+        }
+        # A missing swap partition must not hold the boot for 90 s.
+        $3 == "swap" && $4 !~ /(^|,)nofail(,|$)/ { $4 = $4 ",nofail"; print; next }
+        { print }' "$_f") || return 0
+    if [ "$_new" != "$(cat "$_f")" ]; then
+        cp -p "$_f" "$STATE/fstab.before" 2>/dev/null
+        printf '%s\n' "$_new" | put 644 "$_f"
+        log "fstab: EFI partition mounted on use, swap never blocks the boot"
+        RELOAD=1
+    fi
+}
+
+# ── services ───────────────────────────────────────────────────────
+gpm_start() {
+    cat << 'EOF'
+#!/bin/sh
+# zyvon OS: Debian's gpm-systemd-wrapper.sh without its trailing `sleep 1`
+# (systemd finds gpm's PID itself). Same /etc/gpm.conf settings.
+device=; type=; responsiveness=; sample_rate=; repeat_type=; append=; device2=; type2=
+[ -f /etc/gpm.conf ] && . /etc/gpm.conf
+set --
+[ -n "$device" ] && set -- "$@" -m "$device"
+[ -n "$type" ] && set -- "$@" -t "$type"
+[ -n "$responsiveness" ] && set -- "$@" -r "$responsiveness"
+[ -n "$sample_rate" ] && set -- "$@" -s "$sample_rate"
+[ -n "$repeat_type" ] && [ "$repeat_type" != none ] && set -- "$@" "-R$repeat_type"
+[ -n "$device2" ] && [ -n "$type2" ] && set -- "$@" -M -m "$device2" -t "$type2"
+# shellcheck disable=SC2086
+exec /usr/sbin/gpm "$@" $append
+EOF
+}
+
+tune_services() {
+    _sd=/etc/systemd/system
+    # Console mouse: no 1 s sleep on the way to the login prompt.
+    if [ -x /usr/sbin/gpm ] && [ -f /usr/lib/systemd/system/gpm.service ]; then
+        gpm_start | put 755 /usr/local/lib/zyvon/gpm-start
+        printf '%s\n' '[Service]' \
+            '# zyvon: without the wrapper'"'"'s `sleep 1` (it only waited for the PID file)' \
+            'PIDFile=' 'ExecStart=' 'ExecStart=/usr/local/lib/zyvon/gpm-start' \
+            | put 644 "$_sd/gpm.service.d/zyvon-fast.conf" && { RELOAD=1; log "gpm: no 1 s sleep at boot"; }
+    fi
+    # Daily/weekly jobs never catch up during the boot (fstrim took 7 s of
+    # disk time there): they run 15 min after it, and on their schedule.
+    for _t in $LATER_TIMERS; do
+        [ -f "/usr/lib/systemd/system/$_t" ] || [ -f "/lib/systemd/system/$_t" ] || continue
+        printf '%s\n' '[Timer]' \
+            '# zyvon: never run a missed job during the boot; 15 min after it instead' \
+            'Persistent=false' 'OnBootSec=15min' \
+            | put 644 "$_sd/$_t.d/zyvon-later.conf" && RELOAD=1
+    done
+    # SSDs need TRIM now and then; older zyvon releases masked it.
+    if [ "$(readlink "$_sd/fstrim.timer" 2>/dev/null)" = /dev/null ] && [ -f /usr/lib/systemd/system/fstrim.timer ]; then
+        rm -f "$_sd/fstrim.timer"
+        mkdir -p "$_sd/timers.target.wants"
+        ln -sf /usr/lib/systemd/system/fstrim.timer "$_sd/timers.target.wants/fstrim.timer"
+        RELOAD=1; log "weekly SSD TRIM back on (not at boot)"
+    fi
+    # polkit is started by D-Bus the moment something asks; it need not sit
+    # in memory from boot on.
+    if [ -L "$_sd/multi-user.target.wants/polkit.service" ] && \
+       [ -f /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service ]; then
+        rm -f "$_sd/multi-user.target.wants/polkit.service"
+        RELOAD=1; log "polkit: started when needed"
+    fi
+    # bluez's mpris-proxy ran in every login session (TTY and SSH too).
+    if [ -L /etc/systemd/user/default.target.wants/mpris-proxy.service ]; then
+        rm -f /etc/systemd/user/default.target.wants/mpris-proxy.service
+        log "mpris-proxy: off"
+    fi
+    # ifupdown with nothing to bring up (zyvon uses systemd-networkd or
+    # NetworkManager): skip it.
+    if [ -L "$_sd/multi-user.target.wants/networking.service" ] && ! ifupdown_used; then
+        rm -f "$_sd/multi-user.target.wants/networking.service" \
+              "$_sd/network-online.target.wants/networking.service"
+        RELOAD=1; log "ifupdown (networking.service): off, no interfaces configured there"
+    fi
+    return 0
+}
+
+# Any interface other than lo in /etc/network/interfaces(.d)?
+ifupdown_used() {
+    cat /etc/network/interfaces /etc/network/interfaces.d/* 2>/dev/null | awk '
+        $1 == "iface" && $2 != "lo" { f = 1 }
+        $1 == "auto" || $1 ~ /^allow-/ { for (i = 2; i <= NF; i++) if ($i != "lo") f = 1 }
+        END { exit !f }'
+}
+
+# ── EFI boot entries ───────────────────────────────────────────────
+# efibootmgr -v lines: "Boot0003* label<TAB>HD(1,GPT,<partuuid>,...)/File(\EFI\x\y.efi)"
+entries() {
+    efibootmgr -v 2>/dev/null | awk '
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
+            n = substr($0, 5, 4); rest = substr($0, 9); sub(/^\*?[ ]/, "", rest)
+            label = rest; dp = ""
+            t = index(rest, "\t")
+            if (t) { label = substr(rest, 1, t - 1); dp = substr(rest, t + 1) }
+            else if (match(rest, /[ ]+(HD|PciRoot|VenHw|VenMsg|VenMedia|File|Pci|BBS|FvFile)\(/)) {
+                label = substr(rest, 1, RSTART - 1); dp = substr(rest, RSTART)
+                sub(/^[ ]+/, "", dp)
+            }
+            puuid = ""; file = ""
+            if (match(dp, /HD\([^)]*\)/)) {
+                split(substr(dp, RSTART + 3, RLENGTH - 4), h, ",")
+                puuid = tolower(h[3])
+            }
+            if (match(dp, /(^|\/)File\([^)]*\)/)) {
+                f = substr(dp, RSTART, RLENGTH); sub(/^\/?File\(/, "", f); sub(/\)$/, "", f)
+                file = tolower(f)
+            }
+            printf "%s\t%s\t%s\t%s\n", n, label, puuid, file
+        }'
+}
+
+boot_order() { efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p'; }
+boot_current() { efibootmgr 2>/dev/null | sed -n 's/^BootCurrent: //p'; }
+
+# shim's fallback (fbx64.efi) names the entry it re-creates from this file.
+write_csv() {
+    [ -f "$1/shimx64.efi" ] && command -v iconv >/dev/null 2>&1 || return 0
+    printf 'shimx64.efi,%s,,This is the boot entry for zyvon OS\n' "$LABEL" \
+        | iconv -f UTF-8 -t UTF-16 | put 644 "$1/BOOTX64.CSV" || true
+}
+
+# cmd_efi [ROOT]: ROOT is the freshly installed system (installer, run from
+# the live USB where efivarfs is mounted); empty = this system.
+cmd_efi() {
+    _root=${1:-}
+    [ -d /sys/firmware/efi ] || { log "BIOS boot: no firmware entries to tidy"; return 0; }
+    if [ -z "$_root" ]; then
+        in_chroot && { log "in a chroot: firmware entries left alone"; return 0; }
+        off EFI_TIDY 1 && { log "EFI_TIDY=0: firmware entries left alone"; return 0; }
+    fi
+    command -v efibootmgr >/dev/null 2>&1 || { log "efibootmgr missing"; return 0; }
+    _esp="$_root$ESP"
+    ls "$_esp/EFI" >/dev/null 2>&1 || { log "no EFI partition at $_esp"; return 0; }   # also mounts it (automount)
+    _src=$(findmnt -rno SOURCE -t vfat --target "$_esp" 2>/dev/null | tail -1)
+    [ -n "$_src" ] || { log "EFI partition not mounted"; return 0; }
+    _puuid=$(lsblk -no PARTUUID "$_src" 2>/dev/null | tr 'A-F' 'a-f')
+    _disk=$(lsblk -no PKNAME "$_src" 2>/dev/null | head -1)
+    _part=$(cat "/sys/class/block/$(basename "$(readlink -f "$_src")")/partition" 2>/dev/null)
+    [ -n "$_puuid" ] && [ -n "$_disk" ] && [ -n "$_part" ] || { log "cannot locate the EFI partition ($_src)"; return 0; }
+    _dir="$_esp/EFI/zyvon"
+    if [ -f "$_dir/shimx64.efi" ]; then _loader='\efi\zyvon\shimx64.efi'; _lfile=shimx64.efi
+    elif [ -f "$_dir/grubx64.efi" ]; then _loader='\efi\zyvon\grubx64.efi'; _lfile=grubx64.efi
+    else log "no zyvon loader in $_dir"; return 0; fi
+    _label=$LABEL
+    if [ -n "$_root" ]; then
+        grep -qx 'VARIANT_ID=edition-4' "$_root/etc/os-release" 2>/dev/null && _label=$LABEL_GRUB
+    else
+        direct_boot && _label=$LABEL_GRUB
+    fi
+    write_csv "$_dir"
+
+    _ents=$(entries)
+    _keep=""; _drop=""; _fallback=""; _stale=""
+    _present=$(lsblk -rno PARTUUID 2>/dev/null | tr 'A-F' 'a-f')
+    _tab=$(printf '\t')
+    while IFS="$_tab" read -r _n _l _pu _file; do
+        [ -n "$_n" ] || continue
+        case "$_file" in
+            '\efi\zyvon\shimx64.efi'|'\efi\zyvon\grubx64.efi')
+                if [ "$_pu" = "$_puuid" ]; then
+                    if [ -z "$_keep" ] && [ "$_l" = "$_label" ] && [ "$_file" = "$_loader" ]; then _keep=$_n
+                    else _drop="$_drop $_n"; fi
+                elif [ -n "$_root" ] && [ -n "$_pu" ] && ! printf '%s\n' "$_present" | grep -qx "$_pu"; then
+                    _stale="$_stale $_n"    # an earlier install on a partition that is gone
+                fi ;;
+            '\efi\boot\bootx64.efi')
+                [ "$_pu" = "$_puuid" ] && _fallback="$_fallback $_n" ;;
+        esac
+    done << EOF
+$_ents
+EOF
+
+    _order=$(boot_order)
+    _changed=0
+    if [ -z "$_keep" ]; then
+        _loader_bs=$(printf '%s' "$_loader" | sed 's/\\efi\\zyvon\\/\\EFI\\zyvon\\/')
+        if efibootmgr -q -c -d "/dev/$_disk" -p "$_part" -L "$_label" -l "$_loader_bs" >/dev/null 2>&1; then
+            _keep=$(entries | awk -F'\t' -v l="$_label" -v p="$_puuid" -v f="$_loader" '$2 == l && $3 == p && $4 == f { print $1; exit }')
+            log "firmware entry \"$_label\" created${_keep:+ (Boot$_keep)}"
+            _changed=1
+        else
+            warn "efibootmgr could not create the \"$_label\" entry"
+        fi
+    fi
+    [ -n "$_keep" ] || return 0
+    for _n in $_drop $_stale; do
+        efibootmgr -q -b "$_n" -B >/dev/null 2>&1 && { log "removed duplicate firmware entry Boot$_n"; _changed=1; }
+    done
+
+    # The fallback loader (\EFI\BOOT\BOOTX64.EFI) is what the firmware lists
+    # as "UEFI OS" or by the disk's name. Once "zyvon OS" has booted this PC,
+    # it is not needed: remove it (only if it is ours, never Windows') and
+    # its entries.
+    if [ -z "$_root" ] && [ "$(boot_current)" = "$_keep" ] && ! off EFI_FALLBACK 1; then
+        _b="$_esp/EFI/BOOT"
+        [ -d "$_b" ] || _b=$(find "$_esp/EFI" -maxdepth 1 -iname boot -type d 2>/dev/null | head -1)
+        _bx=$(find "${_b:-/nonexistent}" -maxdepth 1 -iname bootx64.efi 2>/dev/null | head -1)
+        if [ -n "$_bx" ] && { cmp -s "$_bx" "$_dir/$_lfile" || cmp -s "$_bx" "$_dir/grubx64.efi"; }; then
+            for _x in "$_b"/*; do
+                [ -f "$_x" ] || continue
+                _nm=$(basename "$_x" | tr 'A-Z' 'a-z')
+                case "$_nm" in
+                    bootx64.efi) rm -f "$_x" ;;
+                    grub.cfg) grep -q "prefix=" "$_x" && rm -f "$_x" ;;
+                    *) [ -f "$_dir/$_nm" ] && cmp -s "$_x" "$_dir/$_nm" && rm -f "$_x" ;;
+                esac
+            done
+            rmdir "$_b" 2>/dev/null
+            log "removed the fallback loader \\EFI\\BOOT (\"UEFI OS\"): \"$_label\" boots this PC"
+            _changed=1
+        fi
+        if [ ! -e "${_bx:-/nonexistent}" ]; then
+            for _n in $_fallback; do
+                efibootmgr -q -b "$_n" -B >/dev/null 2>&1 && { log "removed firmware entry Boot$_n (fallback loader)"; _changed=1; }
+            done
+        fi
+    fi
+
+    # Boot order: "zyvon OS" takes the place of the first entry it replaces
+    # (the "debian" copy, the fallback loader) or, if none, goes right before
+    # the entry this boot came through; an install puts it first.
+    _cur=$(boot_current)
+    _live=" $(entries | cut -f1 | tr '\n' ' ') "
+    _new=$(printf '%s\n' "$_order" | tr ',' '\n' | awk -v k="$_keep" -v gone=" $_drop $_stale " \
+            -v repl=" $_drop $_stale $_fallback " -v cur="$_cur" -v first="${_root:+1}" -v live="$_live" '
+        $0 != "" { o[++n] = $0; if ($0 == k || index(repl, " " $0 " ")) hit = 1 }
+        END {
+            if (first) { print k; done = 1 }
+            for (i = 1; i <= n; i++) {
+                x = o[i]
+                if (!done && (x == k || index(repl, " " x " ") || (!hit && x == cur))) { print k; done = 1 }
+                if (x == k || index(gone, " " x " ") || !index(live, " " x " ")) continue
+                print x
+            }
+            if (!done) print k
+        }' | awk '!seen[$0]++' | paste -sd, -)
+    if [ -n "$_new" ] && [ "$_new" != "$(boot_order)" ]; then
+        efibootmgr -q -o "$_new" >/dev/null 2>&1 && _changed=1
+    fi
+    [ "$_changed" = 1 ] || log "firmware entries already tidy (\"$_label\" = Boot$_keep)"
+    return 0
+}
+
+# ── apply / status ─────────────────────────────────────────────────
+cmd_apply() {
+    _if_needed=0
+    for _a in "$@"; do
+        case "$_a" in
+            --if-needed) _if_needed=1 ;;
+            --quiet) QUIET=1 ;;
+        esac
+    done
+    if off FAST_BOOT 1; then log "FAST_BOOT=0 in $CONF: nothing changed"; return 0; fi
+    is_installed || { log "this is the live USB (or an image build): nothing to tune"; return 0; }
+    mkdir -p "$STATE"
+    if [ "$_if_needed" = 1 ] && [ "$(cat "$STATE/tuned" 2>/dev/null)" = "$TUNE" ]; then
+        [ -e "$STATE/grub-pending" ] && tune_grub
+        cmd_efi
+        return 0
+    fi
+    RELOAD=0
+    RETRY=0
+    _ok=1
+    tune_fstab
+    tune_services
+    tune_grub || _ok=0
+    tune_initramfs || _ok=0
+    if [ "$RELOAD" = 1 ] && ! in_chroot && [ -d /run/systemd/system ]; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    [ "$_ok" = 1 ] && [ "$RETRY" = 0 ] && echo "$TUNE" > "$STATE/tuned"
+    cmd_efi
+    [ "$_ok" = 1 ] && log "done — next boot is the fast one"
+    return 0
+}
+
+# Image build (build_zyvon.sh chroot hook): what is right for every machine
+# and for the live USB too. Never the initramfs, fstab or firmware entries:
+# those belong to the installed system.
+cmd_image() {
+    in_chroot || die "image: only inside the image build chroot"
+    IMAGE=1; RELOAD=0
+    mkdir -p "$STATE"
+    tune_services
+    tune_grub
+}
+
+cmd_status() {
+    printf 'zyvon-boot-tune %s (tune %s)\n' "$VERSION" "$TUNE"
+    printf '  tuned       : %s\n' "$( [ "$(cat "$STATE/tuned" 2>/dev/null)" = "$TUNE" ] && echo yes || echo no)$(off FAST_BOOT 1 && echo ' (FAST_BOOT=0)')"
+    if command -v systemd-analyze >/dev/null 2>&1; then
+        printf '  last boot   : %s\n' "$(systemd-analyze 2>/dev/null | head -1 | sed 's/^Startup finished in //')"
+    fi
+    for _i in /boot/initrd.img-*; do
+        [ -f "$_i" ] && printf '  initramfs   : %s %s MB\n' "${_i#/boot/initrd.img-}" "$(du -m "$_i" | cut -f1)"
+    done
+    printf '  grub        : %s\n' "$(grep -E '^GRUB_(TIMEOUT|TIMEOUT_STYLE|RECORDFAIL_TIMEOUT)=' /etc/default/grub 2>/dev/null | tr '\n' ' ')"
+    printf '  cmdline     : %s\n' "$(cat /proc/cmdline 2>/dev/null)"
+    printf '  efi mount   : %s\n' "$(awk '$2 == "/boot/efi" { print $4 }' /etc/fstab 2>/dev/null)"
+    if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
+        printf '  firmware    : UEFI, boot order %s, this boot Boot%s\n' "$(boot_order)" "$(boot_current)"
+        entries | awk -F'\t' '$3 != "" || $4 != "" { printf "    Boot%s  %-18s %s\n", $1, $2, $4 }'
+    else
+        printf '  firmware    : BIOS\n'
+    fi
+}
+
+cmd_menu_next() {
+    if direct_boot && [ -x /usr/local/bin/zyvon-boot ]; then
+        exec /usr/local/bin/zyvon-boot menu-next
+    fi
+    command -v grub-editenv >/dev/null 2>&1 || die "grub-editenv missing"
+    [ -f /boot/grub/grubenv ] || grub-editenv /boot/grub/grubenv create
+    grub-editenv /boot/grub/grubenv set zyvon_menu=1 || die "cannot write /boot/grub/grubenv"
+    log "the GRUB menu will show on the next boot (30 s)"
+}
+
+case "${1:-status}" in
+    status|-V|--version|help|-h|--help) ;;
+    *) [ "$(id -u)" -eq 0 ] || die "run as root (sudo zyvon-boot-tune ${1:-})" ;;
+esac
+
+_cmd=${1:-status}; [ $# -gt 0 ] && shift
+# One run at a time (the boot timer and a manual or update run can meet).
+case "$_cmd" in
+    apply|efi|initramfs|image)
+        mkdir -p "$STATE" 2>/dev/null
+        if command -v flock >/dev/null 2>&1 && exec 9>"$STATE/lock"; then
+            flock -w 900 9 || die "another zyvon-boot-tune run did not finish"
+        fi ;;
+esac
+case "$_cmd" in
+    apply) cmd_apply "$@" ;;
+    efi)
+        case "${1:-}" in
+            --install) [ -n "${2:-}" ] && [ -d "$2" ] || die "efi --install needs the installed system's root"
+                       cmd_efi "$2" ;;
+            *) cmd_efi ;;
+        esac ;;
+    image) cmd_image ;;
+    initramfs) mkdir -p "$STATE"; is_installed || die "not on the live USB"; tune_initramfs force ;;
+    status) cmd_status ;;
+    menu-next) cmd_menu_next ;;
+    -V|--version) echo "zyvon-boot-tune $VERSION" ;;
+    help|-h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command: $_cmd (try: zyvon-boot-tune help)" ;;
+esac

@@ -278,11 +278,16 @@ fn write_fstab(root: &Path, parts: &PartitionResult) -> io::Result<()> {
     let mut fstab = format!("UUID={root_uuid} / ext4 defaults,noatime 0 1\n");
     if let Some(esp) = &parts.esp {
         let esp_uuid = blkid_uuid(esp)?;
-        fstab.push_str(&format!("UUID={esp_uuid} /boot/efi vfat umask=0077 0 1\n"));
+        // Mounted when something uses it (GRUB and kernel updates), not
+        // during boot: no fsck + mount on the way to the login prompt.
+        fstab.push_str(&format!(
+            "UUID={esp_uuid} /boot/efi vfat umask=0077,noauto,x-systemd.automount,x-systemd.idle-timeout=60 0 2\n"
+        ));
     }
     if let Some(swap) = &parts.swap {
         let swap_uuid = blkid_uuid(swap)?;
-        fstab.push_str(&format!("UUID={swap_uuid} none swap sw 0 0\n"));
+        // nofail: a swap partition that is gone never holds the boot.
+        fstab.push_str(&format!("UUID={swap_uuid} none swap sw,nofail 0 0\n"));
     }
     std::fs::write(root.join("etc/fstab"), fstab)?;
     Ok(())
@@ -405,9 +410,22 @@ fn enable_sshd(root: &Path) {
     );
 }
 
-/// Enable the serial console on the installed system — zyvon OS is a
-/// server distro, so ttyS0 (IPMI/headless/VPS consoles) should work out of
-/// the box, alongside the regular VGA tty.
+/// Is there a real serial chip at ttyS0 (servers, IPMI, VMs)? On most PCs
+/// the kernel lists the port as "uart:unknown": nothing is there.
+fn has_serial_port() -> bool {
+    match std::fs::read_to_string("/proc/tty/driver/serial") {
+        Ok(t) => t
+            .lines()
+            .any(|l| l.starts_with("0:") && !l.contains("uart:unknown")),
+        // Cannot tell: keep the serial console.
+        Err(_) => true,
+    }
+}
+
+/// Enable the serial console on the installed system where the machine has
+/// one (servers, IPMI/headless/VPS consoles, VMs), alongside the screen.
+/// PCs without a serial port get only the screen: GRUB then skips its
+/// serial terminal and the kernel its serial console.
 fn enable_serial_console(root: &Path) -> io::Result<()> {
     let grub_defaults = root.join("etc/default/grub");
     let mut content = std::fs::read_to_string(&grub_defaults).unwrap_or_default();
@@ -435,20 +453,25 @@ fn enable_serial_console(root: &Path) -> io::Result<()> {
         *content = out;
     }
 
-    ensure(
-        &mut content,
-        "GRUB_CMDLINE_LINUX",
-        // The LAST console= is /dev/console (emergency shell, boot status),
-        // so the screen goes last; ttyS0 still gets kernel messages and a
-        // login prompt where a real serial port exists (VMs, servers).
-        "console=ttyS0,115200 console=tty0",
-    );
-    ensure(&mut content, "GRUB_TERMINAL", "console serial");
-    ensure(
-        &mut content,
-        "GRUB_SERIAL_COMMAND",
-        "serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1",
-    );
+    if has_serial_port() {
+        ensure(
+            &mut content,
+            "GRUB_CMDLINE_LINUX",
+            // The LAST console= is /dev/console (emergency shell, boot status),
+            // so the screen goes last; ttyS0 still gets kernel messages and a
+            // login prompt.
+            "console=ttyS0,115200 console=tty0",
+        );
+        ensure(&mut content, "GRUB_TERMINAL", "console serial");
+        ensure(
+            &mut content,
+            "GRUB_SERIAL_COMMAND",
+            "serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1",
+        );
+    } else {
+        // Text console: no graphics mode switch before Linux starts.
+        ensure(&mut content, "GRUB_TERMINAL", "console");
+    }
     // Branding: the menu title must say zyvon OS, never a Debian-era
     // default left over from an older live medium's /etc/default/grub.
     ensure(&mut content, "GRUB_DISTRIBUTOR", "zyvon OS");
@@ -570,19 +593,33 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
         }
     }
 
+    // Boot speed, before GRUB is installed: small initramfs, no menu and no
+    // wait, the live-USB packages gone, the EFI partition mounted on use
+    // (zyvon-boot-tune; it only reads this machine, firmware entries are
+    // made below from the live system). Not fatal: the system boots either way.
+    let tune = run(
+        "chroot",
+        &[root.to_str().unwrap_or(""), "/usr/local/sbin/zyvon-boot-tune", "apply", "--quiet"],
+    );
+    if let Err(e) = &tune {
+        install_log(&format!("warning: zyvon-boot-tune apply failed: {e}"));
+    }
+
     let result = match parts.layout {
         PartitionScheme::Efi => {
             // grub-install for EFI uses the chroot; EFI dir mounted at /boot/efi.
-            // On a real UEFI boot (EFI runtime present) register the NVRAM entry
-            // AND write the removable fallback path; otherwise (e.g. installing
-            // from a BIOS-booted medium) write only EFI/boot/bootx64.efi so any
-            // firmware with empty NVRAM can still find the loader.
+            // The firmware entry is NOT made here: efivarfs is not mounted in
+            // the chroot, and grub-install would name it "zyvon" (shim's
+            // fallback then added a "debian" one). zyvon-boot-tune makes one
+            // "zyvon OS" entry below. \EFI\BOOT\BOOTX64.EFI is written too,
+            // so a firmware that lost its entries still finds the loader;
+            // zyvon-boot-tune removes it once "zyvon OS" has booted the PC.
             let script = "if [ -d /sys/firmware/efi ]; then \
                 grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-                --bootloader-id=zyvon --force-extra-removable --recheck; \
+                --bootloader-id=zyvon --force-extra-removable --no-nvram --recheck; \
               else \
                 grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-                --bootloader-id=zyvon --removable --recheck; \
+                --bootloader-id=zyvon --removable --no-nvram --recheck; \
               fi && update-grub";
             run("chroot", &[root.to_str().unwrap_or(""), "/bin/sh", "-c", script])
         }
@@ -599,7 +636,55 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
     for dst in mounted.iter().rev() {
         umount(dst);
     }
+
+    // One firmware boot entry, "zyvon OS", made from the live system (where
+    // efivarfs is mounted), first in the boot order; leftovers of earlier
+    // installs on partitions that no longer exist go.
+    if result.is_ok()
+        && matches!(parts.layout, PartitionScheme::Efi)
+        && Path::new("/sys/firmware/efi").exists()
+    {
+        let made = run(
+            "/usr/local/sbin/zyvon-boot-tune",
+            &["efi", "--install", root.to_str().unwrap_or("")],
+        );
+        match made {
+            Ok(o) => install_log(&String::from_utf8_lossy(&o.stdout)),
+            Err(e) => {
+                install_log(&format!("warning: zyvon-boot-tune efi failed: {e}"));
+                if let Some(esp) = &parts.esp {
+                    let disk = physical_disk(esp);
+                    let part: String = esp
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let _ = run(
+                        "efibootmgr",
+                        &["-q", "-c", "-d", &disk, "-p", &part, "-L", "zyvon OS", "-l",
+                          "\\EFI\\zyvon\\shimx64.efi"],
+                    );
+                }
+            }
+        }
+    }
     result.map(|_| ())
+}
+
+/// Append a line to /tmp/zyvon-install.log (the TUI owns the terminal).
+fn install_log(msg: &str) {
+    use std::io::Write;
+    if msg.trim().is_empty() {
+        return;
+    }
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/zyvon-install.log")
+        .and_then(|mut f| writeln!(f, "{}", msg.trim_end()));
 }
 
 /// Strip a trailing partition suffix to get the physical disk, e.g.
