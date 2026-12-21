@@ -22,7 +22,7 @@
 # POSIX sh. Edition 4 only, unless /etc/zyvon/boot.conf sets DIRECT_BOOT=1.
 set -u
 
-VERSION=1.0.0
+VERSION=1.1.0
 CONF=/etc/zyvon/boot.conf
 STATE_DIR=/var/lib/zyvon/boot
 ESP=/boot/efi
@@ -97,7 +97,25 @@ entry_num() {
         }'
 }
 
+# Entries by the file they start (efibootmgr -v): "NUM<TAB>file", lowercase.
+entry_files() {
+    efibootmgr -v 2>/dev/null | awk '
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ && match($0, /(^|\/)File\([^)]*\)/) {
+            f = substr($0, RSTART, RLENGTH); sub(/^\/?File\(/, "", f); sub(/\)$/, "", f)
+            printf "%s\t%s\n", substr($0, 5, 4), tolower(f)
+        }'
+}
+
+# The direct-boot entry: the one that starts \EFI\zyvon\vmlinuz.efi (by
+# file, not by name: zyvon-boot-tune names the GRUB entry "zyvon OS (GRUB)").
+direct_num() {
+    _n=$(entry_files | awk -F'\t' '$2 == "\\efi\\zyvon\\vmlinuz.efi" { print $1; exit }')
+    [ -n "$_n" ] && echo "$_n"
+}
+
 grub_num() {
+    _n=$(entry_files | awk -F'\t' '$2 == "\\efi\\zyvon\\shimx64.efi" || $2 == "\\efi\\zyvon\\grubx64.efi" { print $1; exit }')
+    [ -n "$_n" ] && { echo "$_n"; return 0; }
     for _l in $GRUB_LABELS; do
         _n=$(entry_num "$_l")
         [ -n "$_n" ] && { echo "$_n"; return 0; }
@@ -113,7 +131,8 @@ set_first() {
 }
 
 create_entry() {
-    _src=$(findmnt -no SOURCE "$ESP")
+    ls "$ESP/" >/dev/null 2>&1     # an automounted EFI partition mounts now
+    _src=$(findmnt -rno SOURCE -t vfat --target "$ESP" 2>/dev/null | tail -1)
     _dev=$(basename "$_src")
     _disk=$(lsblk -no PKNAME "$_src" 2>/dev/null | head -1)
     _part=$(cat "/sys/class/block/$_dev/partition" 2>/dev/null)
@@ -134,9 +153,16 @@ grub_hidden() {
     _f=/etc/default/grub
     [ -f "$_f" ] || return 0
     _before=$(cksum < "$_f")
-    for kv in 'GRUB_TIMEOUT=0' 'GRUB_TIMEOUT_STYLE=hidden' 'GRUB_RECORDFAIL_TIMEOUT=0'; do
+    # A serial terminal makes GRUB's hidden wait poll the port for 3 s:
+    # there the menu style with no wait (zyvon-boot-tune does the same).
+    _style=hidden
+    grep -q '^GRUB_TERMINAL=.*serial' "$_f" && _style=menu
+    for kv in 'GRUB_TIMEOUT=0' "GRUB_TIMEOUT_STYLE=$_style" 'GRUB_RECORDFAIL_TIMEOUT=10'; do
         k=${kv%%=*}
-        if grep -q "^$k=" "$_f"; then
+        _cur=$(sed -n "s/^$k=//p" "$_f" | tail -1 | tr -d "\"'")
+        if [ "$_cur" = "${kv#*=}" ]; then
+            :
+        elif grep -q "^$k=" "$_f"; then
             sed -i "s|^$k=.*|$kv|" "$_f"
         else
             echo "$kv" >> "$_f"
@@ -144,7 +170,7 @@ grub_hidden() {
     done
     _snip=/etc/grub.d/01_zyvon
     _want='#!/bin/sh
-# zyvon OS: `zyvon-boot menu-next` shows the GRUB menu once on the next boot.
+# zyvon OS: `zyvon-boot-tune menu-next` shows the GRUB menu once on the next boot.
 cat <<'"'"'G'"'"'
 if [ "${zyvon_menu}" = "1" ]; then
   set zyvon_menu=0
@@ -175,14 +201,14 @@ cmd_sync() {
     echo "$_k" > "$STATE_DIR/kernel"
 
     _args=$(cmdline) || { log "cannot find the root filesystem UUID"; return 0; }
-    _n=$(entry_num "$LABEL")
+    _n=$(direct_num)
     if [ -n "$_n" ] && [ "$(cat "$STATE_DIR/args" 2>/dev/null)" != "$_args" ]; then
         efibootmgr -q -b "$_n" -B >/dev/null 2>&1; _n=""
     fi
     if [ -z "$_n" ]; then
         [ "$(state)" = failed ] && return 0
         create_entry "$_args" || return 0
-        _n=$(entry_num "$LABEL")
+        _n=$(direct_num)
         [ -n "$_n" ] || { log "boot entry not found after creating it"; return 0; }
         printf '%s\n' "$_args" > "$STATE_DIR/args"
         # Re-created while a trial is armed: point BootNext at the new entry.
@@ -238,7 +264,7 @@ cmd_status() {
         printf '  this boot   : %s\n' "$(grep -qw "$MARK" /proc/cmdline && echo 'direct (no bootloader)' || echo 'via GRUB')"
         printf '  kernel      : %s\n' "$(cat "$STATE_DIR/kernel" 2>/dev/null || echo -)"
         if command -v efibootmgr >/dev/null 2>&1; then
-            printf '  entry       : %s\n' "$(entry_num "$LABEL" || true)"
+            printf '  entry       : %s\n' "$(direct_num || true)"
             printf '  boot order  : %s\n' "$(boot_order)"
         fi
     else
@@ -262,7 +288,7 @@ cmd_disable() {
     mkdir -p "$(dirname "$CONF")"
     printf 'DIRECT_BOOT=0\n' > "$CONF"
     if efi_ok; then
-        _n=$(entry_num "$LABEL") && efibootmgr -q -b "$_n" -B >/dev/null 2>&1
+        _n=$(direct_num) && efibootmgr -q -b "$_n" -B >/dev/null 2>&1
         _g=$(grub_num) && set_first "$_g"
     fi
     rm -f "$STATE_DIR/state" "$STATE_DIR/args"

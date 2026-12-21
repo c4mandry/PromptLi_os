@@ -127,9 +127,63 @@ chk serial-getty-present "grep -q \"^ExecCondition=.*stty -F /dev/%I\" /etc/syst
 chk tmpfiles-syntax "! systemd-tmpfiles --dry-run --create /etc/tmpfiles.d/debian.conf 2>&1 | grep -qi \"syntax error\" && grep -qF \"KEYMAP=us\\nFONT=zyvon16\\n\" /etc/tmpfiles.d/debian.conf"
 chk zyvon-session "[ -x /usr/local/bin/zyvon-session ] && sh -n /usr/local/bin/zyvon-session && zyvon-session --help | grep -q setup"
 chk console-font-24 "[ -f /usr/share/consolefonts/zyvon24.psf.gz ] && grep -q \"WANT=24\" /usr/local/bin/zyvon-console-font"
+case "$ED" in
+  2)
+    # Server: the letters fonts (Cyrillic, Greek, all European Latin), and a UTF-8 locale that exists.
+    chk console-letters "( for s in 16 24 32; do f=/usr/share/consolefonts/zyvon\$s.psf.gz; zcat \$f | grep -aq Ж && zcat \$f | grep -aq λ && zcat \$f | grep -aq ł || exit 1; done )"
+    chk locale-utf8 "grep -qx LANG=C.UTF-8 /etc/locale.conf && sh -n /etc/profile.d/zyvon-locale.sh"
+    chk locale-ssh-fallback "env -i LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 /bin/sh -c \". /etc/profile.d/zyvon-locale.sh; /usr/bin/env\" > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl" ;;
+  *)
+    chk console-braille "zcat /usr/share/consolefonts/zyvon16.psf.gz | grep -aq ⣿" ;;
+esac
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
+chk duxdm-ctrl-keys "duxdm --help | grep -q Ctrl+Q"
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
+echo ===TERM
+# The console terminal: foot in cage on editions 1/3/4, plain on 2.
+chk term-tool "sh -n /usr/local/bin/zyvon-term && zyvon-term status | grep -q \"zyvon-term 2\""
+chk term-not-here "! zyvon-term auto </dev/null"
+chk term-hook-bash "grep -q \"zyvon-term auto && exit\" /etc/zyvon/bashrc && bash -n /etc/zyvon/bashrc"
+case "$ED" in
+  2)
+    chk term-plain-server "! dpkg -s foot && ! dpkg -s cage" ;;
+  *)
+    chk term-pkgs "dpkg -s cage && dpkg -s foot && dpkg -s fonts-jetbrains-mono && dpkg -s fonts-noto-color-emoji"
+    chk term-config "XDG_RUNTIME_DIR=/tmp foot --check-config -c /etc/zyvon/foot.ini > /tmp/fc 2>&1 && ! grep -qiE \"warn|err\" /tmp/fc" || cat /tmp/fc
+    chk term-fonts "fc-match \"JetBrains Mono\" | grep -q JetBrains && fc-match emoji | grep -qi \"color emoji\""
+    chk term-fast-keeps "grep -q \"DejaVu fonts stay\" /usr/local/bin/zyvon-fast && ! grep -q zyvon-term /usr/local/bin/zyvon-fast" ;;
+esac
+[ "$ED" = 4 ] && chk term-hook-fish "grep -q \"zyvon-term auto; and exit\" /etc/fish/conf.d/zyvon.fish && fish -n /etc/fish/conf.d/zyvon.fish"
+echo ===MEMORY
+chk zram-config "dpkg -s systemd-zram-generator && grep -qF \"zram-size = min(ram, 8192)\" /etc/systemd/zram-generator.conf && [ -x /usr/lib/systemd/system-generators/zram-generator ]"
+chk earlyoom-on "dpkg -s earlyoom && [ -e /etc/systemd/system/multi-user.target.wants/earlyoom.service ] && grep -q \"^ExecStart=/usr/bin/earlyoom -r 0\" /etc/systemd/system/earlyoom.service.d/zyvon.conf"
+EA=$(sed -n "s|^ExecStart=/usr/bin/earlyoom ||p" /etc/systemd/system/earlyoom.service.d/zyvon.conf | sed "s/[\$][\$]/\$/g")
+chk earlyoom-args "eval \"timeout 2 earlyoom $EA --dryrun\"; test \$? = 124"
+chk memory-tunables "grep -qx \"vm.page-cluster = 0\" /etc/sysctl.d/90-zyvon.conf && grep -q lru_gen/min_ttl_ms /etc/tmpfiles.d/zyvon-memory.conf"
+echo ===BOOT
+# The image: boot-speed defaults, but still a working live USB.
+chk boot-tune-tool "sh -n /usr/local/sbin/zyvon-boot-tune && [ -L /etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer ] && grep -q \"apply --if-needed\" /etc/systemd/system/zyvon-boot-tune.service"
+chk grub-hidden "grep -qx GRUB_TIMEOUT=0 /etc/default/grub && grep -qx GRUB_TIMEOUT_STYLE=hidden /etc/default/grub && grep -qx GRUB_RECORDFAIL_TIMEOUT=10 /etc/default/grub && [ -x /etc/grub.d/02_zyvon_bootcheck ] && [ -x /etc/grub.d/01_zyvon ]"
+chk grub-snippets "sh /etc/grub.d/01_zyvon > /tmp/g1 && grub-script-check /tmp/g1 && ZYVON_GRUB_CHECK=1 sh /etc/grub.d/02_zyvon_bootcheck > /tmp/g2 && grep -q save_env /tmp/g2 && grub-script-check /tmp/g2"
+chk image-keeps-live "dpkg -s live-boot && [ ! -e /etc/initramfs-tools/conf.d/zyvon.conf ]"
+chk gpm-no-sleep "[ -x /usr/local/lib/zyvon/gpm-start ] && sh -n /usr/local/lib/zyvon/gpm-start && grep -qx ExecStart=/usr/local/lib/zyvon/gpm-start /etc/systemd/system/gpm.service.d/zyvon-fast.conf"
+chk timers-later "grep -qx OnBootSec=15min /etc/systemd/system/apt-daily.timer.d/zyvon-later.conf && grep -qx Persistent=false /etc/systemd/system/logrotate.timer.d/zyvon-later.conf"
+chk trim-on "[ \"\$(readlink /etc/systemd/system/fstrim.timer)\" != /dev/null ]"
+chk on-demand "[ ! -e /etc/systemd/system/multi-user.target.wants/polkit.service ] && [ ! -e /etc/systemd/user/default.target.wants/mpris-proxy.service ] && [ ! -e /etc/systemd/system/multi-user.target.wants/networking.service ]"
+chk migrate-quick "grep -q boot-stamp /usr/local/sbin/zyvon-migrate && sh -n /usr/local/sbin/zyvon-migrate"
+# An installed system: what the installer runs in its chroot.
+printf "UUID=0000 / ext4 defaults,noatime 0 1\nUUID=1111 /boot/efi vfat umask=0077 0 1\nUUID=2222 none swap sw 0 0\n" > /etc/fstab
+zyvon-boot-tune apply > /tmp/tune.log 2>&1; cat /tmp/tune.log
+K=$(ls /lib/modules | sort -V | tail -1)
+chk tune-initramfs-small "[ \$(stat -c %s /boot/initrd.img-\$K) -lt 45000000 ] && grep -qx MODULES=list /etc/initramfs-tools/conf.d/zyvon.conf"
+lsinitramfs /boot/initrd.img-$K > /tmp/ird.lst 2>/dev/null
+chk tune-initramfs-disks "grep -q /nvme.ko /tmp/ird.lst && grep -q /ahci.ko /tmp/ird.lst && grep -q /virtio_blk.ko /tmp/ird.lst && grep -q /usb-storage.ko /tmp/ird.lst && grep -q /xhci-pci.ko /tmp/ird.lst && grep -q /usbhid.ko /tmp/ird.lst && grep -q /ext4.ko /tmp/ird.lst"
+chk tune-initramfs-trim "! grep -qE \"/(amdgpu|i915|nouveau|iwlwifi|cxgb4|qla2xxx)\\.ko\" /tmp/ird.lst && ! grep -q scripts/live /tmp/ird.lst"
+chk tune-live-gone "! dpkg -s live-boot && ! dpkg -s live-tools"
+chk tune-fstab "grep -q x-systemd.automount /etc/fstab && grep -q sw,nofail /etc/fstab"
+chk tune-grub "grep -q \"loglevel=3\" /etc/default/grub && [ -f /var/lib/zyvon/boot-tune/tuned ]"
+chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small initramfs\""
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
 rc=${rc:-0}
