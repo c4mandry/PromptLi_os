@@ -16,16 +16,19 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
 /// Default website base URL used for enrollment.
 pub const DEFAULT_SITE_URL: &str = "https://zyvon.download";
 
-/// The running OS version. Looked up in order of authority:
-///   1. ZYVON_VERSION env (set at login via /etc/profile.d).
-///   2. /etc/profile.d/zyvon-version.sh — written at install time and
-///      refreshed by every release payload. Survives a base-files-clobbered os-release
-///      and works under sudo (where the env var is stripped).
-///   3. /etc/zyvon/zyvon-os-release — the branded guard copy.
-///   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
-/// Without this chain, a clobbered os-release made the updater compute an
-/// edition like "13" from the Debian version — the edition guard then
-/// blocked ALL updates silently ("pacman -Syu does nothing").
+// The running OS version. Looked up in order of authority:
+//   1. /etc/profile.d/zyvon-version.sh — written at install time and
+//      refreshed by every release payload. Survives a base-files-clobbered
+//      os-release and works under sudo.
+//   2. /etc/zyvon/zyvon-os-release — the branded guard copy.
+//   3. ZYVON_VERSION env (set at login from file 1). Only a fallback: it
+//      keeps the version of the moment you logged in, so after an update
+//      it is stale until the next login (`--check` then reported the
+//      release just installed as new, and a root shell re-applied it).
+//   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
+// Without this chain, a clobbered os-release made the updater compute an
+// edition like "13" from the Debian version — the edition guard then
+// blocked ALL updates silently ("pacman -Syu does nothing").
 
 /// Parse `ZYVON_VERSION=<ver>` from a profile.d-style shell file.
 pub fn version_from_profile_sh(content: &str) -> Option<String> {
@@ -41,33 +44,42 @@ pub fn version_from_profile_sh(content: &str) -> Option<String> {
 }
 
 pub fn distro_version() -> String {
-    if let Ok(v) = std::env::var("ZYVON_VERSION")
-        && !v.trim().is_empty()
-    {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    version_from_sources(
+        read("/etc/profile.d/zyvon-version.sh").as_deref(),
+        read("/etc/zyvon/zyvon-os-release").as_deref(),
+        std::env::var("ZYVON_VERSION").ok().as_deref(),
+        read("/etc/os-release").as_deref(),
+    )
+}
+
+/// The value of `KEY=` in an os-release style file, quotes removed.
+pub fn os_release_value(content: &str, key: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let v = line.strip_prefix(key)?.strip_prefix('=')?;
+        let v = v.trim().trim_matches('"').trim_matches('\'');
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+/// The order of authority described above (pure, for the tests).
+fn version_from_sources(
+    profile_sh: Option<&str>,
+    guard_os_release: Option<&str>,
+    env: Option<&str>,
+    os_release: Option<&str>,
+) -> String {
+    if let Some(v) = profile_sh.and_then(version_from_profile_sh) {
         return v;
     }
-    for path in [
-        "/etc/profile.d/zyvon-version.sh",
-        "/etc/zyvon/zyvon-os-release",
-        "/etc/os-release",
-    ] {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        if path.contains("version.sh") {
-            if let Some(v) = version_from_profile_sh(&content) {
-                return v;
-            }
-            continue;
-        }
-        for line in content.lines() {
-            if let Some(val) = line.strip_prefix("VERSION_ID=") {
-                let v = val.trim().trim_matches('"');
-                if !v.is_empty() {
-                    return v.to_string();
-                }
-            }
-        }
+    if let Some(v) = guard_os_release.and_then(|c| os_release_value(c, "VERSION_ID")) {
+        return v;
+    }
+    if let Some(v) = env.map(str::trim).filter(|v| !v.is_empty()) {
+        return v.to_string();
+    }
+    if let Some(v) = os_release.and_then(|c| os_release_value(c, "VERSION_ID")) {
+        return v;
     }
     "1.0.0".to_string()
 }
@@ -162,5 +174,27 @@ mod tests {
         assert_eq!(version_from_profile_sh("PATH=/usr/bin\n"), None);
         assert_eq!(version_from_profile_sh("export ZYVON_VERSION=\n"), None);
         assert_eq!(version_from_profile_sh(""), None);
+    }
+
+    #[test]
+    fn version_file_beats_a_stale_login_env() {
+        // Updated to 1.42.1 in this session; the shell still exports 1.42.0.
+        let sh = "export ZYVON_VERSION=1.42.1\n";
+        assert_eq!(version_from_sources(Some(sh), None, Some("1.42.0"), None), "1.42.1");
+        let guard = "NAME=\"zyvon OS\"\nVERSION_ID=\"2.6.1\"\nVARIANT_ID=edition-2\n";
+        assert_eq!(version_from_sources(None, Some(guard), Some("2.6.0"), None), "2.6.1");
+        // The env only fills in when the files say nothing.
+        assert_eq!(version_from_sources(None, None, Some(" 3.6.1 "), None), "3.6.1");
+        let debian = "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nVERSION_ID=\"13\"\n";
+        assert_eq!(version_from_sources(None, None, Some(""), Some(debian)), "13");
+        assert_eq!(version_from_sources(None, None, None, None), "1.0.0");
+    }
+
+    #[test]
+    fn os_release_parsing() {
+        let c = "VERSION=\"4.7.1 (Fast) norm\"\nVERSION_ID=\"4.7.1\"\nVARIANT_ID=edition-4\n";
+        assert_eq!(os_release_value(c, "VERSION_ID").as_deref(), Some("4.7.1"));
+        assert_eq!(os_release_value(c, "VERSION").as_deref(), Some("4.7.1 (Fast) norm"));
+        assert_eq!(os_release_value(c, "ID"), None);
     }
 }
