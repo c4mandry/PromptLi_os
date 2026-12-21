@@ -1659,6 +1659,19 @@ chaotic_fallback() {
     return $_rc
 }
 
+# aur_has_any <name>: the AUR has <name> or <name>-bin — or cannot be asked
+# right now (then the build is attempted as before).
+aur_has_any() {
+    command -v jq >/dev/null 2>&1 || apt_do -qq install jq >/dev/null 2>&1 || return 0
+    work_init
+    aur_info "$1"; _ah=$?
+    if [ "$_ah" -eq 1 ] && [ "${1%-bin}" = "$1" ]; then
+        aur_info "$1-bin"; _ah=$?
+    fi
+    work_cleanup
+    [ "$_ah" -ne 1 ]
+}
+
 # Turn pacman-style flags into a plain package name list on stdout.
 package_args() {
     _skip=0
@@ -1844,6 +1857,13 @@ install_pkgs() {
             _failed=1; continue
         fi
 
+        # Neither <pkg> nor <pkg>-bin is in the AUR: say so in seconds
+        # instead of installing a compiler toolchain first, for nothing.
+        if ! aur_has_any "$_pkg"; then
+            warn "'$_pkg' is not in Debian or the AUR"
+            [ -z "${PACMAN_NO_CHAOTIC:-}" ] && chaotic_fallback "$_pkg" && continue
+            _failed=1; continue
+        fi
         ensure_tools
         # Go AUR helpers: the prebuilt -bin needs no compiler at all.
         case "$_pkg" in
@@ -1852,7 +1872,9 @@ install_pkgs() {
         aur_install "$_pkg"; _rc=$?
         work_cleanup
         [ "$_rc" -eq 0 ] && continue
-        if [ "$_rc" -eq 1 ] && [ "${_pkg%-bin}" = "$_pkg" ]; then
+        # (not a -bin that was already refused: its programs cannot run here)
+        if [ "$_rc" -eq 1 ] && [ "${_pkg%-bin}" = "$_pkg" ] \
+           && ! printf '%s\n' $REFUSED | grep -qx -- "${_pkg}-bin"; then
             work_init
             if aur_info "${_pkg}-bin" 2>/dev/null; then
                 work_cleanup
