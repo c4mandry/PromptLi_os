@@ -210,9 +210,10 @@ rustup intel-microcode amd64-microcode firmware-linux-free
 systemd-zram-generator earlyoom"
 
 # The console terminal (zyvon-term): foot, full screen in cage, with a
-# real font, colour emoji, true colour and scrollback. cage brings Mesa
-# (the GPU drivers X and Wayland use, too). Editions 1, 3 and 4; the
-# Server edition keeps the plain console.
+# real font, colour emoji, true colour and scrollback — opened on request
+# (`zyvon-term`); a console login is the plain TTY. cage brings Mesa (the
+# GPU drivers X and Wayland use, too). Editions 1, 3 and 4; the Server
+# edition keeps the plain console only.
 # fontconfig (fc-cache): the font cache, so foot does not scan every font
 # at each start; listed so the build's final autoremove keeps it.
 PKG_TERM="cage foot fontconfig fonts-jetbrains-mono fonts-noto-color-emoji"
@@ -1353,7 +1354,7 @@ if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/ter
     if [ -z "$NEED" ] || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
             -o Dpkg::Options::=--force-confold $NEED >/dev/null 2>&1; then
         : > "$M/term-1"
-        [ -n "$NEED" ] && say "the modern console terminal is installed (log in on a console; zyvon-term off turns it off)"
+        [ -n "$NEED" ] && say "the modern console terminal is installed: type zyvon-term on a console (zyvon-term on opens it at every console login)"
     else
         say "console terminal (cage + foot) not installed yet (no network?) - the next update tries again"
     fi
@@ -1623,8 +1624,9 @@ if not set -q SSH_AUTH_SOCK; and set -q XDG_RUNTIME_DIR; and test -S $XDG_RUNTIM
     set -gx SSH_AUTH_SOCK $XDG_RUNTIME_DIR/openssh_agent
 end
 
-# Console login (tty1-tty12): the modern terminal (zyvon-term), foot full
-# screen. Ending it logs out; if it cannot start, the plain console stays.
+# Console login (tty1-tty12): the plain TTY. Only after `zyvon-term on`
+# does the login open the modern terminal (foot full screen); ending that
+# logs out, and if it cannot start the plain console stays.
 if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR; and test -x /usr/local/bin/zyvon-term
     /usr/local/bin/zyvon-term auto; and exit
 end
@@ -1673,10 +1675,10 @@ if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/openssh
     export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openssh_agent"
 fi
 
-# Console login (tty1-tty12): the modern terminal, foot full screen with a
-# real font, colours, emoji and scrollback (zyvon-term). Ending it logs
-# out. If it cannot start, this plain console simply carries on.
-# `zyvon-term off` keeps the plain console for you.
+# Console login (tty1-tty12): the plain TTY. Only after `zyvon-term on`
+# does the login open the modern terminal (foot full screen, scrollback,
+# emoji); ending that logs out, and if it cannot start this console simply
+# carries on. `zyvon-term` opens it once from here.
 if [ "$TERM" = linux ] && [ -n "${XDG_VTNR:-}" ] && shopt -q login_shell \
    && [ -x /usr/local/bin/zyvon-term ]; then
     /usr/local/bin/zyvon-term auto && exit
@@ -1936,26 +1938,29 @@ ln -sf /etc/systemd/system/zyvon-mouse-setup.service "$INCLUDES/etc/systemd/syst
 # it; anything that does fail leaves the plain console, once per boot.
 cat > "$INCLUDES/usr/local/bin/zyvon-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-term"
 #!/bin/sh
-# zyvon OS — the modern terminal on the local console.
-# At a console login (tty1-tty12) zyvon starts foot full screen: a real
-# font, true colour, emoji, mouse selection (Ctrl+Shift+C / V copy and
-# paste) and 10000 lines of scrollback (Shift+PageUp / PageDown or the
-# mouse wheel). Ctrl+Alt+F1..F6 still switch consoles; `exit` logs out.
+# zyvon OS — the modern terminal on the local console, on request.
+# A console login (tty1-tty12) is the plain TTY. `zyvon-term` opens foot
+# full screen on it, in the TTY's colours and text size: a real font,
+# emoji, mouse selection (Ctrl+Shift+C / V copy and paste) and 10000 lines
+# of scrollback (Shift+PageUp / PageDown or the mouse wheel). `exit` goes
+# back to the TTY; Ctrl+Alt+F1..F6 still switch consoles.
 #
-#   zyvon-term                start it now (from the plain console)
-#   zyvon-term off | on       plain console / modern terminal at login (you)
-#   sudo zyvon-term off --all | on --all     the same for every user
+#   zyvon-term                open it now (from the plain console)
+#   zyvon-term on | off       open it at every console login (you) / don't
+#   sudo zyvon-term on --all | off --all     the same for every user
 #   zyvon-term plain          (inside it) to the plain console, still logged in
 #   zyvon-term status         what the next console login does, and why
 #   zyvon-term utf8           plain console: UTF-8 + the zyvon font
 # Off for one boot: add zyvon.term=0 to the kernel command line.
 # Your own look: ~/.config/foot/foot.ini replaces /etc/zyvon/foot.ini.
-VERSION=2.0.0
+VERSION=2.1.0
 C="$HOME/.cache/zyvon"
 LOG="$C/zyvon-term.log"
 FAILED="$C/term-failed"
+U_ON="$HOME/.config/zyvon/term-on"
 U_OFF="$HOME/.config/zyvon/term-off"
-G_OFF=/etc/zyvon/term-off
+G_ON=/etc/zyvon/term-on
+G_OFF=/etc/zyvon/term-off      # 2.0: "off for everyone" (now the default)
 BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 WHY=
 
@@ -1988,28 +1993,38 @@ wanted() {
         *" zyvon.term=0 "*) WHY="off for this boot (zyvon.term=0)"; return 1 ;;
     esac
     [ "${ZYVON_TERM:-}" = 0 ] && { WHY="off (ZYVON_TERM=0)"; return 1; }
-    [ -e "$G_OFF" ] && { WHY="off for every user (sudo zyvon-term on --all)"; return 1; }
-    [ -e "$U_OFF" ] && { WHY="off for you (zyvon-term on)"; return 1; }
+    # The plain TTY unless asked for: your own choice first, then the
+    # machine's (sudo zyvon-term on --all).
+    [ -e "$U_OFF" ] && { WHY="the plain TTY (zyvon-term on opens the modern terminal at login)"; return 1; }
+    if [ ! -e "$U_ON" ] && [ ! -e "$G_ON" ]; then
+        WHY="the plain TTY (zyvon-term on opens the modern terminal at login)"; return 1
+    fi
     if [ -n "$BOOT" ] && [ "$(cat "$FAILED" 2>/dev/null)" = "$BOOT" ]; then
         WHY="it could not start earlier this boot ($LOG)"; return 1
     fi
     return 0
 }
 
-# Text size from the screen: about 50 lines whatever the resolution.
-pixelsize() {
-    h=
-    for s in /sys/class/drm/card*-*/status; do
-        [ "$(cat "$s" 2>/dev/null)" = connected ] || continue
-        m=$(head -n 1 "${s%/status}/modes" 2>/dev/null)
-        [ -n "$m" ] || continue
-        h=${m#*x}; h=${h%%[!0-9]*}
-        break
-    done
-    case $h in ''|*[!0-9]*) h=768 ;; esac
-    p=$((h / 60))
-    [ "$p" -lt 15 ] && p=15
-    echo "$p"
+# Text size: the console font's own cell (8x16, 12x24 or 16x32, chosen by
+# zyvon-console-font), so foot shows the same columns and rows as the TTY.
+# JetBrains Mono is 0.6 em wide: a cell W px wide is W/0.6 px of font.
+cell() {
+    c=$(showconsolefont -i 2>/dev/null)      # 12x24x512
+    CW=${c%%x*}; c=${c#*x}; CH=${c%%x*}
+    case "$CW$CH" in ''|*[!0-9]*) CW= ;; esac
+    if [ -z "$CW" ] || [ "$CW" -lt 8 ]; then
+        # As zyvon-console-font picks it: by the screen width.
+        CW=8 CH=16
+        for f in /sys/class/graphics/fb*/virtual_size; do
+            [ -r "$f" ] || continue
+            IFS=, read -r w _h < "$f"
+            if [ "${w:-0}" -ge 3200 ]; then CW=16 CH=32
+            elif [ "${w:-0}" -ge 1900 ]; then CW=12 CH=24
+            fi
+            break
+        done
+    fi
+    PX=$(awk -v w="$CW" 'BEGIN { printf "%.3f", w / 0.6 }')
 }
 
 # Keyboard layout for Wayland (XKB) from the console setting: zyvon-kb's
@@ -2046,7 +2061,8 @@ run() {
     if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/foot/foot.ini" ]; then
         set --
     else
-        set -- -c /etc/zyvon/foot.ini -o "font=JetBrains Mono:pixelsize=$(pixelsize)"
+        cell
+        set -- -c /etc/zyvon/foot.ini -o "font=JetBrains Mono:pixelsize=$PX" -o "line-height=${CH}px"
     fi
     keyboard
     read -r t0 _ < /proc/uptime
@@ -2104,12 +2120,14 @@ case "${1:-start}" in
     on|off)
         if [ "${2:-}" = --all ]; then
             [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
-            if [ "$1" = off ]; then : > "$G_OFF"; else rm -f "$G_OFF"; fi
-            echo "Modern console terminal at login: $1 for every user."
+            rm -f "$G_OFF"
+            if [ "$1" = on ]; then : > "$G_ON"; else rm -f "$G_ON"; fi
+            echo "Modern console terminal at login: $1 for every user (each user's own zyvon-term on/off still wins)."
         else
-            if [ "$1" = off ]; then mkdir -p "${U_OFF%/*}" && : > "$U_OFF"; else rm -f "$U_OFF" "$FAILED"; fi
-            echo "Modern console terminal at login: $1."
-            [ "$1" = on ] && [ -e "$G_OFF" ] && echo "(still off for everyone: sudo zyvon-term on --all)"
+            mkdir -p "${U_ON%/*}"
+            if [ "$1" = on ]; then rm -f "$U_OFF" "$FAILED"; : > "$U_ON"
+            else rm -f "$U_ON"; : > "$U_OFF"; fi
+            echo "Modern console terminal at login: $1 (the plain TTY otherwise; zyvon-term opens it once)."
         fi
         ;;
     status)
@@ -2136,13 +2154,14 @@ case "${1:-start}" in
         echo "Console: UTF-8 mode, Unicode font active."
         ;;
     -v|--version) echo "zyvon-term $VERSION" ;;
-    -h|--help|help) sed -n '2,17s/^# \{0,1\}//p' "$0" ;;
+    -h|--help|help) sed -n '2,16s/^# \{0,1\}//p' "$0" ;;
     *) echo "usage: zyvon-term [start|on|off [--all]|plain|status|utf8]" >&2; exit 2 ;;
 esac
 X
 
-# foot's look: zyvon colours (the logo's black, white and pink), JetBrains
-# Mono (size set from the screen by zyvon-term), big scrollback. Not
+# foot's look: the plain TTY's own — pitch black, the console palette with
+# zyvon pink, the console font's cell size (set by zyvon-term) — in
+# JetBrains Mono, with a big scrollback. Not
 # /etc/xdg/foot/foot.ini: that is foot's own conffile, and changing it
 # would make every foot update ask about it.
 mkdir -p "$INCLUDES/etc/zyvon"
@@ -2153,8 +2172,10 @@ cat > "$INCLUDES/etc/zyvon/foot.ini" << 'X'
 # xterm-256color: understood by every machine you ssh into.
 term=xterm-256color
 font=JetBrains Mono:size=12
-pad=8x6
-bold-text-in-bright=no
+# No border: the text grid sits where the TTY's does.
+pad=0x0
+# Bold shows as the bright colour, as on the TTY.
+bold-text-in-bright=palette-based
 
 [bell]
 urgent=no
@@ -2174,27 +2195,29 @@ hide-when-typing=yes
 
 [colors]
 alpha=1.0
-background=1c1b19
-foreground=fbfaf7
-regular0=1c1b19
-regular1=e0565b
-regular2=8fc16a
-regular3=e5b25d
-regular4=5d9de5
+# The Linux console's colours (pitch black, VGA palette), magenta = zyvon
+# pink as zyvon-console-font sets it on the TTY.
+background=000000
+foreground=aaaaaa
+regular0=000000
+regular1=aa0000
+regular2=00aa00
+regular3=aa5500
+regular4=0000aa
 regular5=d70a53
-regular6=4fc1b8
-regular7=d9d6cf
-bright0=5c5954
-bright1=f2777b
-bright2=a8d98a
-bright3=f2cb85
-bright4=86b8f2
-bright5=f0457f
-bright6=79d8cf
-bright7=fbfaf7
-selection-foreground=fbfaf7
+regular6=00aaaa
+regular7=aaaaaa
+bright0=555555
+bright1=ff5555
+bright2=55ff55
+bright3=ffff55
+bright4=5555ff
+bright5=d70a53
+bright6=55ffff
+bright7=ffffff
+selection-foreground=ffffff
 selection-background=8a0736
-scrollback-indicator=1c1b19 d70a53
+scrollback-indicator=000000 d70a53
 X
 
 # ── zyvon-kb: switch console keymap AFTER login ────────

@@ -157,12 +157,16 @@ echo ===TERM
 chk term-tool "sh -n /usr/local/bin/zyvon-term && zyvon-term status | grep -q \"zyvon-term 2\""
 chk term-not-here "! zyvon-term auto </dev/null"
 chk term-hook-bash "grep -q \"zyvon-term auto && exit\" /etc/zyvon/bashrc && bash -n /etc/zyvon/bashrc"
+# A console login is the plain TTY; the modern terminal opens only on request.
+chk term-default-plain "zyvon-term status | grep -q \"At console login: off\" && zyvon-term status | grep -q \"plain TTY\""
 case "$ED" in
   2)
     chk term-plain-server "! dpkg -s foot && ! dpkg -s cage" ;;
   *)
     chk term-pkgs "dpkg -s cage && dpkg -s foot && dpkg -s fonts-jetbrains-mono && dpkg -s fonts-noto-color-emoji"
     chk term-config "XDG_RUNTIME_DIR=/tmp foot --check-config -c /etc/zyvon/foot.ini > /tmp/fc 2>&1 && ! grep -qiE \"warn|err\" /tmp/fc" || cat /tmp/fc
+    # As started by zyvon-term: pitch black, the console cell size (12x24 here).
+    chk term-tty-look "grep -qx background=000000 /etc/zyvon/foot.ini && XDG_RUNTIME_DIR=/tmp foot --check-config -c /etc/zyvon/foot.ini -o font=JetBrains\\ Mono:pixelsize=20.000 -o line-height=24px > /tmp/fc 2>&1 && ! grep -qiE \"warn|err\" /tmp/fc" || cat /tmp/fc
     chk term-fonts "fc-match \"JetBrains Mono\" | grep -q JetBrains && fc-match emoji | grep -qi \"color emoji\" && ls /var/cache/fontconfig/*cache* >/dev/null"
     chk term-fast-keeps "grep -q \"DejaVu fonts stay\" /usr/local/bin/zyvon-fast && ! grep -q zyvon-term /usr/local/bin/zyvon-fast" ;;
 esac
