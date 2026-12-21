@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.4.0"
+PACMAN_WRAPPER_VERSION="3.4.1"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -859,19 +859,29 @@ aur_plan() {
     return 0
 }
 
-# Rust: rustup when no toolchain is installed (Arch packages assume a
-# current stable compiler; Debian's rustc is pinned per release). An
-# existing Debian cargo is respected and never replaced behind your back.
+# Rust: Arch packages follow the newest stable compiler (leftwm 0.5.5
+# needs rustc 1.88; Debian 13 ships 1.85), so builds use rustup's current
+# stable. No Rust at all: Debian's rustup. Debian's rustc/cargo installed
+# (they conflict with Debian's rustup): the build user gets its own
+# upstream rustup in ~/.cargo, first on the build PATH — the system's
+# cargo stays exactly as it is. Either way "stable" is brought up to date
+# before the build (an old stable toolchain never updates by itself).
 ensure_rust() {
     grep -qx rust "$WORK/flags" || return 0
-    if ! command -v cargo >/dev/null 2>&1; then
+    if [ -x "$BUILD_HOME/.cargo/bin/rustup" ]; then
+        :
+    elif ! command -v cargo >/dev/null 2>&1; then
         log ":: installing rustup (Rust toolchain manager)"
         apt_do -qq install rustup || apt_do install rustup || return 1
+    elif ! command -v rustup >/dev/null 2>&1; then
+        log ":: Debian's $(rustc --version 2>/dev/null | cut -d' ' -f1-2) is too old for many AUR packages: installing rustup for $BUILD_USER"
+        _ri="https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+        # (rustup-init must keep its name: it picks what to do from it.)
+        run_builder "$BUILD_HOME" "_d=\$(mktemp -d) && curl --proto '=https' --tlsv1.2 -fsSL -o \$_d/rustup-init '$_ri' && curl --proto '=https' --tlsv1.2 -fsSL -o \$_d/sum '$_ri.sha256' && [ \"\$(cut -d' ' -f1 \$_d/sum)\" = \"\$(sha256sum \$_d/rustup-init | cut -d' ' -f1)\" ] && chmod +x \$_d/rustup-init && \$_d/rustup-init -y -q --profile minimal --default-toolchain none --no-modify-path; _rc=\$?; rm -rf \$_d; exit \$_rc" \
+            || warn "could not install rustup for $BUILD_USER (building with $(rustc --version 2>/dev/null))"
     fi
-    if command -v rustup >/dev/null 2>&1; then
-        run_builder "$BUILD_HOME" "rustup toolchain list 2>/dev/null | grep -q stable || rustup toolchain install stable --profile minimal; rustup default stable >/dev/null" \
-            || warn "rustup could not install the stable toolchain"
-    fi
+    run_builder "$BUILD_HOME" "command -v rustup >/dev/null || exit 0; rustup toolchain install stable --profile minimal --no-self-update && rustup default stable >/dev/null" \
+        || warn "rustup could not install or update the stable toolchain"
     return 0
 }
 
