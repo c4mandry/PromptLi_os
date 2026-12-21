@@ -298,6 +298,12 @@ libgbm|libgbm1|libgbm-dev
 vulkan-icd-loader|libvulkan1|libvulkan-dev
 libvulkan|libvulkan1|libvulkan-dev
 vulkan-headers|-|libvulkan-dev
+vulkan-driver|mesa-vulkan-drivers|-
+opengl-driver|libgl1-mesa-dri|-
+opencl-driver|mesa-opencl-icd|-
+opencl-icd-loader|ocl-icd-libopencl1|ocl-icd-opencl-dev
+libva-driver|va-driver-all|-
+vdpau-driver|vdpau-driver-all|-
 libinput|libinput10|libinput-dev
 pixman|libpixman-1-0|libpixman-1-dev
 libepoxy|libepoxy0|libepoxy-dev
@@ -356,6 +362,9 @@ go-tools|golang-go|-
 go-pie|golang-go|-
 java-runtime|default-jre|-
 java-environment|default-jdk|-
+java-runtime-headless|default-jre-headless|-
+ttf-font|fonts-dejavu-core|-
+pipewire-session-manager|wireplumber|-
 jre-openjdk|default-jre|-
 jdk-openjdk|default-jdk|-
 perl|perl|-
@@ -718,11 +727,16 @@ aur_field() { jq -r --arg k "$2" '.[$k] // empty | if type == "array" then .[] e
 
 # The AUR package that provides <name>: itself, else the most popular
 # package listing it in provides= (e.g. "rust" → none, "libfoo.so" → foo).
+# Never a graphics driver, kernel, firmware or DKMS package for such a
+# virtual name: an app needing "vulkan-driver" got nvidia-utils-beta (the
+# most voted provider), which installed NVIDIA's userspace, Xorg driver
+# and modprobe rules on a machine without NVIDIA graphics.
 aur_provider() {
     aur_info "$1" && { printf '%s' "$1"; return 0; }
     _j=$(aur_get "$AUR_URL/rpc/v5/search/$(urlenc "$1")?by=provides") || return 1
     _p=$(printf '%s' "$_j" | jq -r --arg n "$1" '
-        [.results[] | select(.OutOfDate == null)] as $r
+        [.results[] | select(.OutOfDate == null)
+            | select(.Name | test("^(nvidia|lib32-|linux($|-)|amdgpu-pro|amdvlk|mesa)|-dkms($|-)|firmware") | not)] as $r
         | ([$r[] | select(.Name == $n + "-bin")] + ($r | sort_by(-.NumVotes)))
         | .[0].Name // empty' 2>/dev/null)
     [ -n "$_p" ] || return 1
