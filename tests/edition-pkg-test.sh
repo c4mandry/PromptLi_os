@@ -68,7 +68,9 @@ sed -i "s/^pkgver = .*/pkgver = 0.1-1/" /var/lib/zyvon/aur-meta/pfetch.PKGINFO
 chk qua-detects "pacman -Qua | grep -q pfetch"
 pacman -Sua --noconfirm >/tmp/t.log 2>&1; chk sua-upgrades "! pacman -Qua | grep -q pfetch"
 echo ===QUERY; pacman -Qm; chk search-aur "pacman -Ss pfetch | grep -q aur/pfetch"
-echo ===DEBGET; pkx install beszel-agent >/tmp/t.log 2>&1; chk debget "command -v beszel-agent"
+echo ===DEBGET
+# beszel-agent is in deb-get (and as -bin in the AUR): the vendor .deb comes first, nothing is built.
+pkx install beszel-agent >/tmp/t.log 2>&1; chk debget "command -v beszel-agent && grep -qF \"[deb-get]\" /tmp/t.log && ! grep -qF \"[AUR]\" /tmp/t.log" || tail -5 /tmp/t.log
 echo ===FLAGS; chk ql "pacman -Ql bash | head -1"; chk qe "pacman -Qe | head -1"; pacman -T git; chk T "pacman -T git"; chk policy "pkx policy apt"
 echo ===PKX-APT-OPTS
 pkx -y --no-install-recommends install cowsay >/tmp/t.log 2>&1; chk pkx-opts-before-verb "dpkg -s cowsay"
@@ -148,6 +150,7 @@ S0=$(date +%s); pacman -S --noconfirm ntop >/tmp/t.log 2>&1; S1=$(date +%s)
 chk aur-gone-runtime-fast "grep -q \"needs python2\" /tmp/t.log && [ \$((S1 - S0)) -lt 120 ]"
 chk pkx-gone-python2 "! pkx install python2 >/tmp/t.log 2>&1 && grep -q \"end of life\" /tmp/t.log"
 pkx install ntop >/tmp/t.log 2>&1; chk pkx-ntop-successor "dpkg -s ntopng && grep -q \"installing ntopng instead of ntop\" /tmp/t.log && grep -q apt-stable/trixie/ /etc/apt/sources.list.d/ntop-stable.list" || tail -5 /tmp/t.log
+pkx install nvim >/tmp/t.log 2>&1; chk pkx-nvim-neovim "dpkg -s neovim && grep -q \"installing neovim instead of nvim\" /tmp/t.log"
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===TERM
 # The console terminal: foot in cage on editions 1/3/4, plain on 2.
