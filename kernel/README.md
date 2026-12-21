@@ -1,8 +1,8 @@
 # zyvon OS kernel
 
 A CachyOS-style performance kernel for zyvon OS: **BORE scheduler**, full
-preemption, 1000 Hz, `-march=x86-64-v3`, MGLRU, zswap (zstd), TCP **BBR**,
-and a hardening profile. Based on the **7.3.5** (the 7.x series, per user request — see the
+preemption, 1000 Hz, `-march=x86-64` (runs on every 64-bit x86 CPU), MGLRU, zswap (zstd),
+TCP **BBR**, and a hardening profile. Based on **7.3.8** (the 7.x series, per user request — see the
 SECURITY-AUDIT note about 7.x vs 6.12 LTS), i.e. with all stable security fixes applied.
 
 See [`SECURITY-AUDIT.md`](SECURITY-AUDIT.md) for the audit that motivates the
@@ -17,9 +17,9 @@ sudo apt install build-essential bison flex libssl-dev libelf-dev \
                  dwarves xz-utils dpkg-dev fakeroot debhelper
 
 cd PromptLi_os/kernel
-./build_kernel.sh                 # builds 7.3.5 → .deb packages
+./build_kernel.sh                 # builds 7.3.8 → .deb packages
 # or a different version / CPU level:
-VERSION=7.3.5 MARCH=x86-64-v2 ./build_kernel.sh
+VERSION=7.3.8 MARCH=x86-64-v2 ./build_kernel.sh
 ```
 
 Packages land in `$WORKDIR` (default `/var/tmp/zyvon-kernel`):
@@ -48,7 +48,7 @@ sudo reboot
 | Scheduler | BORE 7.0 (`CONFIG_SCHED_BORE=y`), EEVDF base |
 | Preemption | `PREEMPT=y` (full), `PREEMPT_DYNAMIC` for boot overrides |
 | Tick | `HZ=1000` |
-| Compiler | GCC, `-march=x86-64-v3` (override with `MARCH=`) |
+| Compiler | GCC, `-march=x86-64` (override with `MARCH=`, e.g. `x86-64-v3`) |
 | Memory | MGLRU on, zswap on with zstd, THP=madvise |
 | Network | BBR default, CAKE/FQ available |
 | Hardening | KSPP set + `ZERO_CALL_USED_REGS`, `SCHED_CORE`, `BPF_JIT_ALWAYS_ON` |
