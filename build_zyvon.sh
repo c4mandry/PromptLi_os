@@ -6,10 +6,11 @@
 # ================================================================
 set -euo pipefail
 
-# Versioning: major is set by hand and is the EDITION — 1 = fun (bash, beta
-# kernels), 2 = server (bash, sshd, nothing else), 3 = stable user (stable
-# kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
-# features/big changes; patch counts every bug fix, however small.
+# Versioning: major is set by hand and is the EDITION — 1 = Fun (bash, the
+# zyvon kernel), 2 = Server (bash, Debian kernel, sshd, no console terminal),
+# 3 = Stable (bash, Debian kernel, all drivers), 4 = Fast (fish, the zyvon
+# kernel, direct EFI-stub boot). Minor counts features/big changes; patch
+# counts every bug fix, however small.
 # VERSION: env wins; otherwise the VERSION file of the checked-out edition
 # branch (1.x … 4.x each carry one). main has none on purpose.
 if [ -z "${VERSION:-}" ] && [ -f "$(dirname "$0")/VERSION" ]; then
@@ -228,7 +229,8 @@ case "$EDITION" in
         ;;
     4)
         # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
-        # minimal), zyvon-fast pre-applied for a 2-second boot.
+        # minimal). The fast boot comes from the boot profile in the hook
+        # below and zyvon-boot (direct EFI boot); zyvon-fast is NOT applied.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
@@ -372,7 +374,7 @@ apt-get purge -y -qq \
 apt-get autoremove -y --purge -qq 2>/dev/null || true
 apt-get clean -qq 2>/dev/null || true
 
-# 2. Remove the AI assistant + python-based extras.
+# 2. Remove the python-based extras (and leftovers of older releases).
 rm -rf /opt/zyvon/tools /opt/zyvon/zyvon-wallpaper.py
 rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
 rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost
@@ -398,7 +400,8 @@ done
 if dpkg -s wpasupplicant >/dev/null 2>&1; then
     rm -f /etc/systemd/system/wpa_supplicant.service
 fi
-# One getty only (tty1), no fbterm — plain console login.
+# Six consoles as in the image; tty1 gets Debian's own agetty (the
+# zyvon-getty drop-in goes; zyvon-norm puts it back).
 mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 rm -rf /etc/systemd/system/getty@tty1.service.d
@@ -1930,12 +1933,13 @@ mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/zyvon-mouse-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service"
 
 # ── zyvon-term: the modern terminal on the local console ──
-# A console login (tty1-tty12) starts foot full screen in cage: a real
-# font, true colour, emoji, mouse selection and scrollback. The plain
-# Linux console has had no scrollback since kernel 5.9 and draws only 512
-# glyphs. fbterm is NOT used anywhere: its keyboard input is broken on
-# modern kernels. foot is CPU-rendered (pixman), so no GPU driver can stop
-# it; anything that does fail leaves the plain console, once per boot.
+# On request (`zyvon-term`, or at every console login after `zyvon-term
+# on`) it starts foot full screen in cage: a real font, true colour, emoji,
+# mouse selection and scrollback. A console login itself is the plain TTY.
+# The plain Linux console has had no scrollback since kernel 5.9 and draws
+# only 512 glyphs. fbterm is NOT used anywhere: its keyboard input is
+# broken on modern kernels. foot is CPU-rendered (pixman), so no GPU driver
+# can stop it; anything that does fail leaves the plain console, once per boot.
 cat > "$INCLUDES/usr/local/bin/zyvon-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-term"
 #!/bin/sh
 # zyvon OS — the modern terminal on the local console, on request.
@@ -2729,9 +2733,9 @@ echo "  [*] Removing live-config tty autologin generator..."
 rm -f /lib/systemd/system-generators/live-config-getty-generator
 
 # ── Serial console: use the same TERM as the VGA console ──
-# serial-getty@.service defaults to TERM=vt220, which makes zsh's prompt
-# rendering unreliable (glitched prompts / wedged line editor on some
-# clients). TERM=linux gives the plain ASCII prompt everywhere.
+# serial-getty@.service defaults to TERM=vt220, which made the shell's
+# prompt rendering unreliable (glitched prompts / wedged line editor on
+# some clients). TERM=linux gives the plain ASCII prompt everywhere.
 mkdir -p /etc/systemd/system/serial-getty@.service.d
 printf '[Service]\nEnvironment=TERM=linux\n' > /etc/systemd/system/serial-getty@.service.d/term.conf
 # Installed systems boot with console=ttyS0, so systemd starts a serial login
@@ -2892,9 +2896,9 @@ usermod -s "\$DEFAULT_SHELL" zyvon 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
 # Edition 4 (Fast): fast boot profile — short systemd timeouts.
-# fish stays the shell; zyvon-fast is NOT pre-applied (it would replace
-# fish with bash). Nothing is masked: bluez ships in this edition and only
-# starts on demand anyway, so masking would break bluetooth for no boot gain.
+# zyvon-fast is NOT pre-applied (it purges the tool stack this edition
+# ships). Nothing is masked: bluez ships in this edition and only starts on
+# demand anyway, so masking would break bluetooth for no boot gain.
 if [ "$EDITION" = 4 ]; then
     mkdir -p /etc/systemd/system.conf.d
     cat > /etc/systemd/system.conf.d/10-fastboot.conf << 'FB'
