@@ -2,15 +2,15 @@
 //!
 //! One command for everything: Debian packages (apt), AUR packages
 //! (built with makepkg into native .debs by the zyvon pacman wrapper, which is what
-//! makes `yay`/`paru` work natively too), and — as a last resort — the
-//! prebuilt Chaotic-AUR repo. Search covers Debian + AUR in parallel, then
+//! makes `yay`/`paru` work natively too), vendor .debs through deb-get, and —
+//! as a last resort — the prebuilt Chaotic-AUR repo. Search covers Debian + AUR in parallel, then
 //! falls back to Chaotic-AUR and the other Debian suites on
 //! packages.debian.org. Everything else delegates to the backend that owns
 //! it — pkx is the single fast entry point.
 //!
 //! Commands (all have short aliases):
 //!   pkx search <query>     apt + AUR in parallel
-//!   pkx install <pkg...>   apt first, AUR when the package isn't in Debian
+//!   pkx install <pkg...>   apt first, then deb-get, then the AUR
 //!   pkx remove <pkg...>    remove packages
 //!   pkx update             apt update+upgrade, then refresh AUR packages
 //!   pkx list [--aur]       installed packages (* = built from AUR)
@@ -34,9 +34,9 @@ fn usage() {
 \n\
 Everything installs through one command, tried in this order:\n\
   1. apt       Debian packages (main + whatever suites are enabled)\n\
-  2. pacman    AUR packages + their AUR deps, built with makepkg (yay/paru work too)\n\
-  3. deb-get   third-party Debian packages (GitHub releases, vendor repos;\n\
+  2. deb-get   ready-made vendor .debs (Chrome, VS Code, Zoom, GitHub releases;\n\
                deb-get itself is installed on the fly when needed)\n\
+  3. pacman    AUR packages + their AUR deps, built with makepkg (yay/paru work too)\n\
   4. yay       prebuilt Chaotic-AUR packages (converted to .deb on install)\n\
 \n\
 Usage: pkx <command> [args]\n\
@@ -641,7 +641,7 @@ fn zyvon_extra_in(dir: &str, pkg: &str) -> Option<String> {
 /// discontinued programs (their successor), other distributions' names,
 /// and command names. Used only when apt cannot install the typed name and
 /// zyvon has no extras script for it.
-const SUCCESSORS: [(&str, &str, &str); 11] = [
+const SUCCESSORS: &[(&str, &str, &str)] = &[
     (
         "ntop",
         "ntopng",
@@ -653,10 +653,26 @@ const SUCCESSORS: [(&str, &str, &str); 11] = [
     ("docker", "docker.io", "Debian's Docker engine is the docker.io package"),
     ("chromium-browser", "chromium", "Debian's Chromium package is called chromium"),
     ("ifconfig", "net-tools", "ifconfig comes with net-tools"),
+    ("netstat", "net-tools", "netstat comes with net-tools"),
     ("python", "python3", "Debian's Python is python3"),
     ("python-pip", "python3-pip", "pip for Debian's Python is python3-pip"),
+    ("pip", "python3-pip", "pip for Debian's Python is python3-pip"),
+    ("pip3", "python3-pip", "pip for Debian's Python is python3-pip"),
     ("java", "default-jdk", "Debian's Java (OpenJDK) is default-jdk"),
     ("openjdk", "default-jdk", "Debian's Java (OpenJDK) is default-jdk"),
+    ("node", "nodejs", "Debian's Node.js is nodejs"),
+    ("yarn", "yarnpkg", "Debian's Yarn is yarnpkg (the command is yarnpkg)"),
+    ("rust", "cargo", "Debian's Rust is rustc + cargo; cargo brings both"),
+    ("nvim", "neovim", "nvim is the neovim package"),
+    ("tldr", "tealdeer", "Debian's tldr client is tealdeer (the command is tldr)"),
+    // Vendor apps: their own .deb and apt repository, through deb-get.
+    ("vscode", "code", "Visual Studio Code is the code package, from Microsoft's repository"),
+    ("visual-studio-code", "code", "Visual Studio Code is the code package, from Microsoft's repository"),
+    ("google-chrome", "google-chrome-stable", "Google Chrome is google-chrome-stable, from Google's repository"),
+    ("chrome", "google-chrome-stable", "Google Chrome is google-chrome-stable, from Google's repository"),
+    ("spotify", "spotify-client", "Spotify's Linux app is spotify-client, from Spotify's repository"),
+    ("brave", "brave-browser", "Brave is brave-browser, from Brave's repository"),
+    ("teams", "teams-for-linux", "Microsoft ended Teams for Linux; teams-for-linux is the maintained client"),
 ];
 
 /// Names that cannot work on Debian 13 at all, with the reason.
@@ -981,10 +997,31 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             }
         }
 
-        // 2. The pacman wrapper: Arch names mapped to Debian (python-foo →
+        // 2. deb-get: the vendor's own ready-made .deb (Chrome, VS Code,
+        //    Zoom, Spotify, GitHub releases). Before the AUR: no compiling,
+        //    and vendor repositories keep it updated through apt.
+        if !ok {
+            let manifest = debget_manifest();
+            let in_debget = manifest
+                .as_deref()
+                .map(|m| debget_exists(pkg, m))
+                .unwrap_or(false);
+            if in_debget {
+                if ensure_tools(&[("curl", "curl"), ("jq", "jq")])
+                    && debget_install(pkg)
+                    && pkg_installed(pkg)
+                {
+                    ok = true;
+                } else {
+                    eprintln!("pkx: deb-get failed for {pkg} — trying the AUR");
+                }
+            }
+        }
+
+        // 3. The pacman wrapper: Arch names mapped to Debian (python-foo →
         //    python3-foo, gtk3 → libgtk-3-0t64, …), else the AUR — built with
         //    makepkg together with its whole AUR dependency tree. pkx keeps
-        //    the Chaotic-AUR step for itself (after deb-get), so the wrapper
+        //    the Chaotic-AUR step for itself (after the AUR), so the wrapper
         //    is told to skip it.
         if !ok {
             if let Some(pacman_bin) = aur_backend() {
@@ -1033,26 +1070,6 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             }
         }
 
-        // 3. deb-get (third-party Debian packages).
-        if !ok {
-            let manifest = debget_manifest();
-            let in_debget = manifest
-                .as_deref()
-                .map(|m| debget_exists(pkg, m))
-                .unwrap_or(false);
-            if in_debget {
-                println!("[deb-get] installing {pkg}…");
-                if ensure_tools(&[("curl", "curl"), ("jq", "jq")])
-                    && debget_install(pkg)
-                    && pkg_installed(pkg)
-                {
-                    ok = true;
-                } else {
-                    eprintln!("pkx: deb-get failed for {pkg}");
-                }
-            }
-        }
-
         // 4. Chaotic-AUR (prebuilt Arch packages, converted to .deb).
         if !ok {
             let hit = chaotic_index()
@@ -1075,7 +1092,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         }
 
         if !ok {
-            eprintln!("pkx: could not install '{pkg}' (apt, AUR, deb-get, Chaotic-AUR)");
+            eprintln!("pkx: could not install '{pkg}' (apt, deb-get, AUR, Chaotic-AUR)");
             failed = true;
         } else {
             session_setup(pkg);
@@ -1588,7 +1605,7 @@ fn chaotic_install(pkg: &str, file: &str) -> bool {
 }
 
 /// deb-get's package manifest (one package name per line, `#` = disabled).
-/// Cached under /tmp for 10 minutes. deb-get is step 3 of the install
+/// Cached under /tmp for 10 minutes. deb-get is step 2 of the install
 /// order: third-party Debian packages (GitHub releases, vendor repos).
 fn debget_manifest() -> Option<String> {
     let cache = "/tmp/pkx-debget-manifest.txt";
@@ -1873,14 +1890,21 @@ mod tests {
     fn successors_and_gone_names() {
         assert_eq!(successor("ntop").map(|s| s.0), Some("ntopng"));
         assert_eq!(successor("youtube-dl").map(|s| s.0), Some("yt-dlp"));
+        assert_eq!(successor("vscode").map(|s| s.0), Some("code"));
+        assert_eq!(successor("google-chrome").map(|s| s.0), Some("google-chrome-stable"));
         assert_eq!(successor("ntopng"), None);
         assert_eq!(successor("sl"), None);
+        // firefox and fd come from deb-get under their own names.
+        assert_eq!(successor("firefox"), None);
+        assert_eq!(successor("fd"), None);
         assert!(gone("python2").is_some());
         assert!(gone("python3").is_none());
-        // No successor points at another renamed or gone name.
-        for (_, new, _) in SUCCESSORS {
+        // No successor points at another renamed or gone name, and every
+        // old name is listed once.
+        for (i, (old, new, _)) in SUCCESSORS.iter().enumerate() {
             assert!(successor(new).is_none(), "{new} is renamed again");
             assert!(gone(new).is_none(), "{new} is gone");
+            assert!(!SUCCESSORS[..i].iter().any(|(o, _, _)| o == old), "{old} twice");
         }
     }
 
