@@ -1041,9 +1041,17 @@ install_deb_file() {
 
 # Shared-library dependencies of the ELF files under <root>, computed by
 # Debian's own dpkg-shlibdeps (accurate versions, t64 names, …).
+# dpkg-shlibdeps gives up on EVERY file when one library cannot be found
+# (an optional plugin's, or one Debian does not have), which used to leave
+# the package with no library dependencies at all. Files that need a
+# missing library are set aside — listed in <root>.missing as
+# "soname elf-format file" lines for the caller — and the rest is
+# computed again. (Big packages take several dpkg-shlibdeps runs: xargs
+# splits the file list, and every run's result counts.)
 shlib_depends() {
-    command -v dpkg-shlibdeps >/dev/null 2>&1 || return 0
     _root="$1"
+    : > "$_root.missing"
+    command -v dpkg-shlibdeps >/dev/null 2>&1 || return 0
     _elfs=$(find "$_root" -path "$_root/DEBIAN" -prune -o -type f -size +0 -print 2>/dev/null | while IFS= read -r _f; do
         [ "$(head -c 4 "$_f" 2>/dev/null | tail -c 3)" = ELF ] && printf '%s\n' "$_f"
     done)
@@ -1052,10 +1060,70 @@ shlib_depends() {
     _t=$(mktemp -d) || return 0
     mkdir -p "$_t/debian"
     printf 'Source: zyvon-aur\n\nPackage: zyvon-aur\nArchitecture: any\n' > "$_t/debian/control"
-    # shellcheck disable=SC2086
-    (cd "$_t" && printf '%s\n' "$_elfs" | xargs -r -d '\n' dpkg-shlibdeps -O --ignore-missing-info --warnings=0 $_libdirs -e 2>/dev/null) \
-        | sed -n 's/^shlibs:Depends=//p' | head -1
+    printf '%s\n' "$_elfs" > "$_t/elfs"
+    for _try in 1 2 3; do
+        [ -s "$_t/elfs" ] || break
+        # shellcheck disable=SC2086
+        if (cd "$_t" && xargs -r -d '\n' dpkg-shlibdeps -O --ignore-missing-info --warnings=0 $_libdirs -e < elfs) \
+                > "$_t/out" 2> "$_t/err"; then
+            sed -n 's/^shlibs:Depends=//p' "$_t/out" | tr ',' '\n' | sed 's/^ *//' | join_list
+            break
+        fi
+        # dpkg-shlibdeps: error: cannot find library libssl.so.4 needed by
+        # /var/tmp/…/usr/bin/paru (ELF format: 'elf64-x86-64' abi: …; RPATH: '')
+        sed -n "s/.*cannot find library \([^ ]*\) needed by \(.*\) (ELF format: '\([^']*\)'.*/\1 \3 \2/p" \
+            "$_t/err" > "$_t/miss"
+        [ -s "$_t/miss" ] || break
+        cat "$_t/miss" >> "$_root.missing"
+        cut -d' ' -f3- "$_t/miss" | sort -u > "$_t/drop"
+        grep -vxF -f "$_t/drop" "$_t/elfs" > "$_t/rest" || true
+        mv -f "$_t/rest" "$_t/elfs"
+    done
     rm -rf "$_t"
+}
+
+# soname_packages <soname...>: "soname package" for every library a Debian
+# package ships (Debian's file index; prints nothing when it is unavailable).
+soname_packages() {
+    [ "$#" -gt 0 ] || return 0
+    [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 0
+    contents_fetch 2>/dev/null || return 0
+    zcat "$CONTENTS" 2>/dev/null | awk -v want="$*" '
+        BEGIN {
+            n = split(want, w, " ")
+            for (i = 1; i <= n; i++) {
+                k["usr/lib/x86_64-linux-gnu/" w[i]] = w[i]; k["lib/x86_64-linux-gnu/" w[i]] = w[i]
+                k["usr/lib/" w[i]] = w[i]
+            }
+        }
+        ($1 in k) && !(k[$1] in seen) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print k[$1], p; seen[k[$1]] = 1 }'
+}
+
+# missing_lib_packages <list> <pkgname>: <list> holds the "soname format
+# file" lines shlib_depends set aside (libraries no installed package
+# provides). Prints the Debian packages that ship them (more Depends) and
+# fails when a program — not just a plugin library or a 32-bit helper —
+# needs a library Debian does not have at all: prebuilt for a newer Arch
+# Linux (paru-bin: libalpm.so.16, libssl.so.4), it could not even start.
+missing_lib_packages() {
+    _ml="$1"; _mp="$2"
+    _sonames=$(awk '{ print $1 }' "$_ml" | sort -u | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    _found=$(soname_packages $_sonames)
+    printf '%s\n' "$_found" | awk 'NF == 2 { print $2 }' | join_list
+    _fatal=""
+    for _so in $_sonames; do
+        printf '%s\n' "$_found" | awk -v s="$_so" '$1 == s { f = 1 } END { exit !f }' && continue
+        if awk -v s="$_so" '$1 == s && $2 == "elf64-x86-64" { $1 = ""; $2 = ""; print }' "$_ml" \
+                | grep -qvE '\.so(\.[0-9]+)*$'; then
+            _fatal="$_fatal $_so"
+        else
+            warn "$_mp: $_so is not in Debian — the parts of $_mp that need it will not load"
+        fi
+    done
+    [ -z "$_fatal" ] && return 0
+    warn "$_mp cannot run on this system: it needs$_fatal, which Debian $(sed 's/\..*//' /etc/debian_version 2>/dev/null) does not have (it was built for a newer Arch Linux)"
+    return 1
 }
 
 # Maintainer script: the Arch .INSTALL functions + libalpm hook equivalents.
@@ -1199,6 +1267,19 @@ install_arch_archive() {
             done | grep -vx "$_debname" | join_list)
         _shl=$(shlib_depends "$_tmp")
         [ -n "$_shl" ] && _deps="${_deps:+$_deps, }$_shl"
+        # Libraries nothing installed provides: the Debian packages that ship
+        # them become dependencies (apt installs them with the .deb); a
+        # program needing one that Debian lacks is refused, so the caller
+        # can try the source build or another source instead.
+        if [ -s "$_tmp.missing" ]; then
+            if ! _lp=$(missing_lib_packages "$_tmp.missing" "$_pkgname"); then
+                rm -rf "$_tmp" "$_tmp.missing"; rm -f "$_install_script"
+                REFUSED="$REFUSED $_pkgname"
+                return 1
+            fi
+            [ -n "$_lp" ] && _deps="${_deps:+$_deps, }$_lp"
+        fi
+        rm -f "$_tmp.missing"
     fi
 
     _provides=$(printf '%s\n' "$_info" | sed -n 's/^provides = //p' | sed 's/[<>=].*//' \
@@ -1599,6 +1680,9 @@ PACMAN_NODEPS=0
 PACMAN_DEVEL=0
 PACMAN_ASDEPS=0
 PACMAN_OVERWRITE=""
+# Packages refused in this run because their programs cannot start here
+# (missing_lib_packages): not tried again as <name>-bin fallbacks.
+REFUSED=""
 
 OP=""
 for _a in "$@"; do
@@ -1668,7 +1752,7 @@ esac
 
 NEED_ROOT=1
 case "$OP" in
-    -Q*|-Ss*|-Si*|-T*|-F*|-V|-h|help|"") NEED_ROOT=0 ;;
+    -Q*|-Ss*|-Si*|-T*|-F*|-V|-h|help|""|--zyvon-check-libs) NEED_ROOT=0 ;;
 esac
 
 if [ "$(id -u)" -ne 0 ] && [ "$NEED_ROOT" -eq 1 ]; then
@@ -1871,6 +1955,22 @@ case "$OP" in
         done
         ;;
 
+    --zyvon-check-libs)
+        # Debug/test: the library dependencies of an unpacked package tree,
+        # as the .deb conversion computes them. Exit 1 = would be refused.
+        _d="${2:-}"; _n="${3:-$(basename "${2:-pkg}")}"
+        [ -d "$_d" ] || { warn "usage: pacman --zyvon-check-libs <dir> [name]"; exit 2; }
+        _shl=$(shlib_depends "$_d")
+        _rc=0; _lp=""
+        if [ -s "$_d.missing" ]; then
+            _lp=$(missing_lib_packages "$_d.missing" "$_n") || _rc=1
+            sed 's/^/missing: /' "$_d.missing"
+        fi
+        rm -f "$_d.missing"
+        printf 'depends: %s\n' "$(printf '%s\n%s\n' "$_shl" "$_lp" | tr ',' '\n' | sed 's/^ *//' | join_list)"
+        exit "$_rc"
+        ;;
+
     --zyvon-builddeps)
         # Install the Debian packages a PKGBUILD needs to build (used by the
         # makepkg shim; AUR-only deps are left to the AUR helper).
@@ -1904,6 +2004,9 @@ case "$OP" in
     -U)
         shift
         _failed=0; _skip=0
+        # dpkg-shlibdeps computes the library dependencies of the converted
+        # package (and finds the libraries Debian does not have).
+        command -v dpkg-shlibdeps >/dev/null 2>&1 || apt_do -qq install dpkg-dev >/dev/null 2>&1 || true
         for _f in "$@"; do
             if [ "$_skip" -eq 1 ]; then _skip=0; continue; fi
             case "$_f" in
