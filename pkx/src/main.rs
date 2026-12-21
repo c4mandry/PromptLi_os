@@ -128,6 +128,13 @@ unsafe extern "C" {
     fn libc_geteuid() -> u32;
     #[link_name = "signal"]
     fn libc_signal(sig: i32, handler: usize) -> usize;
+    #[link_name = "isatty"]
+    fn libc_isatty(fd: i32) -> i32;
+}
+
+/// Is someone at a terminal to answer questions (stdin is a tty)?
+fn stdin_is_tty() -> bool {
+    unsafe { libc_isatty(0) == 1 }
 }
 
 const SIGPIPE: i32 = 13;
@@ -1703,7 +1710,27 @@ fn debget_install(pkg: &str) -> bool {
     // not prevent an install that may still be cached.
     let _ = run(&["deb-get", "update"], true);
     println!("[deb-get] installing {pkg}…");
-    run(&["deb-get", "install", pkg], true) == 0
+    let mut cmd = Command::new("deb-get");
+    cmd.args(["install", pkg]);
+    if let Some((k, v)) = debget_env(stdin_is_tty()) {
+        cmd.env(k, v);
+    }
+    match cmd.status() {
+        Ok(st) => st.code() == Some(0),
+        Err(e) => {
+            eprintln!("pkx: failed to run deb-get: {e}");
+            false
+        }
+    }
+}
+
+/// deb-get asks before it installs an app with a licence to accept
+/// (Chrome, …). With nobody at a terminal that question reads end-of-file,
+/// counts as "no", and the install failed; deb-get skips it under
+/// DEBIAN_FRONTEND=noninteractive — the install command is the consent, as
+/// with apt -y. At a terminal the user is asked, as deb-get intends.
+fn debget_env(tty: bool) -> Option<(&'static str, &'static str)> {
+    (!tty).then_some(("DEBIAN_FRONTEND", "noninteractive"))
 }
 
 /// Map a command token to an operation (pure — unit-tested, used by main).
@@ -2091,5 +2118,13 @@ mod tests {
         assert!(debget_search("absent", manifest).is_empty());
         // The URL header line must never match as a package.
         assert!(debget_search("raw.githubusercontent", manifest).is_empty());
+    }
+
+    #[test]
+    fn debget_licence_question_without_a_terminal() {
+        // No terminal: deb-get must not ask (the answer would be EOF = no).
+        assert_eq!(debget_env(false), Some(("DEBIAN_FRONTEND", "noninteractive")));
+        // At a terminal the user answers deb-get's question.
+        assert_eq!(debget_env(true), None);
     }
 }
