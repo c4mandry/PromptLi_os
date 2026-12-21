@@ -578,10 +578,10 @@ X
 # wait, the EFI partition mounted on use, no boot-time jobs, one firmware
 # entry "zyvon OS". The installer runs it; its timer (30 s after boot)
 # finishes machines that were updated, and keeps the firmware entries tidy.
-install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-tune" "$INCLUDES/usr/local/sbin/zyvon-boot-tune"
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-tune" "$INCLUDES/usr/local/sbin/zyvon-boot-tune"
 mkdir -p "$INCLUDES/etc/systemd/system/timers.target.wants"
 for u in zyvon-boot-tune.service zyvon-boot-tune.timer; do
-    install -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u" "$INCLUDES/etc/systemd/system/$u"
+    install -D -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u" "$INCLUDES/etc/systemd/system/$u"
 done
 ln -sf /etc/systemd/system/zyvon-boot-tune.timer \
     "$INCLUDES/etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer"
