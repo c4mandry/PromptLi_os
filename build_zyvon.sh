@@ -1444,10 +1444,21 @@ apt-get update -o Dir::Etc::sourcelist="$LIST" -o Dir::Etc::sourceparts=- \
     -o APT::Get::List-Cleanup=0 -qq
 echo "[ntopng] installing (ntopng, its data files and redis)"
 DEBIAN_FRONTEND=noninteractive apt-get install -y ntopng
+# The web address from ntopng's own config (ntop's package: -w=0, i.e. no
+# plain HTTP, and -W=3001, HTTPS with a self-signed certificate).
+CONF=/etc/ntopng/ntopng.conf
+HTTP=$(sed -n 's/^-w=//p' "$CONF" 2>/dev/null | tail -1)
+HTTPS=$(sed -n 's/^-W=//p' "$CONF" 2>/dev/null | tail -1)
 echo
 echo "ntopng is installed and runs as a service (ntopng.service)."
-echo "Open http://localhost:3000 in a browser; the first login is admin / admin."
-echo "Settings: /etc/ntopng/ntopng.conf (e.g. -i=<interface> to watch one interface)."
+if [ -n "$HTTP" ] && [ "$HTTP" != 0 ]; then
+    echo "Open http://localhost:${HTTP##*:} in a browser; the first login is admin / admin."
+else
+    echo "Open https://localhost:${HTTPS:-3001} in a browser (its certificate is self-signed:"
+    echo "the browser warns once). The first login is admin / admin."
+fi
+echo "Settings: $CONF (e.g. -i=<interface> to watch one interface), then"
+echo "sudo systemctl restart ntopng."
 X
 chmod 755 "$INCLUDES/usr/share/zyvon/extras/ntopng.sh"
 
