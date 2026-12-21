@@ -213,7 +213,9 @@ systemd-zram-generator earlyoom"
 # real font, colour emoji, true colour and scrollback. cage brings Mesa
 # (the GPU drivers X and Wayland use, too). Editions 1, 3 and 4; the
 # Server edition keeps the plain console.
-PKG_TERM="cage foot fonts-jetbrains-mono fonts-noto-color-emoji"
+# fontconfig (fc-cache): the font cache, so foot does not scan every font
+# at each start; listed so the build's final autoremove keeps it.
+PKG_TERM="cage foot fontconfig fonts-jetbrains-mono fonts-noto-color-emoji"
 
 case "$EDITION" in
     2)
@@ -1331,7 +1333,7 @@ fi
 if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/term-1" ] && \
    [ "$ED" != 2 ] && [ -f /etc/zyvon/foot.ini ]; then
     NEED=""
-    for p in cage foot fonts-jetbrains-mono fonts-noto-color-emoji; do
+    for p in cage foot fontconfig fonts-jetbrains-mono fonts-noto-color-emoji; do
         dpkg -s "$p" >/dev/null 2>&1 || NEED="$NEED $p"
     done
     if [ -z "$NEED" ] || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
