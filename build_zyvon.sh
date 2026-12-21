@@ -1589,6 +1589,9 @@ if [ "$EDITION" = 4 ]; then
 mkdir -p "$INCLUDES/etc/fish/conf.d"
 cat > "$INCLUDES/etc/fish/conf.d/zyvon.fish" << 'X'
 # zyvon OS (Fast edition) — fish config.
+# Admin tools on the PATH, as in the other editions (Arch-style): fish does
+# not read /etc/profile.d, so sysctl, swapon, fdisk … were missing for users.
+fish_add_path -g /usr/local/sbin /usr/sbin
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 # Plain console: zyvon pink palette + a pink mouse pointer, re-applied
 # before each prompt because `reset` restores the kernel defaults. Printed
