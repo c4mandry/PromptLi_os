@@ -924,6 +924,18 @@ w- /sys/module/zswap/parameters/enabled - - - - N
 w- /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000
 X
 
+# ── PC speaker: one driver, no fake sound card ──
+# The PC speaker has two drivers that register under the same name:
+# pcspkr (the console beep) and snd_pcsp (an ALSA "sound card" that only
+# beeps, and can end up as the default card). udev loads both, the second
+# fails with "Driver 'pcspkr' is already registered" at every boot.
+mkdir -p "$INCLUDES/etc/modprobe.d"
+cat > "$INCLUDES/etc/modprobe.d/zyvon-pcspkr.conf" << 'X'
+# zyvon OS: the PC speaker keeps its plain beep driver (pcspkr); the ALSA
+# one registers under the same name and only fails ("already registered").
+blacklist snd_pcsp
+X
+
 # ── sudo: commands run on your own terminal ──
 # Since sudo 1.9.14 (use_pty) every command runs in a pseudo-terminal of
 # sudo's own, with the real terminal switched to raw mode meanwhile. All
@@ -2963,6 +2975,7 @@ UPDATE_SIZE=0
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/zram-generator.conf etc/systemd/system/earlyoom.service.d etc/tmpfiles.d/zyvon-memory.conf \
+  etc/modprobe.d/zyvon-pcspkr.conf \
   etc/sudoers.d/zyvon-tty etc/profile.d/zyvon-ssh-agent.sh etc/ssh/ssh_config.d/zyvon.conf \
   etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
   usr/share/consolefonts/zyvon16.psf.gz \
