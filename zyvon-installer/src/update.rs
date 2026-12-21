@@ -25,6 +25,33 @@ fn run_apt(args: &[&str]) -> io::Result<i32> {
     Ok(code)
 }
 
+/// `apt-get upgrade` arguments. --with-new-pkgs: Debian's kernel packages
+/// carry the ABI in their name (linux-image-6.12.122+deb13-amd64), so every
+/// kernel update needs a NEW package and plain `apt-get upgrade` keeps
+/// linux-image-amd64 back forever (editions 2 and 3 never got a kernel
+/// fix). It still never removes anything. No questions in the middle of an
+/// update: config files keep the local version, like pkx does.
+const APT_UPGRADE: &[&str] = &[
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+    "upgrade",
+    "--with-new-pkgs",
+    "-y",
+];
+
+fn run_apt_upgrade() -> io::Result<i32> {
+    let status = std::process::Command::new(proc::resolve_cmd("apt-get"))
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("APT_LISTCHANGES_FRONTEND", "none")
+        .args(APT_UPGRADE)
+        .status()?;
+    status
+        .code()
+        .ok_or_else(|| io::Error::other("apt-get was terminated by a signal"))
+}
+
 /// Read the configured site URL (from install.json via *state*, else the
 /// default) so machines enrolled against a custom --site keep updating from
 /// that host.
@@ -125,12 +152,13 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
         println!("Checking for updates (package lists from the last refresh) ...");
     }
 
-    // Count upgradable packages without committing anything.
+    // Count upgradable packages without committing anything (the same
+    // upgrade --apply does, new kernel packages included).
     let out = proc::run_capture_combined(
         "sh",
         &[
             "-c",
-            "apt-get -s upgrade 2>/dev/null | grep -c '^Inst ' || true",
+            "apt-get -s upgrade --with-new-pkgs 2>/dev/null | grep -c '^Inst ' || true",
         ],
     );
     let count = out.trim();
@@ -154,7 +182,7 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
 pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     // 1. apt upgrade first (the base Debian packages).
     println!("Updating zyvon OS (apt-get upgrade) ...");
-    let code = run_apt(&["upgrade", "-y"])?;
+    let code = run_apt_upgrade()?;
 
     // 2. Then the zyvon release layer, if a newer release exists.
     // The manifest is fetched once and reused for both the version check
