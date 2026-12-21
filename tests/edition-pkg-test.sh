@@ -216,6 +216,11 @@ printf "#!/bin/sh\ntrue\n" > /usr/local/sbin/promptli-demo.sh; chmod 755 /usr/lo
 printf "[Service]\nExecStart=/usr/local/sbin/promptli-demo.sh\n" > /etc/systemd/system/promptli-demo.service
 zyvon-migrate > /tmp/mig.log 2>&1
 chk migrate-sbin-refs "grep -qx ExecStart=/usr/local/sbin/zyvon-demo.sh /etc/systemd/system/zyvon-demo.service && test -x /usr/local/sbin/zyvon-demo.sh && ! test -e /usr/local/sbin/promptli-demo.sh" || cat /tmp/mig.log
+echo ===UPDATE-CMD
+# One update command (pkx -Syu). zyvon-update --check needs no root: as a user
+# it must not hit apt locks (it used to, and every other step asked polkit).
+chk update-help-pkx "zyvon-update --help | grep -q \"sudo pkx -Syu\""
+chk update-check-user "su - zyvon -c \"zyvon-update --check\" </dev/null > /tmp/uc.log 2>&1 && ! grep -qiE \"lock|permission denied\" /tmp/uc.log" || cat /tmp/uc.log
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
 rc=${rc:-0}
