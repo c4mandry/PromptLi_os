@@ -38,18 +38,25 @@ fn run_update(args: &[String]) -> i32 {
     // Anything but the known options must never start an update (it used
     // to: `zyvon-update --help` applied the latest release).
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "zyvon-update — update zyvon OS (packages + the zyvon release layer)\n\
-\n\
-Usage: sudo zyvon-update [--check | --apply | --fix-identity]\n\
-\n\
-  (no option), --apply  apt upgrade, then the newest release of THIS edition\n\
-                        (small update payload, sha256-verified); reboot after\n\
-  --check               only report whether a newer release exists\n\
-  --fix-identity        restore the zyvon os-release / branding\n\
-  -h, --help            this help\n\
-\n\
-Same as: pkx -Syu  /  pacman -Syu"
+        print!(
+            "{}",
+            concat!(
+                "zyvon-update — update zyvon OS\n",
+                "\n",
+                "The everyday command is:  sudo pkx -Syu   (or pkx -Syu, pkx -iyu)\n",
+                "It updates everything in one go; you never need zyvon-update.\n",
+                "\n",
+                "Usage: zyvon-update [--check | --apply | --fix-identity]\n",
+                "\n",
+                "  (no option)     the same as pkx -Syu: Debian packages, the newest\n",
+                "                  release of this edition, then AUR packages\n",
+                "  --apply         only Debian packages + the release (pkx -Syu runs it)\n",
+                "  --check         only report whether a newer release exists\n",
+                "  --fix-identity  restore the zyvon os-release / branding\n",
+                "  -h, --help      this help\n",
+                "\n",
+                "Asks for your password once (sudo), never once per step.\n",
+            )
         );
         return 0;
     }
@@ -62,6 +69,23 @@ Same as: pkx -Syu  /  pacman -Syu"
     }
     let check = args.iter().any(|a| a == "--check");
     let fix_identity = args.iter().any(|a| a == "--fix-identity");
+    let apply = args.iter().any(|a| a == "--apply");
+    // Everything but --check changes the system. Run as a normal user, each
+    // step's systemctl call used to raise its own polkit password prompt
+    // (and apt failed with code 100): become root once, here, instead.
+    if !check && !is_root() {
+        reexec_root();
+    }
+    // Plain `zyvon-update` is the whole update, exactly `pkx -Syu`, so it
+    // does not matter which of the two people type. pkx itself runs
+    // `zyvon-update --apply` for the release part (no loop).
+    if !check && !fix_identity && !apply {
+        if let Some(pkx) = find_in_path("pkx") {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(&pkx).arg("-Syu").exec();
+            eprintln!("zyvon-update: could not start pkx ({err}); updating without it");
+        }
+    }
     // Machine state from install time (site URL used for the release layer).
     let state: Option<crate::common::InstallState> =
         std::fs::read_to_string("/etc/zyvon/install.json")
@@ -83,6 +107,33 @@ Same as: pkx -Syu  /  pacman -Syu"
             1
         }
     }
+}
+
+unsafe extern "C" {
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
+}
+
+fn is_root() -> bool {
+    unsafe { libc_geteuid() == 0 }
+}
+
+/// Run this same command again under sudo: one password prompt for the
+/// whole update.
+fn reexec_root() -> ! {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe().unwrap_or_else(|_| "zyvon-update".into());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let err = std::process::Command::new("sudo").arg(&exe).args(&args).exec();
+    eprintln!("zyvon-update: root is needed and sudo failed: {err}");
+    std::process::exit(1);
+}
+
+fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 fn run_installer(args: &[String]) -> i32 {

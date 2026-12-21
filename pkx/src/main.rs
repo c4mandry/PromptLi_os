@@ -876,7 +876,7 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
 /// Hand a pacman operation to zyvon's pacman as typed (it elevates itself).
 fn pacman_passthrough(args: &[String]) -> ! {
     let Some(bin) = aur_backend() else {
-        eprintln!("pkx: zyvon's pacman is not installed (reinstall with: sudo zyvon-update)");
+        eprintln!("pkx: zyvon's pacman is not installed (it comes back with: sudo pkx -Syu)");
         exit(1);
     };
     let err = Command::new(&bin).args(args).exec();
