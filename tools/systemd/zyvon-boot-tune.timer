@@ -1,0 +1,9 @@
+[Unit]
+Description=zyvon: check the boot settings 30 s after boot (off the way to the login)
+ConditionPathExists=!/run/live/medium
+
+[Timer]
+OnBootSec=30s
+
+[Install]
+WantedBy=timers.target
