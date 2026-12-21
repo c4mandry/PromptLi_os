@@ -688,6 +688,21 @@ const GONE: [(&str, &str); 1] = [(
     "Python 2 reached its end of life in 2020: Debian 13 has no python2 and it does not build there. Use python3.",
 )];
 
+/// The AUR names of vendor apps that pkx installs under their Debian /
+/// deb-get name. Used only when the vendor's own .deb could not be
+/// installed (repository down, …): the AUR has no google-chrome-stable.
+const AUR_NAMES: &[(&str, &str)] = &[
+    ("google-chrome-stable", "google-chrome"),
+    ("code", "visual-studio-code-bin"),
+    ("spotify-client", "spotify"),
+    ("brave-browser", "brave-bin"),
+    ("microsoft-edge-stable", "microsoft-edge-stable-bin"),
+];
+
+fn aur_name(pkg: &str) -> &str {
+    AUR_NAMES.iter().find(|(deb, _)| *deb == pkg).map(|(_, aur)| *aur).unwrap_or(pkg)
+}
+
 fn successor(pkg: &str) -> Option<(&'static str, &'static str)> {
     SUCCESSORS.iter().find(|(old, _, _)| *old == pkg).map(|(_, new, why)| (*new, *why))
 }
@@ -1027,50 +1042,32 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
 
         // 3. The pacman wrapper: Arch names mapped to Debian (python-foo →
         //    python3-foo, gtk3 → libgtk-3-0t64, …), else the AUR — built with
-        //    makepkg together with its whole AUR dependency tree. pkx keeps
-        //    the Chaotic-AUR step for itself (after the AUR), so the wrapper
-        //    is told to skip it.
+        //    makepkg together with its whole AUR dependency tree, then
+        //    <name>-bin (the upstream binaries repackaged) if the source
+        //    build fails. The wrapper installs the build tools it needs, and
+        //    only when the AUR has the package. pkx keeps the Chaotic-AUR
+        //    step for itself (after the AUR), so the wrapper is told to skip
+        //    it. A vendor app renamed for deb-get (chrome →
+        //    google-chrome-stable) has another name in the AUR.
+        let apkg = aur_name(pkg);
         if !ok {
             if let Some(pacman_bin) = aur_backend() {
-                if ensure_tools(&[
-                    ("git", "git"),
-                    ("makepkg", "pacman-package-manager"),
-                    ("fakeroot", "fakeroot"),
-                    ("gcc", "build-essential"),
-                    ("curl", "curl"),
-                ]) {
-                    let aur_build = |name: &str| -> i32 {
-                        let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
-                        argv.extend(&flags);
-                        argv.push(name);
-                        // SAFETY: single-threaded at this point; only this
-                        // process's environment is changed, for the child.
-                        unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
-                        // pkx runs zyvon-session setup itself after the install.
-                        unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
-                        let rc = run(&argv, true);
-                        unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
-                        unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
-                        rc
-                    };
-                    println!("[AUR] installing {pkg}…");
-                    if aur_build(pkg) == 0 {
-                        ok = true;
-                    } else if aur_exists(pkg) == Some(true) {
-                        eprintln!("pkx: AUR build failed for {pkg}");
-                    }
-                    // The source build failed: most AUR programs also come
-                    // as <name>-bin, the upstream binaries repackaged (no
-                    // compiling, so nothing to fail on Debian's toolchain).
-                    let bin = format!("{pkg}-bin");
-                    if !ok && !pkg.ends_with("-bin") && aur_exists(&bin) == Some(true) {
-                        println!("[AUR] trying the prebuilt {bin}…");
-                        if aur_build(&bin) == 0 {
-                            ok = true;
-                        } else {
-                            eprintln!("pkx: AUR install of {bin} failed too");
-                        }
-                    }
+                let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
+                argv.extend(&flags);
+                argv.push(apkg);
+                // SAFETY: single-threaded at this point; only this
+                // process's environment is changed, for the child.
+                unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
+                // pkx runs zyvon-session setup itself after the install.
+                unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
+                println!("[AUR] installing {apkg}…");
+                let rc = run(&argv, true);
+                unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
+                unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
+                if rc == 0 {
+                    ok = true;
+                } else if aur_exists(apkg) == Some(true) {
+                    eprintln!("pkx: AUR build failed for {apkg}");
                 }
             } else {
                 eprintln!("pkx: no AUR backend (zyvon pacman wrapper) is installed");
@@ -1081,19 +1078,19 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         if !ok {
             let hit = chaotic_index()
                 .as_deref()
-                .and_then(|html| chaotic_file(pkg, html));
+                .and_then(|html| chaotic_file(apkg, html));
             if let Some(file) = hit {
-                println!("[chaotic-aur] installing prebuilt {pkg}…");
+                println!("[chaotic-aur] installing prebuilt {apkg}…");
                 if ensure_tools(&[
                     ("curl", "curl"),
                     ("bsdtar", "libarchive-tools"),
                     ("zstd", "zstd"),
-                ]) && chaotic_install(pkg, &file)
-                    && pkg_installed(pkg)
+                ]) && chaotic_install(apkg, &file)
+                    && pkg_installed(apkg)
                 {
                     ok = true;
                 } else {
-                    eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
+                    eprintln!("pkx: Chaotic-AUR install failed for {apkg}");
                 }
             }
         }
@@ -2126,5 +2123,19 @@ mod tests {
         assert_eq!(debget_env(false), Some(("DEBIAN_FRONTEND", "noninteractive")));
         // At a terminal the user answers deb-get's question.
         assert_eq!(debget_env(true), None);
+    }
+
+    #[test]
+    fn vendor_apps_have_their_aur_name() {
+        // Every renamed vendor app the AUR knows under another name.
+        for (typed, deb) in [("chrome", "google-chrome-stable"), ("vscode", "code"), ("spotify", "spotify-client"), ("brave", "brave-browser")] {
+            assert_eq!(successor(typed).map(|(n, _)| n), Some(deb));
+            assert_ne!(aur_name(deb), deb, "{deb} needs an AUR name");
+        }
+        assert_eq!(aur_name("google-chrome-stable"), "google-chrome");
+        assert_eq!(aur_name("code"), "visual-studio-code-bin");
+        // Everything else keeps its name.
+        assert_eq!(aur_name("yay"), "yay");
+        assert_eq!(aur_name("ntopng"), "ntopng");
     }
 }
