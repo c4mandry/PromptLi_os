@@ -21,13 +21,22 @@
 #   fstab      the EFI partition is mounted when something uses it, not
 #              during boot; a missing swap partition never stops the boot.
 #   services   the console mouse starts without its 1 s sleep; daily and
-#              weekly jobs (apt, TRIM, logrotate) run 15 min after boot,
-#              never in the middle of it; nothing starts that this system
-#              does not use (ifupdown with no interfaces, polkit before
-#              anyone asks, a Bluetooth media proxy per login).
+#              weekly jobs (apt, TRIM, logrotate, locate) run 15 min after
+#              boot, never in the middle of it; services D-Bus starts on
+#              demand (polkit, udisks2, accounts-daemon) are not started
+#              before anyone asks; disk health monitoring (smartd) and
+#              libvirt with no VM set to autostart start one minute after
+#              the boot; nothing starts that this system does not use
+#              (ifupdown with no interfaces, LVM monitoring with no LVM
+#              disk, a Bluetooth media proxy per login).
+#   console    the serial console the installer used to add goes on PCs
+#              with no serial port, and on desktops and laptops.
 #   EFI        one firmware entry "zyvon OS". The "debian" copy, and the
 #              "UEFI OS" / disk-name entries the firmware makes for the
 #              fallback loader, go once "zyvon OS" has booted this PC.
+#              Older installs booting from \EFI\promptLi or \EFI\debian
+#              get \EFI\zyvon (a copy of the loader that boots them), and
+#              the old copies go once "zyvon OS" has booted.
 #
 # /etc/zyvon/boot.conf:
 #   FAST_BOOT=0       leave the system as it is (apply does nothing)
@@ -35,6 +44,8 @@
 #   EFI_FALLBACK=keep keep \EFI\BOOT\BOOTX64.EFI (a PC whose firmware forgets
 #                     its boot entries, e.g. after a BIOS update, then still
 #                     finds zyvon; the firmware lists it as "UEFI OS")
+#   SERIAL_CONSOLE=keep  keep the serial console on a desktop or laptop
+#   DEFER=0           start smartd and libvirt during the boot as before
 #
 # POSIX sh. Never runs on the live USB, and never writes firmware
 # variables from a chroot (that would change the BUILD machine).
@@ -42,16 +53,21 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=1.0.0
+VERSION=1.1.0
 # Bump TUNE when `apply` gains a step that machines tuned before need.
-TUNE=1
+TUNE=2
 CONF=/etc/zyvon/boot.conf
 STATE=/var/lib/zyvon/boot-tune
 ESP=/boot/efi
 LABEL='zyvon OS'
 LABEL_GRUB='zyvon OS (GRUB)'
 LIVE_PKGS='live-boot live-boot-initramfs-tools live-tools live-boot-doc'
-LATER_TIMERS='apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer logrotate.timer fstrim.timer man-db.timer'
+LATER_TIMERS='apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer logrotate.timer fstrim.timer man-db.timer plocate-updatedb.timer e2scrub_all.timer'
+# Run on their schedule only, never to catch up at boot (fwupd's refresh
+# starts a 50 MB daemon that then stays).
+NOCATCHUP_TIMERS='fwupd-refresh.timer'
+# Started by D-Bus the moment a program asks for them.
+ONDEMAND='polkit udisks2 accounts-daemon'
 
 QUIET=0
 IMAGE=0
@@ -248,9 +264,34 @@ get_kv() { sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -1 | sed "s/^[\"']//; s/[\
 del_kv() { grep -q "^$2=" "$1" && sed -i "/^$2=/d" "$1"; return 0; }
 
 # A real serial port at ttyS0 (servers, VMs)? "uart:unknown" = no chip there.
+# Kernels without /proc/tty/driver/serial: sysfs type 0 = PORT_UNKNOWN.
 has_uart0() {
-    [ -r /proc/tty/driver/serial ] || return 0   # cannot tell: keep it
-    awk '$1 == "0:" { if ($2 != "uart:unknown") f = 1 } END { exit !f }' /proc/tty/driver/serial
+    if [ -r /proc/tty/driver/serial ]; then
+        awk '$1 == "0:" { if ($2 != "uart:unknown") f = 1 } END { exit !f }' /proc/tty/driver/serial
+        return
+    fi
+    [ -e /sys/class/tty/ttyS0 ] || return 1      # no serial driver: no console there
+    _ty=$(cat /sys/class/tty/ttyS0/type 2>/dev/null) || return 0   # cannot tell: keep it
+    [ "$_ty" != 0 ]
+}
+
+# A desktop or laptop (DMI chassis type)? VMs ("Other"), servers and rack
+# machines are not; there a serial console can be what reaches the box.
+is_desktop() {
+    case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)" in
+        3|4|5|6|7|8|9|10|11|13|14|15|16|30|31|32|35|36) return 0 ;;
+    esac
+    return 1
+}
+
+# Take the serial console out? Where there is no serial port, and on a
+# desktop or laptop (nobody plugs a terminal into one), except on the
+# Server edition or with SERIAL_CONSOLE=keep.
+drop_serial() {
+    [ "$IMAGE" = 0 ] || return 1
+    case "$(conf SERIAL_CONSOLE '')" in 1|yes|on|keep) return 1 ;; esac
+    has_uart0 || return 0
+    is_desktop && ! grep -qx 'VARIANT_ID=edition-2' /etc/os-release 2>/dev/null
 }
 
 bootcheck_snippet() {
@@ -306,8 +347,9 @@ tune_grub() {
         "  "|" quiet ") set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "quiet loglevel=3" ;;
     esac
     # The installer used to add a serial console on every PC. With no
-    # serial chip it does nothing useful; take it out.
-    if [ "$IMAGE" = 0 ] && ! has_uart0; then
+    # serial chip, or on a desktop or laptop, it only slows GRUB and the
+    # kernel down; take it out.
+    if drop_serial; then
         _cl=$(get_kv "$_f" GRUB_CMDLINE_LINUX)
         _new=$(printf ' %s ' "$_cl" | sed -E 's/ console=ttyS0[^ ]*/ /g; s/  +/ /g')
         # console=tty0 alone is the default; with another console= it stays.
@@ -396,6 +438,50 @@ exec /usr/sbin/gpm "$@" $append
 EOF
 }
 
+# Services that need not be up when the login prompt appears start a
+# minute after the boot (zyvon-later.timer → zyvon-later.target): smartd
+# reads every disk at start (8 s on a PC with four, one of them asleep),
+# libvirt with no VM set to autostart (virt-manager or virsh start it on
+# use through its socket in any case).
+later_units() {
+    echo smartmontools
+    if [ -f /usr/lib/systemd/system/libvirtd.socket ] && \
+       ! ls /etc/libvirt/qemu/autostart/*.xml /etc/libvirt/lxc/autostart/*.xml >/dev/null 2>&1; then
+        echo libvirtd libvirt-guests
+    fi
+}
+
+defer_services() {
+    off DEFER 1 && return 0
+    _moved=0
+    for _u in $(later_units); do
+        for _w in multi-user graphical; do
+            _l="$_sd/$_w.target.wants/$_u.service"
+            [ -L "$_l" ] || continue
+            _to=$(readlink "$_l")
+            mkdir -p "$_sd/zyvon-later.target.wants"
+            ln -sf "$_to" "$_sd/zyvon-later.target.wants/$_u.service"
+            rm -f "$_l"
+            _moved=1; log "$_u: starts a minute after the boot"
+        done
+    done
+    [ -d "$_sd/zyvon-later.target.wants" ] || return 0
+    printf '%s\n' '[Unit]' \
+        'Description=zyvon: services started a minute after the boot' \
+        'Documentation=man:systemd.special(7)' \
+        | put 644 "$_sd/zyvon-later.target" && _moved=1
+    printf '%s\n' '[Unit]' \
+        'Description=zyvon: start the services that wait a minute after the boot' \
+        '' '[Timer]' 'OnBootSec=60s' 'AccuracySec=5s' 'Unit=zyvon-later.target' \
+        '' '[Install]' 'WantedBy=timers.target' \
+        | put 644 "$_sd/zyvon-later.timer" && _moved=1
+    mkdir -p "$_sd/timers.target.wants"
+    [ -L "$_sd/timers.target.wants/zyvon-later.timer" ] || \
+        { ln -sf "$_sd/zyvon-later.timer" "$_sd/timers.target.wants/zyvon-later.timer"; _moved=1; }
+    [ "$_moved" = 1 ] && RELOAD=1
+    return 0
+}
+
 tune_services() {
     _sd=/etc/systemd/system
     # Console mouse: no 1 s sleep on the way to the login prompt.
@@ -422,12 +508,32 @@ tune_services() {
         ln -sf /usr/lib/systemd/system/fstrim.timer "$_sd/timers.target.wants/fstrim.timer"
         RELOAD=1; log "weekly SSD TRIM back on (not at boot)"
     fi
-    # polkit is started by D-Bus the moment something asks; it need not sit
-    # in memory from boot on.
-    if [ -L "$_sd/multi-user.target.wants/polkit.service" ] && \
-       [ -f /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service ]; then
-        rm -f "$_sd/multi-user.target.wants/polkit.service"
-        RELOAD=1; log "polkit: started when needed"
+    for _t in $NOCATCHUP_TIMERS; do
+        [ -f "/usr/lib/systemd/system/$_t" ] || [ -f "/lib/systemd/system/$_t" ] || continue
+        printf '%s\n' '[Timer]' \
+            '# zyvon: on its schedule only, never to catch up during the boot' \
+            'Persistent=false' \
+            | put 644 "$_sd/$_t.d/zyvon-later.conf" && RELOAD=1
+    done
+    # polkit, udisks2 (disks in file managers), accounts-daemon (user list
+    # of login screens): D-Bus starts each the moment something asks; they
+    # need not start, and sit in memory, from the boot on.
+    for _s in $ONDEMAND; do
+        grep -qsx "SystemdService=$_s.service" /usr/share/dbus-1/system-services/*.service || continue
+        for _w in multi-user graphical; do
+            if [ -L "$_sd/$_w.target.wants/$_s.service" ]; then
+                rm -f "$_sd/$_w.target.wants/$_s.service"
+                RELOAD=1; log "$_s: started when needed"
+            fi
+        done
+    done
+    defer_services
+    # LVM monitoring (snapshots, mirrors) with no LVM disk: nothing to
+    # watch; it sits in the early boot. LVM disks still activate (udev).
+    if [ "$IMAGE" = 0 ] && [ -L "$_sd/sysinit.target.wants/lvm2-monitor.service" ] && \
+       command -v lsblk >/dev/null 2>&1 && ! lsblk -rno FSTYPE 2>/dev/null | grep -qx LVM2_member; then
+        rm -f "$_sd/sysinit.target.wants/lvm2-monitor.service"
+        RELOAD=1; log "lvm2-monitor: off (no LVM disk)"
     fi
     # bluez's mpris-proxy ran in every login session (TTY and SSH too).
     if [ -L /etc/systemd/user/default.target.wants/mpris-proxy.service ]; then
@@ -488,6 +594,56 @@ write_csv() {
         | iconv -f UTF-8 -t UTF-16 | put 644 "$1/BOOTX64.CSV" || true
 }
 
+# Loader directories of older installs of THIS system on the ESP
+# (\EFI\promptLi, \EFI\debian from GRUB updates before GRUB_DISTRIBUTOR was
+# "zyvon OS"): every directory whose grub.cfg searches for this system's
+# /boot filesystem. Another system's directory (a real Debian next to
+# zyvon) points elsewhere and is never touched. One path per line.
+legacy_dirs() {   # <esp> [root]
+    _bu=$(findmnt -no UUID --target "${2:-}/boot" 2>/dev/null | head -1)
+    [ -n "$_bu" ] || return 0
+    for _ld in "$1"/EFI/*; do
+        [ -d "$_ld" ] || continue
+        case "$(basename "$_ld" | tr 'A-Z' 'a-z')" in zyvon|zyvon.new|boot|microsoft) continue ;; esac
+        _cfg=$(find "$_ld" -maxdepth 1 -iname grub.cfg 2>/dev/null | head -1)
+        [ -n "$_cfg" ] || continue
+        grep -qiE "search.*[[:space:]]$_bu([[:space:]]|\$)" "$_cfg" && printf '%s\n' "$_ld"
+    done
+}
+
+# Copy the loader that boots this PC (shim, GRUB, its grub.cfg) into
+# \EFI\zyvon: exactly the files that just worked. GRUB updates keep
+# \EFI\zyvon current from now on; the old copies never got updated.
+adopt_loader() {   # <dest> <src>
+    _tmp="$1.new"
+    rm -rf "$_tmp"
+    mkdir -p "$_tmp" || return 1
+    for _x in "$2"/*; do
+        [ -f "$_x" ] || continue
+        _nm=$(basename "$_x" | tr 'A-Z' 'a-z')
+        case "$_nm" in
+            bootx64.csv) ;;                       # write_csv writes ours
+            *.efi|grub.cfg) cp "$_x" "$_tmp/$_nm" || { rm -rf "$_tmp"; return 1; } ;;
+        esac
+    done
+    if [ ! -f "$_tmp/shimx64.efi" ] && [ ! -f "$_tmp/grubx64.efi" ]; then
+        rm -rf "$_tmp"; return 1
+    fi
+    mv "$_tmp" "$1" || { rm -rf "$_tmp"; return 1; }
+    sync
+}
+
+# Is FILE the same as a loader file of ours (\EFI\zyvon or an old copy)?
+ours_same() {   # <file> <name> <dirs…>
+    _f=$1; _nm=$2; shift 2
+    for _od in "$@"; do
+        for _c in "$_od/$_nm" "$_od/shimx64.efi" "$_od/grubx64.efi"; do
+            [ -f "$_c" ] && cmp -s "$_f" "$_c" && return 0
+        done
+    done
+    return 1
+}
+
 # cmd_efi [ROOT]: ROOT is the freshly installed system (installer, run from
 # the live USB where efivarfs is mounted); empty = this system.
 cmd_efi() {
@@ -507,6 +663,36 @@ cmd_efi() {
     _part=$(cat "/sys/class/block/$(basename "$(readlink -f "$_src")")/partition" 2>/dev/null)
     [ -n "$_puuid" ] && [ -n "$_disk" ] && [ -n "$_part" ] || { log "cannot locate the EFI partition ($_src)"; return 0; }
     _dir="$_esp/EFI/zyvon"
+    # An older install boots from \EFI\promptLi or \EFI\debian: \EFI\zyvon
+    # gets a copy of the loader this boot came through.
+    _legacy=""
+    [ -z "$_root" ] && _legacy=$(legacy_dirs "$_esp")
+    if [ ! -f "$_dir/shimx64.efi" ] && [ ! -f "$_dir/grubx64.efi" ] && [ -n "$_legacy" ]; then
+        _curf=$(entries | C="$(boot_current)" P="$_puuid" awk -F'\t' \
+            '$1 == ENVIRON["C"] && $3 == ENVIRON["P"] { print $4; exit }')
+        _from=""
+        while IFS= read -r _ld; do
+            _ln=$(basename "$_ld" | tr 'A-Z' 'a-z')
+            case "$_curf" in "\\efi\\$_ln\\"*) _from=$_ld ;; esac
+        done << EOF
+$_legacy
+EOF
+        if [ -z "$_from" ]; then
+            while IFS= read -r _ld; do
+                [ -n "$(find "$_ld" -maxdepth 1 -iname shimx64.efi 2>/dev/null)" ] && { _from=$_ld; break; }
+            done << EOF
+$_legacy
+EOF
+        fi
+        [ -n "$_from" ] || _from=$(printf '%s\n' "$_legacy" | head -1)
+        if adopt_loader "$_dir" "$_from"; then
+            log "copied the boot loader from \\EFI\\$(basename "$_from") to \\EFI\\zyvon"
+        else
+            warn "could not copy the boot loader from $_from to $_dir"
+            return 0
+        fi
+    fi
+    _lnames=$(printf '%s\n' "$_legacy" | sed '/^$/d' | while IFS= read -r _ld; do basename "$_ld"; done | tr 'A-Z\n' 'a-z ')
     if [ -f "$_dir/shimx64.efi" ]; then _loader='\efi\zyvon\shimx64.efi'; _lfile=shimx64.efi
     elif [ -f "$_dir/grubx64.efi" ]; then _loader='\efi\zyvon\grubx64.efi'; _lfile=grubx64.efi
     else log "no zyvon loader in $_dir"; return 0; fi
@@ -519,7 +705,7 @@ cmd_efi() {
     write_csv "$_dir"
 
     _ents=$(entries)
-    _keep=""; _drop=""; _fallback=""; _stale=""
+    _keep=""; _drop=""; _fallback=""; _stale=""; _old=""
     _present=$(lsblk -rno PARTUUID 2>/dev/null | tr 'A-F' 'a-f')
     _tab=$(printf '\t')
     while IFS="$_tab" read -r _n _l _pu _file; do
@@ -534,6 +720,13 @@ cmd_efi() {
                 fi ;;
             '\efi\boot\bootx64.efi')
                 [ "$_pu" = "$_puuid" ] && _fallback="$_fallback $_n" ;;
+            *)
+                # An entry for an old copy (\EFI\promptLi\..., \EFI\debian\...)
+                if [ -n "$_lnames" ] && [ "$_pu" = "$_puuid" ]; then
+                    for _ln in $_lnames; do
+                        case "$_file" in "\\efi\\$_ln\\"*) _old="$_old $_n" ;; esac
+                    done
+                fi ;;
         esac
     done << EOF
 $_ents
@@ -563,18 +756,24 @@ EOF
     # as "UEFI OS" or by the disk's name. Once "zyvon OS" has booted this PC,
     # it is not needed: remove it (only if it is ours, never Windows') and
     # its entries.
+    # Our loader directories: \EFI\zyvon and the old copies.
+    _ifs=$IFS; IFS='
+'
+    # shellcheck disable=SC2086
+    set -- "$_dir" $_legacy
+    IFS=$_ifs
     if [ -z "$_root" ] && [ "$(boot_current)" = "$_keep" ] && ! off EFI_FALLBACK 1; then
         _b="$_esp/EFI/BOOT"
         [ -d "$_b" ] || _b=$(find "$_esp/EFI" -maxdepth 1 -iname boot -type d 2>/dev/null | head -1)
         _bx=$(find "${_b:-/nonexistent}" -maxdepth 1 -iname bootx64.efi 2>/dev/null | head -1)
-        if [ -n "$_bx" ] && { cmp -s "$_bx" "$_dir/$_lfile" || cmp -s "$_bx" "$_dir/grubx64.efi"; }; then
+        if [ -n "$_bx" ] && ours_same "$_bx" "$_lfile" "$@"; then
             for _x in "$_b"/*; do
                 [ -f "$_x" ] || continue
                 _nm=$(basename "$_x" | tr 'A-Z' 'a-z')
                 case "$_nm" in
                     bootx64.efi) rm -f "$_x" ;;
                     grub.cfg) grep -q "prefix=" "$_x" && rm -f "$_x" ;;
-                    *) [ -f "$_dir/$_nm" ] && cmp -s "$_x" "$_dir/$_nm" && rm -f "$_x" ;;
+                    *) ours_same "$_x" "$_nm" "$@" && rm -f "$_x" ;;
                 esac
             done
             rmdir "$_b" 2>/dev/null
@@ -588,13 +787,28 @@ EOF
         fi
     fi
 
+    # The old copies (\EFI\promptLi, \EFI\debian) and their "debian"
+    # entries, once "zyvon OS" has booted this PC. Until then they stay
+    # behind it in the boot order, as the way back.
+    if [ -z "$_root" ] && [ "$(boot_current)" = "$_keep" ] && [ -n "$_legacy$_old" ]; then
+        for _n in $_old; do
+            efibootmgr -q -b "$_n" -B >/dev/null 2>&1 && { log "removed old firmware entry Boot$_n"; _changed=1; }
+        done
+        while IFS= read -r _ld; do
+            [ -n "$_ld" ] && [ -d "$_ld" ] || continue
+            rm -rf "$_ld" && { log "removed the old loader copy \\EFI\\$(basename "$_ld")"; _changed=1; }
+        done << EOF
+$_legacy
+EOF
+    fi
+
     # Boot order: "zyvon OS" takes the place of the first entry it replaces
     # (the "debian" copy, the fallback loader) or, if none, goes right before
     # the entry this boot came through; an install puts it first.
     _cur=$(boot_current)
     _live=" $(entries | cut -f1 | tr '\n' ' ') "
     _new=$(printf '%s\n' "$_order" | tr ',' '\n' | awk -v k="$_keep" -v gone=" $_drop $_stale " \
-            -v repl=" $_drop $_stale $_fallback " -v cur="$_cur" -v first="${_root:+1}" -v live="$_live" '
+            -v repl=" $_drop $_stale $_fallback $_old " -v cur="$_cur" -v first="${_root:+1}" -v live="$_live" '
         $0 != "" { o[++n] = $0; if ($0 == k || index(repl, " " $0 " ")) hit = 1 }
         END {
             if (first) { print k; done = 1 }
