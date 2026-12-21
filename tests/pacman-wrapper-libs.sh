@@ -53,6 +53,30 @@ check "$P"
 printf '%s\n' "$OUT" | grep -q 'libzyvontest.so.9 is not in Debian' \
     && ok "the plugin's missing library is warned about" || bad "plugin warning: $OUT"
 
+# 2b. A bundled helper program (not a command, not the app itself) needs
+#     it: warned about, not refused (arduino-ide-bin ships such helpers).
+P="$T/pkg-helper"; mkdir -p "$P/usr/bin" "$P/opt/app/resources/tools"
+gcc -o "$P/opt/app/app" "$T/plain.c" || exit 1
+ln -s /opt/app/app "$P/usr/bin/app"
+gcc -o "$P/opt/app/resources/tools/helper" "$T/prog.c" -L"$T/lib" -lzyvontest || exit 1
+check "$P"
+[ "$RC" -eq 0 ] && ok "a bundled helper with a missing library is not refused" || bad "helper not refused (rc=$RC): $OUT"
+
+# 2c. The app's own binary in /opt, reached through a /usr/bin symlink:
+#     refused.
+P="$T/pkg-optapp"; mkdir -p "$P/usr/bin" "$P/opt/optapp"
+gcc -o "$P/opt/optapp/optapp-real" "$T/prog.c" -L"$T/lib" -lzyvontest || exit 1
+ln -s ../../opt/optapp/optapp-real "$P/usr/bin/optapp"
+check "$P"
+[ "$RC" -eq 1 ] && ok "an /opt app behind a /usr/bin symlink is refused" || bad "/opt app refused (rc=$RC): $OUT"
+
+# 2d. ... or behind a launcher script in /usr/bin: refused.
+P="$T/pkg-script"; mkdir -p "$P/usr/bin" "$P/opt/scriptapp/bin"
+gcc -o "$P/opt/scriptapp/bin/real" "$T/prog.c" -L"$T/lib" -lzyvontest || exit 1
+printf '#!/bin/sh\nexec /opt/scriptapp/bin/real "$@"\n' > "$P/usr/bin/scriptapp"; chmod +x "$P/usr/bin/scriptapp"
+check "$P"
+[ "$RC" -eq 1 ] && ok "an /opt app behind a launcher script is refused" || bad "launcher-script app refused (rc=$RC): $OUT"
+
 # 3. The library is bundled in the package (an /opt app): nothing missing.
 P="$T/pkg-bundled"; mkdir -p "$P/opt/thing/lib"
 cp "$T/lib/libzyvontest.so.9" "$P/opt/thing/lib/"

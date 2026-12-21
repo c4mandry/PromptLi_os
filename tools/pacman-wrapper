@@ -1128,14 +1128,37 @@ soname_packages() {
         ($1 in k) && !(k[$1] in seen) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print k[$1], p; seen[k[$1]] = 1 }'
 }
 
-# missing_lib_packages <list> <pkgname>: <list> holds the "soname format
-# file" lines shlib_depends set aside (libraries no installed package
-# provides). Prints the Debian packages that ship them (more Depends) and
-# fails when a program — not just a plugin library or a 32-bit helper —
-# needs a library Debian does not have at all: prebuilt for a newer Arch
-# Linux (paru-bin: libalpm.so.16, libssl.so.4), it could not even start.
+# main_program <root> <file> <pkgname>: is <file> one of the programs the
+# package is for — a command in a bin directory, the target of a command's
+# symlink or launcher script (/usr/bin/foo → /opt/foo/foo), or the binary
+# named after the package? (Bundled helpers and plugins are not.)
+main_program() {
+    _r="$1"; _f="$2"; _pn="${3%-bin}"
+    case "$_f" in "$_r"/usr/bin/*|"$_r"/usr/sbin/*|"$_r"/usr/games/*|"$_r"/bin/*|"$_r"/sbin/*) return 0 ;; esac
+    [ "$(basename "$_f")" = "$_pn" ] && return 0
+    _rel="${_f#"$_r"}"
+    for _l in "$_r"/usr/bin/*; do
+        [ -e "$_l" ] || [ -L "$_l" ] || continue
+        if [ -L "$_l" ]; then
+            _t=$(readlink "$_l")
+            case "$_t" in /*) _t="$_r$_t" ;; *) _t="$(dirname "$_l")/$_t" ;; esac
+            [ "$(realpath -m "$_t")" = "$(realpath -m "$_f")" ] && return 0
+        elif [ "$(head -c 2 "$_l" 2>/dev/null)" = "#!" ] && grep -qF -- "$_rel" "$_l" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# missing_lib_packages <list> <pkgname> <root>: <list> holds the "soname
+# format file" lines shlib_depends set aside (libraries no installed
+# package provides). Prints the Debian packages that ship them (more
+# Depends) and fails when a main program of the package (main_program;
+# not a bundled helper, plugin or 32-bit file) needs a library Debian does
+# not have at all: prebuilt for a newer Arch Linux (paru-bin needs
+# libalpm.so.16 and libssl.so.4), it could not even start.
 missing_lib_packages() {
-    _ml="$1"; _mp="$2"
+    _ml="$1"; _mp="$2"; _mr="$3"
     _sonames=$(awk '{ print $1 }' "$_ml" | sort -u | tr '\n' ' ')
     # shellcheck disable=SC2086
     _found=$(soname_packages $_sonames)
@@ -1143,8 +1166,14 @@ missing_lib_packages() {
     _fatal=""
     for _so in $_sonames; do
         printf '%s\n' "$_found" | awk -v s="$_so" '$1 == s { f = 1 } END { exit !f }' && continue
-        if awk -v s="$_so" '$1 == s && $2 == "elf64-x86-64" { $1 = ""; $2 = ""; print }' "$_ml" \
-                | grep -qvE '\.so(\.[0-9]+)*$'; then
+        _isfatal=0
+        while IFS= read -r _mf; do
+            case "$_mf" in *.so|*.so.[0-9]*|*.node) continue ;; esac
+            main_program "$_mr" "$_mf" "$_mp" && { _isfatal=1; break; }
+        done <<EOF
+$(awk -v s="$_so" '$1 == s && $2 == "elf64-x86-64" { sub(/^[^ ]+ [^ ]+ /, ""); print }' "$_ml")
+EOF
+        if [ "$_isfatal" -eq 1 ]; then
             _fatal="$_fatal $_so"
         else
             warn "$_mp: $_so is not in Debian — the parts of $_mp that need it will not load"
@@ -1301,7 +1330,7 @@ install_arch_archive() {
         # program needing one that Debian lacks is refused, so the caller
         # can try the source build or another source instead.
         if [ -s "$_tmp.missing" ]; then
-            if ! _lp=$(missing_lib_packages "$_tmp.missing" "$_pkgname"); then
+            if ! _lp=$(missing_lib_packages "$_tmp.missing" "$_pkgname" "$_tmp"); then
                 rm -rf "$_tmp" "$_tmp.missing"; rm -f "$_install_script"
                 REFUSED="$REFUSED $_pkgname"
                 return 1
@@ -2014,7 +2043,7 @@ case "$OP" in
         _shl=$(shlib_depends "$_d")
         _rc=0; _lp=""
         if [ -s "$_d.missing" ]; then
-            _lp=$(missing_lib_packages "$_d.missing" "$_n") || _rc=1
+            _lp=$(missing_lib_packages "$_d.missing" "$_n" "$_d") || _rc=1
             sed 's/^/missing: /' "$_d.missing"
         fi
         rm -f "$_d.missing"
