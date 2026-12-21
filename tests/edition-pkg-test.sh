@@ -200,6 +200,7 @@ chk tune-fstab "grep -q x-systemd.automount /etc/fstab && grep -q sw,nofail /etc
 chk tune-grub "grep -q \"loglevel=3\" /etc/default/grub && [ -f /var/lib/zyvon/boot-tune/tuned ]"
 chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small initramfs\""
 chk tune-defer "[ ! -e /etc/systemd/system/multi-user.target.wants/smartmontools.service ] && [ -L /etc/systemd/system/zyvon-later.target.wants/smartmontools.service ] && grep -qx OnBootSec=60s /etc/systemd/system/zyvon-later.timer && [ -L /etc/systemd/system/timers.target.wants/zyvon-later.timer ]"
+chk pcspkr-one-driver "grep -qx \"blacklist snd_pcsp\" /etc/modprobe.d/zyvon-pcspkr.conf"
 chk tune-version "zyvon-boot-tune --version | grep -q \" 1.1\""
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
