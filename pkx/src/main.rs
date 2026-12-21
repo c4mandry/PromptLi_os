@@ -513,24 +513,59 @@ fn cmd_search(args: &[String]) {
         out
     });
 
+    // zyvon's own answer first: an extras script, or the successor of a
+    // name Debian 13 does not have (ntop → ntopng).
+    let mut hint = false;
+    if terms.len() == 1 {
+        let t = terms[0].to_ascii_lowercase();
+        if let Some(script) = zyvon_extra(&t) {
+            println!("[zyvon] {t}");
+            println!("{:<24} {}", t, zyvon_extra_desc(&script));
+            println!("{:<24} install: pkx -S {t}", "");
+            hint = true;
+        } else if let Some((new, why)) = successor(&t) {
+            println!("[zyvon] {t} → {new}");
+            println!("{why}.");
+            println!("install: pkx -S {new}   (pkx -S {t} does the same)");
+            hint = true;
+        } else if let Some(why) = gone(&t) {
+            println!("[zyvon] {t}");
+            println!("{why}");
+            hint = true;
+        }
+        if hint {
+            println!();
+        }
+    }
     let apt_out = apt_handle.join().unwrap_or_default();
     if !apt_out.trim().is_empty() {
         println!("[apt] {}", q);
-        for line in apt_out.lines() {
-            // apt-cache output: "pkg - description"
-            if let Some((name, desc)) = line.split_once(" - ") {
-                println!("{:<24} {}", name, desc);
-            } else {
-                println!("{line}");
-            }
+        let lines: Vec<String> = apt_out
+            .lines()
+            .map(|line| {
+                // apt-cache output: "pkg - description"
+                if let Some((name, desc)) = line.split_once(" - ") {
+                    format!("{:<24} {}", name, desc)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        for line in rank_lines(lines, &q) {
+            println!("{line}");
         }
         println!();
     }
     let aur_out = aur_handle.join().unwrap_or_default();
     if !aur_out.trim().is_empty() {
         println!("[AUR] {}", q);
-        print!("{aur_out}");
+        for line in rank_lines(aur_out.lines().map(str::to_string).collect(), &q) {
+            println!("{line}");
+        }
         println!();
+    }
+    if hint && apt_out.trim().is_empty() && aur_out.trim().is_empty() {
+        return;
     }
     if apt_out.trim().is_empty() && aur_out.trim().is_empty() {
         // Step 3: deb-get (third-party Debian packages).
@@ -600,6 +635,85 @@ fn zyvon_extra_in(dir: &str, pkg: &str) -> Option<String> {
     }
     let path = format!("{dir}/{pkg}.sh");
     std::path::Path::new(&path).is_file().then_some(path)
+}
+
+/// Names Debian 13 has no package for, and what to install instead:
+/// discontinued programs (their successor), other distributions' names,
+/// and command names. Used only when apt cannot install the typed name and
+/// zyvon has no extras script for it.
+const SUCCESSORS: [(&str, &str, &str); 11] = [
+    (
+        "ntop",
+        "ntopng",
+        "ntop was replaced by ntopng in 2013 (its last version, 5.0.1, needs Python 2, which Debian 13 no longer has)",
+    ),
+    ("youtube-dl", "yt-dlp", "youtube-dl is no longer maintained; yt-dlp is its maintained fork"),
+    ("exa", "eza", "exa is no longer maintained; eza is its maintained fork"),
+    ("netcat", "netcat-openbsd", "Debian has two netcats; netcat-openbsd is the usual one"),
+    ("docker", "docker.io", "Debian's Docker engine is the docker.io package"),
+    ("chromium-browser", "chromium", "Debian's Chromium package is called chromium"),
+    ("ifconfig", "net-tools", "ifconfig comes with net-tools"),
+    ("python", "python3", "Debian's Python is python3"),
+    ("python-pip", "python3-pip", "pip for Debian's Python is python3-pip"),
+    ("java", "default-jdk", "Debian's Java (OpenJDK) is default-jdk"),
+    ("openjdk", "default-jdk", "Debian's Java (OpenJDK) is default-jdk"),
+];
+
+/// Names that cannot work on Debian 13 at all, with the reason.
+const GONE: [(&str, &str); 1] = [(
+    "python2",
+    "Python 2 reached its end of life in 2020: Debian 13 has no python2 and it does not build there. Use python3.",
+)];
+
+fn successor(pkg: &str) -> Option<(&'static str, &'static str)> {
+    SUCCESSORS.iter().find(|(old, _, _)| *old == pkg).map(|(_, new, why)| (*new, *why))
+}
+
+fn gone(pkg: &str) -> Option<&'static str> {
+    GONE.iter().find(|(name, _)| *name == pkg).map(|(_, why)| *why)
+}
+
+/// The one-line description of an extras script (its second line, a
+/// `# name — description` comment).
+fn zyvon_extra_desc(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.lines().nth(1).map(str::to_string))
+        .and_then(|l| l.strip_prefix("# ").map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Search rank of a package name for a query: exact name first, then
+/// names that start with it, then names that contain it, then the rest
+/// (matches in the description only).
+fn search_rank(name: &str, q: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    let n = n.rsplit('/').next().unwrap_or(&n);
+    let q = q.to_ascii_lowercase();
+    if n == q {
+        0
+    } else if n.starts_with(&q) {
+        1
+    } else if n.contains(&q) {
+        2
+    } else {
+        3
+    }
+}
+
+/// Sort search result lines (name first on each line) by `search_rank`,
+/// keeping the backend's own order within a rank.
+fn rank_lines(lines: Vec<String>, q: &str) -> Vec<String> {
+    let mut v: Vec<(u8, usize, String)> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let name = l.split_whitespace().next().unwrap_or("").to_string();
+            (search_rank(&name, q), i, l)
+        })
+        .collect();
+    v.sort_by_key(|(r, i, _)| (*r, *i));
+    v.into_iter().map(|(_, _, l)| l).collect()
 }
 
 fn cmd_install(args: &[String]) {
@@ -818,6 +932,28 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             println!("[ok] {pkg} is already installed");
             continue;
         }
+        // A name Debian 13 does not have: its successor / Debian name, or
+        // a clear "this cannot work" instead of a long doomed build.
+        let typed = pkg;
+        let renamed;
+        let mut pkg = pkg;
+        if zyvon_extra(pkg).is_none() && !pkg_in_apt(pkg) {
+            if let Some(why) = gone(pkg) {
+                eprintln!("pkx: {pkg}: {why}");
+                failed = true;
+                continue;
+            }
+            if let Some((new, why)) = successor(pkg) {
+                println!("[pkx] {why}.");
+                println!("[pkx] installing {new} instead of {typed}");
+                renamed = new.to_string();
+                pkg = &renamed;
+                if pkg_installed(pkg) {
+                    println!("[ok] {pkg} is already installed");
+                    continue;
+                }
+            }
+        }
         let mut ok = false;
 
         // 0. zyvon extras: software that is in no Debian or AUR repository
@@ -859,22 +995,37 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                     ("gcc", "build-essential"),
                     ("curl", "curl"),
                 ]) {
+                    let aur_build = |name: &str| -> i32 {
+                        let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
+                        argv.extend(&flags);
+                        argv.push(name);
+                        // SAFETY: single-threaded at this point; only this
+                        // process's environment is changed, for the child.
+                        unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
+                        // pkx runs zyvon-session setup itself after the install.
+                        unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
+                        let rc = run(&argv, true);
+                        unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
+                        unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
+                        rc
+                    };
                     println!("[AUR] installing {pkg}…");
-                    let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
-                    argv.extend(&flags);
-                    argv.push(pkg);
-                    // SAFETY: single-threaded at this point; only this
-                    // process's environment is changed, for the child.
-                    unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
-                    // pkx runs zyvon-session setup itself after the install.
-                    unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
-                    let rc = run(&argv, true);
-                    unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
-                    unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
-                    if rc == 0 {
+                    if aur_build(pkg) == 0 {
                         ok = true;
                     } else if aur_exists(pkg) == Some(true) {
                         eprintln!("pkx: AUR build failed for {pkg}");
+                    }
+                    // The source build failed: most AUR programs also come
+                    // as <name>-bin, the upstream binaries repackaged (no
+                    // compiling, so nothing to fail on Debian's toolchain).
+                    let bin = format!("{pkg}-bin");
+                    if !ok && !pkg.ends_with("-bin") && aur_exists(&bin) == Some(true) {
+                        println!("[AUR] trying the prebuilt {bin}…");
+                        if aur_build(&bin) == 0 {
+                            ok = true;
+                        } else {
+                            eprintln!("pkx: AUR install of {bin} failed too");
+                        }
                     }
                 }
             } else {
@@ -1715,6 +1866,50 @@ mod tests {
         assert_eq!(zyvon_extra_in(d, "duxdm.deb"), None);
         assert_eq!(zyvon_extra_in(d, "Duxdm"), None);
         assert_eq!(zyvon_extra_in(d, ""), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn successors_and_gone_names() {
+        assert_eq!(successor("ntop").map(|s| s.0), Some("ntopng"));
+        assert_eq!(successor("youtube-dl").map(|s| s.0), Some("yt-dlp"));
+        assert_eq!(successor("ntopng"), None);
+        assert_eq!(successor("sl"), None);
+        assert!(gone("python2").is_some());
+        assert!(gone("python3").is_none());
+        // No successor points at another renamed or gone name.
+        for (_, new, _) in SUCCESSORS {
+            assert!(successor(new).is_none(), "{new} is renamed again");
+            assert!(gone(new).is_none(), "{new} is gone");
+        }
+    }
+
+    #[test]
+    fn search_ranks_names_before_descriptions() {
+        assert_eq!(search_rank("ntop", "ntop"), 0);
+        assert_eq!(search_rank("aur/ntop", "ntop"), 0);
+        assert_eq!(search_rank("ntopng", "ntop"), 1);
+        assert_eq!(search_rank("sntop", "ntop"), 2);
+        assert_eq!(search_rank("darkstat", "ntop"), 3);
+        let lines = vec![
+            "darkstat                 network traffic analyzer".to_string(),
+            "sntop                    connectivity poller".to_string(),
+            "aur/ntopng-bin 6.7 x".to_string(),
+            "ntop                     the probe".to_string(),
+            "gccrs-14                 GNU Rust compiler".to_string(),
+        ];
+        let r = rank_lines(lines, "ntop");
+        let names: Vec<&str> = r.iter().map(|l| l.split_whitespace().next().unwrap()).collect();
+        assert_eq!(names, ["ntop", "aur/ntopng-bin", "sntop", "darkstat", "gccrs-14"]);
+    }
+
+    #[test]
+    fn extra_description_is_the_second_line() {
+        let dir = std::env::temp_dir().join(format!("pkx-desc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.sh");
+        std::fs::write(&f, "#!/bin/sh\n# x — does things\nset -e\n").unwrap();
+        assert_eq!(zyvon_extra_desc(f.to_str().unwrap()), "x — does things");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

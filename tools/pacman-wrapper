@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.4.1"
+PACMAN_WRAPPER_VERSION="3.5.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -793,7 +793,7 @@ aur_side_provides() {
 # plan_dep <arch-dep> <runtime|build>: decide where a dependency comes from.
 # Debian first (prebuilt, signed), then the AUR (built before its users).
 plan_dep() {
-    local _dn _kind _pk _prov
+    local _dn _kind _pk _prov _gone
     _dn="${1%%[<>=]*}"; _kind="$2"
     [ -n "$_dn" ] || return 0
     case "$_dn" in
@@ -815,8 +815,16 @@ plan_dep() {
     fi
     aur_side_provides "$_dn" && return 0
     [ "${NO_AUR_DEPS:-0}" -eq 1 ] && { warn "dependency '$_dn' has no Debian package"; return 0; }
+    if _gone=$(gone_runtime "$_dn"); then
+        warn "${_name:+$_name needs }$_dn: $_gone"
+        return 1
+    fi
     if _prov=$(aur_provider "$_dn"); then
         aur_side_provides "$_prov" && return 0
+        if _gone=$(gone_runtime "$_prov"); then
+            warn "${_name:+$_name needs }$_dn ($_prov): $_gone"
+            return 1
+        fi
         log "   $_dn → AUR package $_prov"
         aur_plan "$_prov" dep
         return $?
@@ -826,12 +834,26 @@ plan_dep() {
     return 0
 }
 
+# Runtimes that are gone from Debian 13 and do not build there (python2's
+# AUR build dies after minutes of compiling). Anything needing one is
+# refused while planning, in seconds; pkx then tries its other sources.
+gone_runtime() {
+    case "$1" in
+        python2|python2-*) echo "Python 2 reached its end of life in 2020; Debian 13 has no python2 and it does not build there" ;;
+        *) return 1 ;;
+    esac
+}
+
 # aur_plan <pkgname> <explicit|dep>: clone its pkgbase, plan its deps
 # (recursively), then queue the pkgbase — dependencies always come first.
 aur_plan() {
-    local _name _why _base _dir _d
+    local _name _why _base _dir _d _gone
     _name="$1"; _why="$2"
     grep -qx "$_name" "$WORK/planned" && return 0
+    if _gone=$(gone_runtime "$_name"); then
+        warn "$_name: $_gone"
+        return 1
+    fi
     aur_info "$_name" || { [ $? -eq 2 ] && return 2; return 1; }
     printf '%s\n' "$_name" >> "$WORK/planned"
     _base=$(aur_field "$_name" PackageBase); [ -n "$_base" ] || _base="$_name"

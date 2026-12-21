@@ -1405,6 +1405,52 @@ echo "Back to the plain login: sudo systemctl disable duxdm"
 X
 chmod 755 "$INCLUDES/usr/share/zyvon/extras/duxdm.sh"
 
+# ntopng: Debian 13 has none, and the AUR's old ntop needs Python 2. ntop
+# publishes official Debian 13 packages; its own repo-setup package reads
+# the distribution from lsb_release ("Zyvon", 1.42.0) and would write a
+# broken source line, so the line is written here with Debian's codename.
+cat > "$INCLUDES/usr/share/zyvon/extras/ntopng.sh" << 'X'
+#!/bin/sh
+# ntopng — web-based network traffic monitor (ntop's successor), from ntop's official Debian repository
+set -e
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+case "$(uname -m)" in
+    x86_64) ARCH=x64 ;;
+    *) echo "ntopng: ntop publishes Debian packages for x86_64 only (this is $(uname -m))" >&2; exit 1 ;;
+esac
+case "$(cut -d. -f1 /etc/debian_version 2>/dev/null)" in
+    12) REL=bookworm ;;
+    14) REL=forky ;;
+    *) REL=trixie ;;
+esac
+BASE="https://packages.ntop.org/apt-stable/$REL"
+KEYRING=/etc/apt/keyrings/ntop.gpg
+LIST=/etc/apt/sources.list.d/ntop-stable.list
+# ntop's own repo package (from an earlier try) rewrites $LIST wrongly
+# on every upgrade: it goes, the key and source line below replace it.
+if dpkg-query -W -f='${Status}' apt-ntop-stable 2>/dev/null | grep -q 'ok installed'; then
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y -q apt-ntop-stable >/dev/null || true
+fi
+echo "[ntopng] adding ntop's apt repository ($REL)"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+curl -fsSL --retry 2 "$BASE/all/apt-ntop-stable.deb" -o "$T/repo.deb"
+dpkg-deb -x "$T/repo.deb" "$T/x"
+mkdir -p /etc/apt/keyrings
+install -m 644 "$T/x/usr/share/keyrings/ntop-archive-keyring.gpg" "$KEYRING"
+printf 'deb [signed-by=%s] %s/ %s/\ndeb [signed-by=%s] %s/ all/\n' \
+    "$KEYRING" "$BASE" "$ARCH" "$KEYRING" "$BASE" > "$LIST"
+apt-get update -o Dir::Etc::sourcelist="$LIST" -o Dir::Etc::sourceparts=- \
+    -o APT::Get::List-Cleanup=0 -qq
+echo "[ntopng] installing (ntopng, its data files and redis)"
+DEBIAN_FRONTEND=noninteractive apt-get install -y ntopng
+echo
+echo "ntopng is installed and runs as a service (ntopng.service)."
+echo "Open http://localhost:3000 in a browser; the first login is admin / admin."
+echo "Settings: /etc/ntopng/ntopng.conf (e.g. -i=<interface> to watch one interface)."
+X
+chmod 755 "$INCLUDES/usr/share/zyvon/extras/ntopng.sh"
+
 # ── zyvon logo (all editions) ───────────────────────────
 # tools/branding/zyvon-logo.txt is the canonical art: fastfetch's custom
 # logo format, $1 = the white frame, $2 = the pink stroke. Every edition
