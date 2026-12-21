@@ -825,6 +825,7 @@ plan_dep() {
     if [ -n "$_pk" ]; then
         # shellcheck disable=SC2086
         add_apt $_pk
+        case "$1" in *">="*) dep_version_note "$1" "$(resolve_runtime "$_dn" | head -1)" ;; esac
         return 0
     fi
     aur_side_provides "$_dn" && return 0
@@ -846,6 +847,20 @@ plan_dep() {
     command -v "$_dn" >/dev/null 2>&1 && return 0
     warn "dependency '$_dn' is not in Debian or the AUR — building without it"
     return 0
+}
+
+# dep_version_note <arch-dep> <debian-package>: warn when Debian's version
+# is older than the dependency's ">=" (paru 2.2.1 needs pacman>=7.1 and
+# Debian 13 has 7.0.0): the build that follows will probably fail, and
+# this says why before pages of compiler output do.
+dep_version_note() {
+    [ -n "$2" ] || return 0
+    _want="${1#*>=}"; _want="${_want#*:}"; _want="${_want%%-*}"
+    _have=$(apt-cache policy "$2" 2>/dev/null | sed -n 's/^  Candidate: //p' | head -1)
+    [ -n "$_have" ] && [ "$_have" != "(none)" ] || return 0
+    _hv="${_have#*:}"; _hv="${_hv%%[-+~]*}"
+    dpkg --compare-versions "$_hv" ge "$_want" 2>/dev/null && return 0
+    warn "${_name:+$_name needs }${1%%[<>=]*} $_want or newer, but Debian has $2 $_hv — the build may fail"
 }
 
 # Runtimes that are gone from Debian 13 and do not build there (python2's
