@@ -844,10 +844,55 @@ net.ipv4.tcp_syncookies = 1
 net.core.default_qdisc = fq
 vm.swappiness = 100
 
+# ── Terminals: no keystroke injection (TIOCSTI) ──
+# sudo runs commands straight on the terminal (/etc/sudoers.d/zyvon-tty);
+# the attack sudo's own pty guarded against is closed here instead.
+# ("-": kernels without the switch skip it quietly.)
+-dev.tty.legacy_tiocsti = 0
+
 # ── Console: only critical kernel messages on the screen ──
 # (warnings like systemd-ssh-generator's used to print into the middle of
 #  the login prompt and of command output; they stay in dmesg/journal)
 kernel.printk = 3 4 1 3
+X
+
+# ── sudo: commands run on your own terminal ──
+# Since sudo 1.9.14 (use_pty) every command runs in a pseudo-terminal of
+# sudo's own, with the real terminal switched to raw mode meanwhile. All
+# that reaches the screen past that pty — output sent into a pipe first, a
+# background job — then has no carriage returns: every line starts where
+# the last one ended (the "staircase" an AUR build's errors turned into).
+mkdir -p "$INCLUDES/etc/sudoers.d"
+cat > "$INCLUDES/etc/sudoers.d/zyvon-tty" << 'X'
+# zyvon OS: sudo runs commands directly on your terminal, not in a pty of
+# its own (with one, lines printed around it lose their carriage returns
+# and drift right). Keystroke injection (TIOCSTI), the attack that pty
+# guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
+Defaults !use_pty
+X
+chmod 440 "$INCLUDES/etc/sudoers.d/zyvon-tty"
+
+# ── SSH: one agent per user, a key's passphrase asked once ──
+# openssh-client's systemd user socket (ssh-agent.socket) gives every user
+# one agent at $XDG_RUNTIME_DIR/openssh_agent, but only systemd's own
+# environment knew about it: console logins, display-manager sessions and
+# their terminals had no SSH_AUTH_SOCK, so every ssh/git asked for the
+# key's passphrase again. Now every login points at that agent, and ssh
+# adds a key to it the first time it is used (AddKeysToAgent).
+mkdir -p "$INCLUDES/etc/profile.d" "$INCLUDES/etc/ssh/ssh_config.d"
+cat > "$INCLUDES/etc/profile.d/zyvon-ssh-agent.sh" << 'X'
+# zyvon OS: the user's SSH agent (systemd ssh-agent.socket) for every login,
+# so a key's passphrase is asked once, not in every terminal. A forwarded
+# agent (ssh -A) or one set up by the session is kept.
+if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/openssh_agent" ]; then
+    SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openssh_agent"
+    export SSH_AUTH_SOCK
+fi
+X
+cat > "$INCLUDES/etc/ssh/ssh_config.d/zyvon.conf" << 'X'
+# zyvon OS: a key unlocked once goes into your SSH agent, so its passphrase
+# is not asked again until you log out (see /etc/profile.d/zyvon-ssh-agent.sh).
+AddKeysToAgent yes
 X
 
 # ── zyvon-migrate: bring older installs in line with this release ──
@@ -1148,6 +1193,18 @@ if [ "$ED" = 2 ]; then
     esac
 fi
 
+# ── 12. One SSH agent per user (once) ─────────────────────────
+# /etc/profile.d/zyvon-ssh-agent.sh points every login at the agent of
+# openssh-client's ssh-agent.socket; make sure that socket is on.
+if [ ! -e "$M/ssh-agent-1" ] && [ -f /usr/lib/systemd/user/ssh-agent.socket ]; then
+    if [ ! -e /etc/systemd/user/sockets.target.wants/ssh-agent.socket ]; then
+        mkdir -p /etc/systemd/user/sockets.target.wants
+        ln -s /usr/lib/systemd/user/ssh-agent.socket /etc/systemd/user/sockets.target.wants/ssh-agent.socket \
+            && say "per-user SSH agent socket enabled"
+    fi
+    : > "$M/ssh-agent-1"
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1292,20 +1349,25 @@ INFO=$(mktemp)
     printf '%sDisk (/)%s -> %s\n' "$P" "$R" "$disk"
     [ -n "$ip" ] && printf '%sLocal IP%s -> %s\n' "$P" "$R" "$ip"
 } > "$INFO"
-# Logo on the left (24 columns wide), info on the right. The width is
-# counted on the art with the $1/$2 markers and every 3-byte block glyph
-# counted as one column, so this works in byte-oriented awks (mawk) too.
-awk -v W="$W" -v P="$P" -v R="$R" -v INFO="$INFO" '
+# Logo on the left, info on the right. Widths are counted on the art
+# without the $1/$2 markers, each 3-byte block glyph (U+2580-25BF: █ ▀ ▄)
+# as one column, so this works in byte-oriented awks (mawk) too; gawk is
+# run on bytes as well (LC_ALL=C), as it warns about the split glyphs.
+LC_ALL=C awk -v W="$W" -v P="$P" -v R="$R" -v INFO="$INFO" '
     BEGIN { n = 0; while ((getline l < INFO) > 0) info[n++] = l }
     {
-        line = $0; vis = line
+        line[NR] = $0; vis = $0
         gsub(/\$[12]/, "", vis)
-        blocks = gsub(/\342\226\210/, "", vis)
-        pad = 24 - (blocks + length(vis)); if (pad < 0) pad = 0
-        gsub(/\$1/, W, line); gsub(/\$2/, P, line)
-        printf " %s%s%" pad "s   %s\n", line, R, "", (NR - 1 < n ? info[NR - 1] : "")
+        gsub(/\342\226/, "", vis)
+        w[NR] = length(vis); if (w[NR] > max) max = w[NR]
     }
-    END { for (j = NR; j < n; j++) printf " %24s   %s\n", "", info[j] }
+    END {
+        rows = NR > n ? NR : n
+        for (i = 1; i <= rows; i++) {
+            l = line[i]; gsub(/\$1/, W, l); gsub(/\$2/, P, l)
+            printf " %s%s%" (max - w[i]) "s   %s\n", l, R, "", (i - 1 < n ? info[i - 1] : "")
+        }
+    }
 ' "$LOGO"
 rm -f "$INFO"
 X
@@ -1337,6 +1399,12 @@ end
 
 # No stock "Welcome to fish" banner: the zyvon logo + tips greet instead.
 set -g fish_greeting
+
+# SSH agent: the user's shared one (systemd ssh-agent.socket), so ssh/git
+# ask for a key's passphrase once per login, not in every terminal.
+if not set -q SSH_AUTH_SOCK; and set -q XDG_RUNTIME_DIR; and test -S $XDG_RUNTIME_DIR/openssh_agent
+    set -gx SSH_AUTH_SOCK $XDG_RUNTIME_DIR/openssh_agent
+end
 
 # zyvon autostart (logo, tips, keymap) in every new terminal: login shells
 # and top-level shells (a new terminal window), not in a shell started from
@@ -1375,6 +1443,12 @@ _ZYVON_BASHRC=1
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
 case ":$PATH:" in *":/usr/local/sbin:"*) ;; *) PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH" ;; esac
 export PATH
+
+# SSH agent: the user's shared one (also set by /etc/profile.d for login
+# shells), so ssh/git ask for a key's passphrase once per login.
+if [ -z "${SSH_AUTH_SOCK:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/openssh_agent" ]; then
+    export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openssh_agent"
+fi
 
 # History: big, no duplicates, written after every command (shared
 # between open shells when they start).
@@ -1992,6 +2066,14 @@ printf '[Manager]\nDefaultTimeoutStartSec=45s\nDefaultTimeoutStopSec=20s\n' > /e
 mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nRuntimeMaxUse=16M\nRuntimeMaxFileSize=8M\nSystemMaxUse=64M\n' > /etc/systemd/journald.conf.d/zyvon.conf
 
+# One SSH agent per user (openssh-client's ssh-agent.socket; its postinst
+# enables it, made sure here): /etc/profile.d/zyvon-ssh-agent.sh points
+# every login at it.
+if [ -f /usr/lib/systemd/user/ssh-agent.socket ]; then
+    mkdir -p /etc/systemd/user/sockets.target.wants
+    ln -sf /usr/lib/systemd/user/ssh-agent.socket /etc/systemd/user/sockets.target.wants/ssh-agent.socket
+fi
+
 # Keep all six virtual terminals (getty is ~3MB each, but users expect
 # Ctrl+Alt+F1..F6 to work — an earlier 2-getty experiment was reverted).
 mkdir -p /etc/systemd/logind.conf.d
@@ -2412,6 +2494,7 @@ UPDATE_SIZE=0
 # the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
+  etc/sudoers.d/zyvon-tty etc/profile.d/zyvon-ssh-agent.sh etc/ssh/ssh_config.d/zyvon.conf \
   etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
   usr/share/consolefonts/zyvon16.psf.gz \
   usr/share/consolefonts/zyvon24.psf.gz \
