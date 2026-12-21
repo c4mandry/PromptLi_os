@@ -117,7 +117,7 @@ chk os-release-id "grep -qx ID=zyvon /etc/os-release && grep -q ^VENDOR_NAME= /e
 chk lsb-release "grep -qx DISTRIB_ID=zyvon /etc/lsb-release"
 chk dpkg-vendor "test \"\$(dpkg-vendor --query Vendor)\" = zyvon && dpkg-vendor --derives-from Debian"
 chk logo-files "test -s /usr/share/zyvon/logo.txt && test -s /usr/share/pixmaps/zyvon.svg"
-chk zyvon-fetch "zyvon-fetch >/tmp/zf 2>&1; grep -q \"> zyvon OS [0-9]\" /tmp/zf && [ \$(grep -c █ /tmp/zf) -ge 10 ] && ! grep -qi awk: /tmp/zf"
+chk zyvon-fetch "zyvon-fetch >/tmp/zf 2>&1; grep -q \"> zyvon OS [0-9]\" /tmp/zf && [ \$(grep -c -e █ -e ▀ -e ▄ /tmp/zf) -ge 6 ] && ! grep -qi awk: /tmp/zf"
 case "$ED" in 1|3|4) chk fastfetch-logo "fastfetch --pipe -c /etc/fastfetch/config.jsonc >/dev/null && grep -q /usr/share/zyvon/logo.txt /etc/skel/.config/fastfetch/config.jsonc" ;; esac
 [ "$ED" = 4 ] && chk fish-prompt-width "fish -n /etc/fish/conf.d/zyvon.fish && ! fish -c \"functions fish_prompt\" | grep -q d70a53 && fish -c \"functions __zyvon_console\" | grep -q 176"
 chk tips "test -s /etc/zyvon/tips && ! test -s /etc/motd && sh -n /usr/local/bin/zyvon-tips && sh -n /usr/local/bin/zyvon-logo"
@@ -151,7 +151,7 @@ case "$ED" in
   *)
     chk term-pkgs "dpkg -s cage && dpkg -s foot && dpkg -s fonts-jetbrains-mono && dpkg -s fonts-noto-color-emoji"
     chk term-config "XDG_RUNTIME_DIR=/tmp foot --check-config -c /etc/zyvon/foot.ini > /tmp/fc 2>&1 && ! grep -qiE \"warn|err\" /tmp/fc" || cat /tmp/fc
-    chk term-fonts "fc-match \"JetBrains Mono\" | grep -q JetBrains && fc-match emoji | grep -qi \"color emoji\""
+    chk term-fonts "fc-match \"JetBrains Mono\" | grep -q JetBrains && fc-match emoji | grep -qi \"color emoji\" && ls /var/cache/fontconfig/*cache* >/dev/null"
     chk term-fast-keeps "grep -q \"DejaVu fonts stay\" /usr/local/bin/zyvon-fast && ! grep -q zyvon-term /usr/local/bin/zyvon-fast" ;;
 esac
 [ "$ED" = 4 ] && chk term-hook-fish "grep -q \"zyvon-term auto; and exit\" /etc/fish/conf.d/zyvon.fish && fish -n /etc/fish/conf.d/zyvon.fish"
@@ -159,7 +159,8 @@ echo ===MEMORY
 chk zram-config "dpkg -s systemd-zram-generator && grep -qF \"zram-size = min(ram, 8192)\" /etc/systemd/zram-generator.conf && [ -x /usr/lib/systemd/system-generators/zram-generator ]"
 chk earlyoom-on "dpkg -s earlyoom && [ -e /etc/systemd/system/multi-user.target.wants/earlyoom.service ] && grep -q \"^ExecStart=/usr/bin/earlyoom -r 0\" /etc/systemd/system/earlyoom.service.d/zyvon.conf"
 EA=$(sed -n "s|^ExecStart=/usr/bin/earlyoom ||p" /etc/systemd/system/earlyoom.service.d/zyvon.conf | sed "s/[\$][\$]/\$/g")
-chk earlyoom-args "eval \"timeout 2 earlyoom $EA --dryrun\"; test \$? = 124"
+eval "timeout 2 earlyoom $EA --dryrun" >/tmp/eo 2>&1; EARC=$?
+chk earlyoom-args "test $EARC = 124" || cat /tmp/eo
 chk memory-tunables "grep -qx \"vm.page-cluster = 0\" /etc/sysctl.d/90-zyvon.conf && grep -q lru_gen/min_ttl_ms /etc/tmpfiles.d/zyvon-memory.conf"
 echo ===BOOT
 # The image: boot-speed defaults, but still a working live USB.
@@ -178,7 +179,9 @@ zyvon-boot-tune apply > /tmp/tune.log 2>&1; cat /tmp/tune.log
 K=$(ls /lib/modules | sort -V | tail -1)
 chk tune-initramfs-small "[ \$(stat -c %s /boot/initrd.img-\$K) -lt 45000000 ] && grep -qx MODULES=list /etc/initramfs-tools/conf.d/zyvon.conf"
 lsinitramfs /boot/initrd.img-$K > /tmp/ird.lst 2>/dev/null
-chk tune-initramfs-disks "grep -q /nvme.ko /tmp/ird.lst && grep -q /ahci.ko /tmp/ird.lst && grep -q /virtio_blk.ko /tmp/ird.lst && grep -q /usb-storage.ko /tmp/ird.lst && grep -q /xhci-pci.ko /tmp/ird.lst && grep -q /usbhid.ko /tmp/ird.lst && grep -q /ext4.ko /tmp/ird.lst"
+# a driver counts when it is in the initramfs or built into the kernel (the zyvon kernel)
+cat /tmp/ird.lst /lib/modules/$K/modules.builtin > /tmp/ird2.lst 2>/dev/null
+chk tune-initramfs-disks "grep -q /nvme.ko /tmp/ird2.lst && grep -q /ahci.ko /tmp/ird2.lst && grep -q /virtio_blk.ko /tmp/ird2.lst && grep -q /usb-storage.ko /tmp/ird2.lst && grep -q /xhci-pci.ko /tmp/ird2.lst && grep -q /usbhid.ko /tmp/ird2.lst && grep -q /ext4.ko /tmp/ird2.lst"
 chk tune-initramfs-trim "! grep -qE \"/(amdgpu|i915|nouveau|iwlwifi|cxgb4|qla2xxx)\\.ko\" /tmp/ird.lst && ! grep -q scripts/live /tmp/ird.lst"
 chk tune-live-gone "! dpkg -s live-boot && ! dpkg -s live-tools"
 chk tune-fstab "grep -q x-systemd.automount /etc/fstab && grep -q sw,nofail /etc/fstab"

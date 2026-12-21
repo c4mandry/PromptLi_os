@@ -544,7 +544,10 @@ EOF
     if [ -z "$_keep" ]; then
         _loader_bs=$(printf '%s' "$_loader" | sed 's/\\efi\\zyvon\\/\\EFI\\zyvon\\/')
         if efibootmgr -q -c -d "/dev/$_disk" -p "$_part" -L "$_label" -l "$_loader_bs" >/dev/null 2>&1; then
-            _keep=$(entries | awk -F'\t' -v l="$_label" -v p="$_puuid" -v f="$_loader" '$2 == l && $3 == p && $4 == f { print $1; exit }')
+            # Through the environment, not awk -v: -v would turn the
+            # backslashes of \efi\zyvon\... into escape sequences.
+            _keep=$(entries | L="$_label" P="$_puuid" F="$_loader" awk -F'\t' \
+                '$2 == ENVIRON["L"] && $3 == ENVIRON["P"] && $4 == ENVIRON["F"] { print $1; exit }')
             log "firmware entry \"$_label\" created${_keep:+ (Boot$_keep)}"
             _changed=1
         else
