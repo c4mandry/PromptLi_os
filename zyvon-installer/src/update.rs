@@ -104,15 +104,25 @@ pub fn run_fix_identity() -> io::Result<i32> {
     );
     std::fs::write(osrel, content)?;
     println!("✓ /etc/os-release repaired (version {current}).");
-    println!("   Now run:  sudo zyvon-update --apply   (or sudo pacman -Syu)");
+    println!("   Now run:  sudo pkx -Syu");
     Ok(0)
 }
 
 pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
-    println!("Checking for package updates (apt-get update) ...");
-    let code = run_apt(&["update"])?;
-    if code != 0 {
-        return Ok(code);
+    // Refreshing the package lists needs root; as a normal user the check
+    // uses the lists from the last refresh (apt's daily timer keeps them
+    // fresh) instead of failing on apt's lock.
+    let root = std::fs::read_to_string("/proc/self/status")
+        .map(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(2) == Some("0")))
+        .unwrap_or(false);
+    if root {
+        println!("Checking for package updates (apt-get update) ...");
+        let code = run_apt(&["update"])?;
+        if code != 0 {
+            return Ok(code);
+        }
+    } else {
+        println!("Checking for updates (package lists from the last refresh) ...");
     }
 
     // Count upgradable packages without committing anything.
@@ -126,7 +136,7 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
     let count = out.trim();
     if let Ok(n) = count.parse::<u32>() {
         if n > 0 {
-            println!("{n} package(s) can be upgraded. Run `sudo apt upgrade` or `sudo pacman -Syu`.");
+            println!("{n} package(s) can be upgraded. Run `sudo pkx -Syu`.");
         } else {
             println!("zyvon OS is up to date.");
         }
@@ -136,7 +146,7 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
     if let Some((latest, current)) = newer_release_available(state.as_ref()) {
         println!();
         println!("A newer zyvon OS release is available: {latest} (installed {current}).");
-        println!("Run `sudo zyvon-update --apply` to upgrade.");
+        println!("Run `sudo pkx -Syu` to upgrade.");
     }
     Ok(0)
 }
@@ -181,7 +191,7 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
             if code == 0 {
                 if let Err(e) = r {
                     eprintln!("warning: zyvon release upgrade failed: {e}");
-                    eprintln!("       apt packages were updated; re-run `sudo zyvon-update --apply` to retry the release upgrade.");
+                    eprintln!("       apt packages were updated; run `sudo pkx -Syu` again to retry the release upgrade.");
                     return Ok(0);
                 }
                 println!("✓ zyvon OS updated to {latest}. Reboot to finish.");
