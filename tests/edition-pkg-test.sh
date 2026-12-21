@@ -157,12 +157,16 @@ echo ===TERM
 chk term-tool "sh -n /usr/local/bin/zyvon-term && zyvon-term status | grep -q \"zyvon-term 2\""
 chk term-not-here "! zyvon-term auto </dev/null"
 chk term-hook-bash "grep -q \"zyvon-term auto && exit\" /etc/zyvon/bashrc && bash -n /etc/zyvon/bashrc"
+# A console login is the plain TTY; the modern terminal opens only on request.
+chk term-default-plain "zyvon-term status | grep -q \"At console login: off\" && zyvon-term status | grep -q \"plain TTY\""
 case "$ED" in
   2)
     chk term-plain-server "! dpkg -s foot && ! dpkg -s cage" ;;
   *)
     chk term-pkgs "dpkg -s cage && dpkg -s foot && dpkg -s fonts-jetbrains-mono && dpkg -s fonts-noto-color-emoji"
     chk term-config "XDG_RUNTIME_DIR=/tmp foot --check-config -c /etc/zyvon/foot.ini > /tmp/fc 2>&1 && ! grep -qiE \"warn|err\" /tmp/fc" || cat /tmp/fc
+    # As started by zyvon-term: pitch black, the console cell size (12x24 here).
+    chk term-tty-look "grep -qx background=000000 /etc/zyvon/foot.ini && XDG_RUNTIME_DIR=/tmp foot --check-config -c /etc/zyvon/foot.ini -o font=JetBrains\\ Mono:pixelsize=20.000 -o line-height=24px > /tmp/fc 2>&1 && ! grep -qiE \"warn|err\" /tmp/fc" || cat /tmp/fc
     chk term-fonts "fc-match \"JetBrains Mono\" | grep -q JetBrains && fc-match emoji | grep -qi \"color emoji\" && ls /var/cache/fontconfig/*cache* >/dev/null"
     chk term-fast-keeps "grep -q \"DejaVu fonts stay\" /usr/local/bin/zyvon-fast && ! grep -q zyvon-term /usr/local/bin/zyvon-fast" ;;
 esac
@@ -205,6 +209,13 @@ chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small
 chk tune-defer "[ ! -e /etc/systemd/system/multi-user.target.wants/smartmontools.service ] && [ -L /etc/systemd/system/zyvon-later.target.wants/smartmontools.service ] && grep -qx OnBootSec=60s /etc/systemd/system/zyvon-later.timer && [ -L /etc/systemd/system/timers.target.wants/zyvon-later.timer ]"
 chk pcspkr-one-driver "grep -qx \"blacklist snd_pcsp\" /etc/modprobe.d/zyvon-pcspkr.conf"
 chk tune-version "zyvon-boot-tune --version | grep -q \" 1.1\""
+echo ===MIGRATE-REFS
+# A unit written by the user that calls an old /usr/local/sbin/promptli-* script:
+# migrate renames both, and the unit calls the new name (it failed with 203/EXEC).
+printf "#!/bin/sh\ntrue\n" > /usr/local/sbin/promptli-demo.sh; chmod 755 /usr/local/sbin/promptli-demo.sh
+printf "[Service]\nExecStart=/usr/local/sbin/promptli-demo.sh\n" > /etc/systemd/system/promptli-demo.service
+zyvon-migrate > /tmp/mig.log 2>&1
+chk migrate-sbin-refs "grep -qx ExecStart=/usr/local/sbin/zyvon-demo.sh /etc/systemd/system/zyvon-demo.service && test -x /usr/local/sbin/zyvon-demo.sh && ! test -e /usr/local/sbin/promptli-demo.sh" || cat /tmp/mig.log
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
 rc=${rc:-0}
