@@ -2483,6 +2483,13 @@ fi
 # Regenerate the console keymap cache from the XKB layout above.
 if command -v setupcon >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive setupcon --force --save 2>/dev/null || true
+    # console-setup.service redoes all of that at boot (setupcon --save:
+    # ckbcomp in perl, before zyvon-console-font and so before the login
+    # prompt) unless the cache is strictly newer than these two files. The
+    # squashfs gives every file written during the build the same mtime, so
+    # on the live system it never was. Date the two inputs back instead.
+    # Anything that edits them later gets a new mtime: rebuilt as before.
+    touch -d '2000-01-01 00:00:00 UTC' /etc/default/keyboard /etc/default/console-setup 2>/dev/null || true
 fi
 
 # ── AUR support: makedeb + mist (install AUR packages on Debian) ──
