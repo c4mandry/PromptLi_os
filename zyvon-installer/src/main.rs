@@ -254,7 +254,7 @@ fn run_installer(args: &[String]) -> i32 {
             }
         };
         if disks.is_empty() {
-            eprintln!("No suitable disks found (need ≥1 GB, non-loop).");
+            eprintln!("No suitable disks found (need at least 1 GB, non-loop).");
             return 1;
         }
         return match ui::run(disks) {

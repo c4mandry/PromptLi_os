@@ -646,7 +646,7 @@ fn draw_menu_list(f: &mut ratatui::Frame, area: Rect, state: &ListState, cfg: &C
     let list = List::new(items)
         .block(list_block(" Steps (type a number to jump) "))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("► ");
     let mut st = state.clone();
     f.render_stateful_widget(list, chunks[0], &mut st);
 
@@ -704,7 +704,7 @@ fn draw_picker(
     let list = List::new(items)
         .block(list_block(title))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("► ");
     let mut state = ListState::default();
     state.select(Some(sel.min(presets.len())));
     let chunks = Layout::default()
@@ -735,7 +735,7 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
         .collect();
 
     let warning = if disks.is_empty() {
-        "No usable disks found (need ≥1 GB, non-loop)."
+        "No usable disks found (need at least 1 GB, non-loop)."
     } else {
         "WARNING: the chosen disk is completely erased."
     };
@@ -743,7 +743,7 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
     let list = List::new(items)
         .block(list_block(" Select target disk "))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("► ");
     let mut state = ListState::default();
     state.select(Some(sel.min(disks.len().saturating_sub(1))));
 
@@ -864,7 +864,7 @@ fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
         .collect();
     text.push(Line::from(""));
     text.push(Line::from(Span::styled(
-        " ⚠ ALL DATA ON THE TARGET DISK WILL BE DESTROYED.",
+        " ! ALL DATA ON THE TARGET DISK WILL BE DESTROYED.",
         Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
     )));
     text.push(Line::from(""));
@@ -952,5 +952,5 @@ fn edit_text(buf: &mut String, key: crossterm::event::KeyEvent) -> Edit {
 
 /// Non-interactive step printer (used by the `--disk` unattended path).
 pub fn print_step(s: &str) {
-    eprintln!("\x1b[1;38;2;217;72;0m  ▸ {}\x1b[0m", s);
+    eprintln!("\x1b[1;38;2;217;72;0m  ► {}\x1b[0m", s);
 }
