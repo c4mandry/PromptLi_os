@@ -2935,6 +2935,14 @@ fi
 # own on sshd's first start (ssh.service.d/zyvon-hostkeys.conf). Keys baked
 # in here would be shared by every install made from this ISO.
 rm -f /etc/ssh/ssh_host_*
+
+# Last step: mark /etc and /var as up to date for this /usr. Without the
+# /etc/.updated and /var/.updated stamps, ConditionNeedsUpdate= is true on
+# every live boot (the overlay starts empty) and on an install's first boot,
+# so ldconfig, the journal catalog rebuild and sysusers run before
+# sysinit.target although dpkg's triggers already did that work here. The
+# stamps carry /usr's mtime, and the squashfs gives both the same time.
+/usr/lib/systemd/systemd-update-done 2>/dev/null || echo "[!] systemd-update-done failed"
 EOF
 chmod +x config/hooks/normal/9999-zyvon-customize.hook.chroot
 
