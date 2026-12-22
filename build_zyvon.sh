@@ -1914,7 +1914,9 @@ cat > "$INCLUDES/etc/systemd/system/zyvon-mouse-setup.service" << 'X'
 [Unit]
 Description=zyvon OS: install the console mouse (gpm) when it is missing
 ConditionPathExists=!/usr/sbin/gpm
-Wants=network-online.target
+# After= only: a Wants= would put network-online.target into every boot,
+# although this unit is skipped wherever gpm exists (all current images).
+# The loop below waits for the internet by itself.
 After=network-online.target
 
 [Service]
