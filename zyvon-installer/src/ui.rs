@@ -130,6 +130,17 @@ enum Edit {
     Cancel,
 }
 
+/// State of the open text field beyond its text.
+#[derive(Default)]
+struct EditState {
+    /// The first entry of a new password, while it is typed a second time.
+    first: Option<String>,
+    /// The two password entries differed.
+    mismatch: bool,
+    /// The last Enter was refused: the value breaks the rule shown.
+    refused: bool,
+}
+
 pub fn run(disks: Vec<Disk>) -> io::Result<Option<Config>> {
     let mut terminal = init_terminal()?;
     let result = run_loop(&mut terminal, disks);
@@ -168,6 +179,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
     let mut picker_sel = 0usize;
     let mut driver_sel = 0usize;
     let mut input = Input::None;
+    let mut ed = EditState::default();
     let mut progress_lines: Vec<String> = Vec::new();
     let mut frames: u64 = 0;
     tui_debug("run_loop started");
@@ -175,7 +187,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
     loop {
         terminal.draw(|f| match screen {
             Screen::Done => draw_done(f, &progress_lines),
-            _ => draw_menu(f, screen, &menu_state, &cfg, &disks, &input, disk_sel, picker_sel, driver_sel),
+            _ => draw_menu(f, screen, &menu_state, &cfg, &disks, &input, &ed, disk_sel, picker_sel, driver_sel),
         })?;
         frames += 1;
 
@@ -202,53 +214,22 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
         }
 
         // ── Text input routing (before generic navigation) ──
-        let mut consumed = false;
         if let Input::Text(buf) = &mut input {
-            let mut edit = edit_text(buf, key);
-            // An invalid username is not accepted: the box stays open and
-            // shows the rule (see draw_text_prompt).
-            if matches!(edit, Edit::Commit)
-                && matches!(screen, Screen::Username)
-                && !crate::install::valid_username(buf.trim())
-            {
-                edit = Edit::Keep;
-            }
-            match edit {
-                Edit::Keep => consumed = true,
-                Edit::Commit | Edit::Cancel => {
-                    if let Edit::Commit = edit {
-                        match screen {
-                            Screen::Hostname => cfg.hostname = buf.trim().to_string(),
-                            Screen::Username => cfg.username = buf.trim().to_string(),
-                            Screen::Password => {
-                                let v = buf.trim().to_string();
-                                if !v.is_empty() {
-                                    cfg.password = v;
-                                }
-                            }
-                            Screen::RootPassword => cfg.root_password = buf.trim().to_string(),
-                            Screen::Keymap => {
-                                let v = buf.trim().to_ascii_lowercase();
-                                if !v.is_empty() {
-                                    cfg.keymap = v;
-                                }
-                            }
-                            Screen::Timezone => {
-                                let v = buf.trim().to_string();
-                                if !v.is_empty() {
-                                    cfg.timezone = v;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+            match edit_text(buf, key) {
+                Edit::Keep => ed.refused = false,
+                Edit::Cancel => {
                     input = Input::None;
+                    ed = EditState::default();
                     screen = Screen::Menu;
-                    consumed = true;
+                }
+                Edit::Commit => {
+                    if commit_text(screen, buf, &mut cfg, &mut ed) {
+                        input = Input::None;
+                        ed = EditState::default();
+                        screen = Screen::Menu;
+                    }
                 }
             }
-        }
-        if consumed {
             continue;
         }
 
@@ -281,6 +262,8 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                         }
                     } else {
                         screen = item.target;
+                        input = editor_for(screen, &cfg);
+                        picker_sel = picker_start(screen, &cfg);
                     }
                 }
                 _ => {}
@@ -354,15 +337,20 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
             Screen::Hostname
             | Screen::Username
             | Screen::Password
-            | Screen::RootPassword => {
-                // These screens activate text input on any printable key.
-                if let KeyCode::Char(c) = key.code {
-                    let initial = current_value(screen, &cfg);
-                    let mut buf = initial;
+            | Screen::RootPassword => match key.code {
+                // (These screens normally open straight into the editor.)
+                KeyCode::Esc | KeyCode::Left => screen = Screen::Menu,
+                KeyCode::Enter => input = editor_for(screen, &cfg),
+                KeyCode::Char(c) => {
+                    let mut buf = match editor_for(screen, &cfg) {
+                        Input::Text(b) => b,
+                        Input::None => String::new(),
+                    };
                     buf.push(c);
                     input = Input::Text(buf);
                 }
-            }
+                _ => {}
+            },
             Screen::Keymap => {
                 match key.code {
                     KeyCode::Char('q') => return Ok(None),
@@ -383,10 +371,8 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                         }
                     }
                     KeyCode::Char(c) => {
-                        // Typing anything switches to the custom editor.
-                        let mut buf = cfg.keymap.clone();
-                        buf.push(c);
-                        input = Input::Text(buf);
+                        // Typing anything starts a custom value.
+                        input = Input::Text(c.to_string());
                     }
                     _ => {}
                 }
@@ -410,9 +396,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                         }
                     }
                     KeyCode::Char(c) => {
-                        let mut buf = cfg.timezone.clone();
-                        buf.push(c);
-                        input = Input::Text(buf);
+                        input = Input::Text(c.to_string());
                     }
                     _ => {}
                 }
@@ -448,6 +432,106 @@ fn needs_review(disks: &[Disk], chosen: &str) -> bool {
         .iter()
         .any(|d| d.name == chosen && d.contents == "no partitions");
     usable != 1 || !blank
+}
+
+/// Text screens open straight into their editor: names with the current
+/// value to change, passwords empty (never shown, never appended to).
+fn editor_for(screen: Screen, cfg: &Config) -> Input {
+    match screen {
+        Screen::Hostname => Input::Text(cfg.hostname.clone()),
+        Screen::Username => Input::Text(cfg.username.clone()),
+        Screen::Password | Screen::RootPassword => Input::Text(String::new()),
+        _ => Input::None,
+    }
+}
+
+/// The keymap and time zone lists open on the current value ("custom…"
+/// when it is not in the list).
+fn picker_start(screen: Screen, cfg: &Config) -> usize {
+    let (presets, current) = match screen {
+        Screen::Keymap => (KEYMAP_PRESETS, cfg.keymap.as_str()),
+        Screen::Timezone => (TIMEZONE_PRESETS, cfg.timezone.as_str()),
+        _ => return 0,
+    };
+    presets.iter().position(|p| *p == current).unwrap_or(presets.len())
+}
+
+/// Take the text typed on a settings screen. Returns false while the field
+/// stays open: the value breaks the screen's rule, or a new password still
+/// has to be typed a second time.
+fn commit_text(screen: Screen, buf: &mut String, cfg: &mut Config, ed: &mut EditState) -> bool {
+    use crate::install::{timezone_exists, valid_hostname, valid_keymap, valid_username};
+    if matches!(screen, Screen::Password | Screen::RootPassword) {
+        // Passwords are taken as typed (no trimming) and typed twice.
+        let typed = std::mem::take(buf);
+        return match ed.first.take() {
+            None if typed.is_empty() => {
+                // Nothing typed: the user password stays as it is; an empty
+                // root password leaves root login disabled.
+                if screen == Screen::RootPassword {
+                    cfg.root_password.clear();
+                }
+                true
+            }
+            None => {
+                ed.first = Some(typed);
+                ed.mismatch = false;
+                false
+            }
+            Some(first) if first == typed => {
+                if screen == Screen::Password {
+                    cfg.password = typed;
+                } else {
+                    cfg.root_password = typed;
+                }
+                true
+            }
+            Some(_) => {
+                ed.mismatch = true;
+                false
+            }
+        };
+    }
+    let v = buf.trim().to_string();
+    let ok = match screen {
+        Screen::Hostname => valid_hostname(&v),
+        Screen::Username => valid_username(&v),
+        Screen::Keymap => v.is_empty() || valid_keymap(&v.to_ascii_lowercase()),
+        Screen::Timezone => v.is_empty() || timezone_exists(std::path::Path::new("/"), &v),
+        _ => true,
+    };
+    if !ok {
+        ed.refused = true;
+        return false;
+    }
+    match screen {
+        Screen::Hostname => cfg.hostname = v,
+        Screen::Username => cfg.username = v,
+        Screen::Keymap if !v.is_empty() => cfg.keymap = v.to_ascii_lowercase(),
+        Screen::Timezone if !v.is_empty() => cfg.timezone = v,
+        _ => {}
+    }
+    true
+}
+
+/// The rule shown under a text field, and whether to show it as an error.
+fn field_hint(screen: Screen, ed: &EditState) -> Option<(&'static str, bool)> {
+    match screen {
+        Screen::Username => Some(("lowercase letters, digits, _ or -, starting with a letter", ed.refused)),
+        Screen::Hostname => Some(("letters, digits and -, at most 63 characters", ed.refused)),
+        Screen::Keymap => Some(("a keymap name such as us, de, fi or et", ed.refused)),
+        Screen::Timezone => Some(("a time zone such as Europe/Tallinn or UTC", ed.refused)),
+        Screen::Password | Screen::RootPassword if ed.mismatch => {
+            Some(("the two entries did not match: type the password again", true))
+        }
+        Screen::Password if ed.first.is_none() => {
+            Some(("Enter with nothing typed keeps the current password", false))
+        }
+        Screen::RootPassword if ed.first.is_none() => {
+            Some(("Enter with nothing typed leaves root login disabled", false))
+        }
+        _ => None,
+    }
 }
 
 fn current_value(screen: Screen, cfg: &Config) -> String {
@@ -517,6 +601,7 @@ fn draw_menu(
     cfg: &Config,
     disks: &[Disk],
     input: &Input,
+    ed: &EditState,
     disk_sel: usize,
     picker_sel: usize,
     driver_sel: usize,
@@ -543,15 +628,21 @@ fn draw_menu(
         Screen::Layout => draw_layout(f, chunks[1], cfg),
         Screen::Swap => draw_swap(f, chunks[1], cfg),
         Screen::Drivers => draw_drivers(f, chunks[1], cfg, driver_sel),
-        Screen::Hostname => draw_text_prompt(f, chunks[1], "Hostname", cfg, input),
-        Screen::Username => draw_text_prompt(f, chunks[1], "Username", cfg, input),
-        Screen::Password => draw_text_prompt(f, chunks[1], "Password", cfg, input),
-        Screen::RootPassword => {
-            draw_text_prompt(f, chunks[1], "Root password (empty = root login disabled)", cfg, input)
-        }
+        Screen::Hostname => draw_text_prompt(f, chunks[1], screen, "Hostname", cfg, input, ed),
+        Screen::Username => draw_text_prompt(f, chunks[1], screen, "Username", cfg, input, ed),
+        Screen::Password => draw_text_prompt(f, chunks[1], screen, "Password", cfg, input, ed),
+        Screen::RootPassword => draw_text_prompt(
+            f,
+            chunks[1],
+            screen,
+            "Root password (empty = root login disabled)",
+            cfg,
+            input,
+            ed,
+        ),
         Screen::Keymap => {
             if matches!(input, Input::Text(_)) {
-                draw_text_prompt(f, chunks[1], "Console keymap (et, us, fi, …)", cfg, input)
+                draw_text_prompt(f, chunks[1], screen, "Console keymap (et, us, fi, …)", cfg, input, ed)
             } else {
                 draw_picker(
                     f,
@@ -565,7 +656,7 @@ fn draw_menu(
         }
         Screen::Timezone => {
             if matches!(input, Input::Text(_)) {
-                draw_text_prompt(f, chunks[1], "Timezone (e.g. Europe/Tallinn)", cfg, input)
+                draw_text_prompt(f, chunks[1], screen, "Timezone (e.g. Europe/Tallinn)", cfg, input, ed)
             } else {
                 draw_picker(
                     f,
@@ -668,7 +759,7 @@ fn draw_menu_list(f: &mut ratatui::Frame, area: Rect, state: &ListState, cfg: &C
     let list = List::new(items)
         .block(list_block(" Steps (type a number to jump) "))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▶ ");
     let mut st = state.clone();
     f.render_stateful_widget(list, chunks[0], &mut st);
 
@@ -726,7 +817,7 @@ fn draw_picker(
     let list = List::new(items)
         .block(list_block(title))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▶ ");
     let mut state = ListState::default();
     state.select(Some(sel.min(presets.len())));
     let chunks = Layout::default()
@@ -845,28 +936,26 @@ fn draw_drivers(f: &mut ratatui::Frame, area: Rect, cfg: &Config, sel: usize) {
     f.render_widget(Paragraph::new(lines).block(list_block(" Drivers ")), area);
 }
 
-fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Config, input: &Input) {
+fn draw_text_prompt(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    screen: Screen,
+    label: &str,
+    cfg: &Config,
+    input: &Input,
+    ed: &EditState,
+) {
     let (buf, editing) = match input {
         Input::Text(b) => (b.clone(), true),
-        Input::None => {
-            let v = match label {
-                "Hostname" => cfg.hostname.clone(),
-                "Username" => cfg.username.clone(),
-                "Password" => cfg.password.clone(),
-                "Root password (empty = root login disabled)" => cfg.root_password.clone(),
-                "Console keymap (et, us, fi, …)" => cfg.keymap.clone(),
-                "Timezone (e.g. Europe/Tallinn)" => cfg.timezone.clone(),
-                _ => String::new(),
-            };
-            (v, false)
-        }
+        Input::None => (current_value(screen, cfg), false),
     };
-    let bad_user = label == "Username"
-        && editing
-        && !buf.trim().is_empty()
-        && !crate::install::valid_username(buf.trim());
-    let masked = screen_label_mask(label) && !buf.is_empty();
-    let shown = if masked { "*".repeat(buf.chars().count()) } else { buf };
+    let password = matches!(screen, Screen::Password | Screen::RootPassword);
+    let label = if password && ed.first.is_some() {
+        format!("{label}: type it again")
+    } else {
+        label.to_string()
+    };
+    let shown = if password { "*".repeat(buf.chars().count()) } else { buf.clone() };
     let mut text = vec![
         Line::from(Span::styled(format!(" {label}"), Style::default().fg(AMBER).add_modifier(Modifier::BOLD))),
         Line::from(""),
@@ -874,22 +963,20 @@ fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Confi
         Line::from(""),
         Line::from(Span::styled("  Enter to confirm, Esc to cancel", Style::default().fg(Color::Gray))),
     ];
-    if label == "Username" && editing {
-        let bad = bad_user;
+    if password && !editing && !buf.is_empty() {
+        text[2] = Line::from(Span::styled("  •••••••• (set)", Style::default().fg(Color::Green)));
+    }
+    if editing && let Some((hint, bad)) = field_hint(screen, ed) {
         text.push(Line::from(""));
         text.push(Line::from(Span::styled(
-            "  lowercase letters, digits, _ or -, starting with a letter",
+            format!("  {hint}"),
             Style::default().fg(if bad { Color::Red } else { Color::Gray }),
         )));
     }
-    if masked && !editing {
-        text[2] = Line::from(Span::styled("  •••••••• (set)", Style::default().fg(Color::Green)));
-    }
-    f.render_widget(Paragraph::new(text).block(list_block(" Settings ")), area);
-}
-
-fn screen_label_mask(label: &str) -> bool {
-    label.starts_with("Password") || label.starts_with("Root password")
+    f.render_widget(
+        Paragraph::new(text).block(list_block(" Settings ")).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
@@ -994,7 +1081,7 @@ fn edit_text(buf: &mut String, key: crossterm::event::KeyEvent) -> Edit {
 
 /// Non-interactive step printer (used by the `--disk` unattended path).
 pub fn print_step(s: &str) {
-    eprintln!("\x1b[1;38;2;217;72;0m  ▸ {}\x1b[0m", s);
+    eprintln!("\x1b[1;38;2;217;72;0m  ▶ {}\x1b[0m", s);
 }
 
 #[cfg(test)]
@@ -1011,6 +1098,84 @@ mod tests {
             contents: contents.to_string(),
             unusable: unusable.map(str::to_string),
         }
+    }
+
+    /// Type `text` and press Enter on `screen`; true when the field closed.
+    fn enter(screen: Screen, text: &str, cfg: &mut Config, ed: &mut EditState) -> bool {
+        let mut buf = text.to_string();
+        commit_text(screen, &mut buf, cfg, ed)
+    }
+
+    #[test]
+    fn a_new_password_is_typed_twice_and_replaces_the_old_one() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::Password, "s3cret pass ", &mut cfg, &mut ed));
+        assert_eq!(cfg.password, "zyvon", "set only after the second entry");
+        assert!(enter(Screen::Password, "s3cret pass ", &mut cfg, &mut ed));
+        // Exactly what was typed: not appended to the default, not trimmed.
+        assert_eq!(cfg.password, "s3cret pass ");
+    }
+
+    #[test]
+    fn mistyped_passwords_are_not_taken() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::Password, "secret", &mut cfg, &mut ed));
+        assert!(!enter(Screen::Password, "secert", &mut cfg, &mut ed));
+        assert!(ed.mismatch);
+        assert_eq!(cfg.password, "zyvon");
+        // Start over: two matching entries.
+        assert!(!enter(Screen::Password, "secret", &mut cfg, &mut ed));
+        assert!(enter(Screen::Password, "secret", &mut cfg, &mut ed));
+        assert_eq!(cfg.password, "secret");
+        // Enter alone keeps it.
+        let mut ed = EditState::default();
+        assert!(enter(Screen::Password, "", &mut cfg, &mut ed));
+        assert_eq!(cfg.password, "secret");
+    }
+
+    #[test]
+    fn root_password() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::RootPassword, "r00t", &mut cfg, &mut ed));
+        assert!(enter(Screen::RootPassword, "r00t", &mut cfg, &mut ed));
+        assert_eq!(cfg.root_password, "r00t");
+        let mut ed = EditState::default();
+        assert!(enter(Screen::RootPassword, "", &mut cfg, &mut ed));
+        assert_eq!(cfg.root_password, "", "empty = root login disabled");
+    }
+
+    #[test]
+    fn names_are_checked_on_enter() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::Hostname, "my host", &mut cfg, &mut ed));
+        assert!(ed.refused);
+        assert_eq!(cfg.hostname, "zyvon");
+        assert!(enter(Screen::Hostname, " web-01 ", &mut cfg, &mut ed));
+        assert_eq!(cfg.hostname, "web-01");
+        assert!(!enter(Screen::Username, "Admin", &mut cfg, &mut ed));
+        assert!(!enter(Screen::Keymap, "us de", &mut cfg, &mut ed));
+        assert!(enter(Screen::Keymap, "DE", &mut cfg, &mut ed));
+        assert_eq!(cfg.keymap, "de");
+        assert!(!enter(Screen::Timezone, "../../etc/passwd", &mut cfg, &mut ed));
+        assert!(enter(Screen::Timezone, "", &mut cfg, &mut ed), "empty keeps the zone");
+        assert_eq!(cfg.timezone, "UTC");
+    }
+
+    #[test]
+    fn pickers_open_on_the_current_value() {
+        let cfg = Config {
+            keymap: "fi".to_string(),
+            timezone: "Europe/Riga".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(KEYMAP_PRESETS[picker_start(Screen::Keymap, &cfg)], "fi");
+        assert_eq!(TIMEZONE_PRESETS[picker_start(Screen::Timezone, &cfg)], "Europe/Riga");
+        let custom = Config { keymap: "de-latin1".to_string(), ..cfg };
+        assert_eq!(picker_start(Screen::Keymap, &custom), KEYMAP_PRESETS.len(), "custom…");
     }
 
     #[test]

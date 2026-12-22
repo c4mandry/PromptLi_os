@@ -124,16 +124,8 @@ pub fn run_install(
     mut progress: impl FnMut(&str),
 ) -> io::Result<InstallState> {
     let target_dir = Path::new("/mnt/zyvon-target");
-    // Refuse a bad username BEFORE the disk is wiped.
-    if !valid_username(&opts.username) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "invalid username {:?}: use lowercase letters, digits, _ or -, starting with a letter",
-                opts.username
-            ),
-        ));
-    }
+    // Refuse bad settings BEFORE the disk is wiped.
+    check_options(opts, Path::new("/"))?;
 
     // Checked again right before the wipe: the disk must exist and must
     // not be in use (the live medium, mounted, swap, …).
@@ -502,6 +494,82 @@ fn edition_shell() -> &'static str {
     "/bin/bash"
 }
 
+/// Every setting that could make the install fail half-way, checked before
+/// the disk is touched. `live_root` holds the time zone files the target
+/// gets (the live system: the target is a copy of it).
+fn check_options(opts: &InstallOptions, live_root: &Path) -> io::Result<()> {
+    let bad = |msg: String| Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    if !valid_username(&opts.username) {
+        return bad(format!(
+            "invalid username {:?}: use lowercase letters, digits, _ or -, starting with a letter",
+            opts.username
+        ));
+    }
+    if !valid_hostname(&opts.hostname) {
+        return bad(format!(
+            "invalid hostname {:?}: use letters, digits and -, at most 63 characters",
+            opts.hostname
+        ));
+    }
+    if opts.password.is_empty() {
+        return bad("the user password must not be empty".to_string());
+    }
+    let keymap = opts.keymap.trim();
+    if !keymap.is_empty() && !valid_keymap(keymap) {
+        return bad(format!("invalid keymap {keymap:?}: a name such as us, de, fi or et"));
+    }
+    let tz = opts.timezone.trim();
+    if !tz.is_empty() && !timezone_exists(live_root, tz) {
+        return bad(format!("unknown timezone {tz:?}: use a name such as Europe/Tallinn or UTC"));
+    }
+    Ok(())
+}
+
+/// A host name: letters, digits and -, not starting or ending with -, at
+/// most 63 characters; dotted names (host.example.com) are made of such
+/// parts.
+pub fn valid_hostname(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// A console keymap name: "us", "de", "et", "de-latin1", …
+pub fn valid_keymap(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 32
+        && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Is `tz` a time zone of `root`'s /usr/share/zoneinfo ("UTC",
+/// "Europe/Tallinn", "America/Argentina/Buenos_Aires")? Only plain names,
+/// never a path out of that directory, and only real zone files.
+pub fn timezone_exists(root: &Path, tz: &str) -> bool {
+    use std::io::Read;
+    let plain = !tz.is_empty()
+        && tz.len() <= 64
+        && tz.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+        });
+    if !plain {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    std::fs::File::open(root.join("usr/share/zoneinfo").join(tz))
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"TZif"
+}
+
 /// Debian's rule for login names (adduser's default NAME_REGEX), lowercase
 /// only: a letter or _, then letters, digits, _ or -, at most 32 chars.
 pub fn valid_username(u: &str) -> bool {
@@ -741,7 +809,93 @@ fn chrono_stamp() -> String {
 
 #[cfg(test)]
 mod username_tests {
-    use super::valid_username;
+    use super::*;
+
+    fn opts() -> InstallOptions {
+        InstallOptions {
+            disk: "vda".to_string(),
+            layout: PartitionScheme::Efi,
+            swap: true,
+            hostname: "zyvon".to_string(),
+            username: "zyvon".to_string(),
+            password: "zyvon".to_string(),
+            root_password: String::new(),
+            keymap: "et".to_string(),
+            timezone: "Europe/Tallinn".to_string(),
+            site_url: String::new(),
+            version: "1.42.2".to_string(),
+            drivers: Vec::new(),
+            ssh: false,
+        }
+    }
+
+    /// A root with a few zone files (and things that are not zones).
+    fn zone_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("zyvon-tz-test-{}-{tag}", std::process::id()));
+        let z = root.join("usr/share/zoneinfo");
+        std::fs::create_dir_all(z.join("Europe")).unwrap();
+        std::fs::create_dir_all(z.join("America/Argentina")).unwrap();
+        for f in ["UTC", "Europe/Tallinn", "America/Argentina/Buenos_Aires", "Etc/GMT+2"] {
+            std::fs::create_dir_all(z.join(f).parent().unwrap()).unwrap();
+            std::fs::write(z.join(f), b"TZif2\0\0\0").unwrap();
+        }
+        std::fs::write(z.join("zone.tab"), "# not a zone\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn host_names() {
+        for h in ["zyvon", "web-01", "PC2", "a", "host.example.com", &"a".repeat(63)] {
+            assert!(valid_hostname(h), "{h} should be valid");
+        }
+        for h in ["", "my host", "-a", "a-", "a_b", "a..b", ".a", "ü", &"a".repeat(64), "a;b"] {
+            assert!(!valid_hostname(h), "{h:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn keymaps() {
+        for k in ["us", "et", "de-latin1", "fr_CH".to_ascii_lowercase().as_str()] {
+            assert!(valid_keymap(k), "{k}");
+        }
+        for k in ["", "us de", "../x", "US", "de;x"] {
+            assert!(!valid_keymap(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn time_zones() {
+        let root = zone_root("names");
+        for tz in ["UTC", "Europe/Tallinn", "America/Argentina/Buenos_Aires", "Etc/GMT+2"] {
+            assert!(timezone_exists(&root, tz), "{tz}");
+        }
+        for tz in ["", "Europe", "Europe/Talinn", "zone.tab", "../../etc/passwd", "/UTC", "Europe//Tallinn", "UTC "] {
+            assert!(!timezone_exists(&root, tz), "{tz:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_are_checked_before_the_disk_is_touched() {
+        let root = zone_root("options");
+        assert!(check_options(&opts(), &root).is_ok());
+        let with = |f: &dyn Fn(&mut InstallOptions)| {
+            let mut o = opts();
+            f(&mut o);
+            check_options(&o, &root).unwrap_err().to_string()
+        };
+        assert!(with(&|o| o.hostname = "my host".into()).contains("hostname"));
+        assert!(with(&|o| o.password.clear()).contains("password"));
+        assert!(with(&|o| o.timezone = "Europe/Talinn".into()).contains("timezone"));
+        assert!(with(&|o| o.keymap = "us de".into()).contains("keymap"));
+        assert!(with(&|o| o.username = "Root".into()).contains("username"));
+        // Empty keymap/timezone keep the defaults.
+        let mut o = opts();
+        o.keymap.clear();
+        o.timezone.clear();
+        assert!(check_options(&o, &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn accepts_normal_names() {
