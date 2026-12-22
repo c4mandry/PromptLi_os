@@ -99,6 +99,8 @@ pci_name() {
     _d=$(printf '%s' "$_l" | cut -d'"' -f6)
     case "$_d" in *"["*"]"*) _d=${_d##*"["}; _d=${_d%%"]"*} ;; esac
     _d=$(printf '%s' "$_d" | sed -E 's# / .*##; s/ Rev\. .*//')
+    # (QEMU's own card has no name in the list of devices)
+    [ "$_v $_d" != "Vendor 1234 Device 1111" ] || { _v=QEMU; _d="virtual graphics"; }
     if [ -n "$_d" ]; then printf '%s %s\n' "$_v" "$_d" | cut -c1-44; else printf 'device %s\n' "$1"; fi
 }
 bound() { [ -e "$1/driver" ] && basename "$(readlink -f "$1/driver")"; }
@@ -869,9 +871,11 @@ cmd_pending() {
     elif [ "$_t" -ge 3 ]; then
         rm -f "$STATE/pending" "$STATE/tries"
         echo "Some drivers could not be installed. See: sudo zyvon-driver" | wall 2>/dev/null
-        return 1
+        _gave_up=1
     fi
-    return 0
+    # Nothing left to wait for: the timer need not look again every minute.
+    [ -e "$STATE/pending" ] || systemctl stop --no-block zyvon-driver-pending.timer 2>/dev/null
+    return "${_gave_up:-0}"
 }
 cmd_list() { detect; awk -F'|' '{ printf "%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $6 }' "$T/list"; }
 

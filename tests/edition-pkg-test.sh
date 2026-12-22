@@ -235,6 +235,7 @@ chk driver-tool "sh -n /usr/local/bin/zyvon-driver && zyvon-driver --version | g
 chk driver-keys "[ -s /usr/share/zyvon/drivers/nvidia-debian13.gpg ] && [ -s /usr/share/zyvon/drivers/nvidia-debian12.gpg ]"
 chk driver-units "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-driver.service ] && [ -L /etc/systemd/system/timers.target.wants/zyvon-driver-pending.timer ] && grep -q ConditionPathIsDirectory=/var/lib/dkms /etc/systemd/system/zyvon-driver.service"
 chk driver-nvidia-name "sh -n /usr/share/zyvon/extras/nvidia-driver.sh && grep -q \"zyvon-driver install nvidia\" /usr/share/zyvon/extras/nvidia-driver.sh"
+chk driver-build-jobs "( . /etc/dkms/framework.conf.d/zyvon.conf; [ \"\$parallel_jobs\" -ge 1 ] && [ \"\$parallel_jobs\" -le \"\$(nproc)\" ] )"
 chk wifi-tool "sh -n /usr/local/bin/zyvon-wifi && zyvon-wifi --help | grep -q \"zyvon-wifi join\""
 chk wifi-networkmanager "grep -q \"^ExecStartPre=-+/usr/local/bin/zyvon-wifi handover\" /etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf"
 [ "$ED" = 2 ] || chk video-decoding "[ -e /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so ] && [ -e /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so ]"
