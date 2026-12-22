@@ -65,6 +65,17 @@ wake() {
 }
 state() { wpa_cli -i "$IF" status 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 
+# iw and wpa_cli write every byte of a name that is not plain ASCII as \xNN
+# ("Kodu v\xc3\xb5rk"): back to the name itself.
+real_names() {
+    LC_ALL=C awk '
+        BEGIN { for (i = 0; i < 256; i++) h[sprintf("%02x", i)] = i }
+        { o = ""; r = $0
+          while (match(r, /\\x[0-9a-fA-F][0-9a-fA-F]/)) {
+              o = o substr(r, 1, RSTART - 1) sprintf("%c", h[tolower(substr(r, RSTART + 2, 2))]); r = substr(r, RSTART + 4) }
+          print o r }'
+}
+
 # ── Networks nearby ─────────────────────────────────────────────────
 # signal (0-100) <tab> open|wpa|enterprise <tab> name, strongest first, each
 # name once.
@@ -92,7 +103,7 @@ scan() {
         /^\tcapability: .*Privacy/ { key = 1 }
         /^\t(RSN|WPA):/ { key = 1 }
         /Authentication suites: / { if ($0 ~ /802\.1X/ && $0 !~ /PSK|SAE/) ent = 1 }
-        END { out(); for (n in best) printf "%d\t%s\t%s\n", best[n], sec[n], n }' | sort -t"$(printf '\t')" -k1,1nr
+        END { out(); for (n in best) printf "%d\t%s\t%s\n", best[n], sec[n], n }' | real_names | sort -t"$(printf '\t')" -k1,1nr
 }
 show() {
     _n=0
@@ -110,8 +121,13 @@ hex() { printf '%s' "$1" | od -An -v -t x1 | tr -d ' \n'; }
 # The name goes in as hex: any character is allowed in a Wi-Fi name.
 write_conf() {   # <name> <password; empty = open network>
     _c=$(conf_of "$IF"); _h=$(hex "$1")
-    umask 077
-    {
+    # The network picked last is preferred where several known ones are near.
+    _pr=$(sed -n 's/^[[:space:]]*priority=\([0-9]*\)$/\1/p' "$_c" 2>/dev/null | sort -n | tail -1)
+    # (Readable by root only from the first byte. In a subshell: the network
+    # file must stay readable for systemd-networkd, which is not root.)
+    (
+        umask 077
+        exec > "$_c.new"
         if [ -s "$_c" ]; then drop_block "$_h" < "$_c"
         else
             say "# Wi-Fi networks of this computer (zyvon-wifi)"
@@ -120,6 +136,7 @@ write_conf() {   # <name> <password; empty = open network>
         fi
         say "network={"
         say "	ssid=$_h"
+        say "	priority=$((${_pr:-0} + 1))"
         if [ -z "$2" ]; then say "	key_mgmt=NONE"
         else
             # WPA2 and WPA3, whichever the access point has.
@@ -129,7 +146,7 @@ write_conf() {   # <name> <password; empty = open network>
             else printf '\tpsk="%s"\n' "$2"; fi
         fi
         say "}"
-    } > "$_c.new" && mv -f "$_c.new" "$_c"
+    ) && mv -f "$_c.new" "$_c"
 }
 # stdin without the network block of this name (hex)
 drop_block() {
@@ -155,6 +172,7 @@ RouteMetric=600
 [IPv6AcceptRA]
 RouteMetric=600
 X
+    chmod 644 "$NET"
 }
 address() { ip -4 -o addr show dev "$IF" scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }'; }
 
@@ -179,7 +197,8 @@ join() {   # <name> <password>
     _w=0; _st=""
     while [ "$_w" -lt 40 ]; do      # 20 seconds to join
         _st=$(state wpa_state)
-        [ "$_st" = COMPLETED ] && [ "$(state ssid)" = "$(printable "$1")" ] && break
+        [ "$_st" = COMPLETED ] && [ "$(state ssid | real_names)" = "$1" ] && break
+        _st=""      # (not yet, or still the network from before)
         journalctl -q -u "wpa_supplicant@$IF" --since "$_since" 2>/dev/null | grep -qE 'WRONG_KEY|pre-shared key may be incorrect|SAE.*(mismatch|failed)' && { _st=KEY; break; }
         sleep 0.5; _w=$((_w + 1))
     done
@@ -195,8 +214,6 @@ join() {   # <name> <password>
     if [ -n "$(address)" ]; then say "Connected to $1 ($(address)). It is joined again at every start."
     else say "Joined $1, but it gave this computer no address."; return 1; fi
 }
-# wpa_cli shows names the way printf %q does: only plain ones compare as is.
-printable() { case "$1" in *[!\ -~]*|*\\*|*\"*) state ssid ;; *) printf '%s' "$1" ;; esac; }
 back_out() {   # a failed try leaves the networks that worked before
     _c=$(conf_of "$IF")
     if [ -e "$_c.before" ]; then mv -f "$_c.before" "$_c"; systemctl restart "wpa_supplicant@$IF.service" 2>/dev/null
@@ -266,7 +283,7 @@ case "$CMD" in
         if nm; then nmcli connection delete id "$2" >/dev/null 2>&1 || die "$2 was not saved"; say "Forgot $2."; exit 0; fi
         _c=$(conf_of "$IF"); _h=$(hex "$2")
         grep -qsE "^[[:space:]]*ssid=$_h\$" "$_c" || die "$2 was not saved"
-        umask 077; drop_block "$_h" < "$_c" > "$_c.new" && mv -f "$_c.new" "$_c"
+        ( umask 077; drop_block "$_h" < "$_c" > "$_c.new" ) && mv -f "$_c.new" "$_c"
         if grep -q '^network=' "$_c"; then systemctl restart "wpa_supplicant@$IF.service"
         else rm -f "$_c"; systemctl disable --quiet --now "wpa_supplicant@$IF.service" 2>/dev/null; fi
         say "Forgot $2." ;;
@@ -281,7 +298,7 @@ case "$CMD" in
         wake; systemctl enable --quiet --now "wpa_supplicant@$IF.service" && say "Wi-Fi is on." ;;
     status)
         if nm; then nmcli -t -f NAME,DEVICE connection show --active | sed -n "s/:$IF\$//p" | sed 's/^/Connected to /'; exit 0; fi
-        _s=$(iw dev "$IF" link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p')
+        _s=$(iw dev "$IF" link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p' | real_names)
         if [ -n "$_s" ]; then say "Connected to $_s ($(address))."
         else say "Not connected ($IF)."; exit 1; fi ;;
     *) warn "unknown command: $CMD (zyvon-wifi --help)"; exit 2 ;;
