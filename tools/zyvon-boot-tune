@@ -55,7 +55,7 @@ export PATH
 
 VERSION=1.1.0
 # Bump TUNE when `apply` gains a step that machines tuned before need.
-TUNE=2
+TUNE=3
 CONF=/etc/zyvon/boot.conf
 STATE=/var/lib/zyvon/boot-tune
 ESP=/boot/efi
@@ -67,7 +67,7 @@ LATER_TIMERS='apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer logro
 # starts a 50 MB daemon that then stays).
 NOCATCHUP_TIMERS='fwupd-refresh.timer'
 # Started by D-Bus the moment a program asks for them.
-ONDEMAND='polkit udisks2 accounts-daemon'
+ONDEMAND='polkit udisks2 accounts-daemon wpa_supplicant'
 
 QUIET=0
 IMAGE=0
@@ -516,8 +516,11 @@ tune_services() {
             | put 644 "$_sd/$_t.d/zyvon-later.conf" && RELOAD=1
     done
     # polkit, udisks2 (disks in file managers), accounts-daemon (user list
-    # of login screens): D-Bus starts each the moment something asks; they
-    # need not start, and sit in memory, from the boot on.
+    # of login screens), wpa_supplicant (its global instance manages no
+    # interface until a D-Bus client asks; at boot it only delayed
+    # network.target, and with it the login prompt): D-Bus starts each the
+    # moment something asks; they need not start, and sit in memory, from
+    # the boot on. wpa_supplicant@<iface> units are not touched.
     for _s in $ONDEMAND; do
         grep -qsx "SystemdService=$_s.service" /usr/share/dbus-1/system-services/*.service || continue
         for _w in multi-user graphical; do
