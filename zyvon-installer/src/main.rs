@@ -23,7 +23,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if invoked_as_update {
-        std::process::exit(run_update(&args));
+        // (A leading "update" is what the sudo re-exec below passes.)
+        let rest = match args.first().map(String::as_str) {
+            Some("update") => &args[1..],
+            _ => &args[..],
+        };
+        std::process::exit(run_update(rest));
     }
 
     // First arg may be a subcommand (install/update) for clarity.
@@ -74,7 +79,7 @@ fn run_update(args: &[String]) -> i32 {
     // step's systemctl call used to raise its own polkit password prompt
     // (and apt failed with code 100): become root once, here, instead.
     if !check && !is_root() {
-        reexec_root();
+        reexec_root(args);
     }
     // Plain `zyvon-update` is the whole update, exactly `pkx -Syu`, so it
     // does not matter which of the two people type. pkx itself runs
@@ -118,13 +123,14 @@ fn is_root() -> bool {
     unsafe { libc_geteuid() == 0 }
 }
 
-/// Run this same command again under sudo: one password prompt for the
-/// whole update.
-fn reexec_root() -> ! {
+/// Run this same update again under sudo: one password prompt for the
+/// whole update. The `update` subcommand is passed explicitly: the binary
+/// path sudo runs (/proc/self/exe) may be named zyvon-install — a link
+/// resolves to it — and that name alone would start the installer.
+fn reexec_root(args: &[String]) -> ! {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().unwrap_or_else(|_| "zyvon-update".into());
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let err = std::process::Command::new("sudo").arg(&exe).args(&args).exec();
+    let err = std::process::Command::new("sudo").arg(&exe).arg("update").args(args).exec();
     eprintln!("zyvon-update: root is needed and sudo failed: {err}");
     std::process::exit(1);
 }
