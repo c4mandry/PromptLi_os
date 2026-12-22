@@ -586,7 +586,10 @@ if [ -f "$INSTALLER_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/zyvon-install" "$INCLUDES/usr/local/bin/zyvon-update"
     echo "[✓] Bundled Rust installer from $INSTALLER_SRC"
 else
-    echo "[!] Warning: installer binary not found at $INSTALLER_SRC (run cargo build --release first)"
+    # Every image and update payload needs it (the payload tar would fail
+    # only after the whole ISO is built).
+    echo "ERROR: installer binary not found at $INSTALLER_SRC (run cargo build --release in zyvon-installer/ first)" >&2
+    exit 1
 fi
 
 # ── pkx: one fast package installer (apt + AUR + more) ──────
@@ -597,7 +600,8 @@ if [ -f "$PKX_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/pkx"
     echo "[✓] Bundled pkx package installer from $PKX_SRC"
 else
-    echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
+    echo "ERROR: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)" >&2
+    exit 1
 fi
 
 # ── sshd: create missing host keys right before it starts ──
