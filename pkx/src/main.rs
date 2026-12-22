@@ -1466,6 +1466,18 @@ fn cmd_upgrade(args: &[String]) {
     rebuild_aur();
 }
 
+/// apt-get upgrade with --with-new-pkgs: a Debian kernel security update
+/// is a new package (linux-image-<new ABI>), which plain "upgrade" keeps
+/// back for ever. (It still never removes a package.)
+const UPDATE_UPGRADE: [&str; 2] = ["upgrade", "--with-new-pkgs"];
+
+/// The environment for `zyvon-update --apply` after pkx's own apt update
+/// and upgrade: when both succeeded, zyvon-update skips its second apt pass
+/// (versions that do not know ZYVON_APT_DONE ignore it).
+fn release_layer_env(apt_ok: bool) -> Option<(&'static str, &'static str)> {
+    apt_ok.then_some(("ZYVON_APT_DONE", "1"))
+}
+
 /// `pkx -Syu [pkg...]` — refresh lists, upgrade everything, apply the OS
 /// release layer, refresh AUR builds, then install any extra packages.
 fn cmd_update(args: &[String]) {
@@ -1476,7 +1488,7 @@ fn cmd_update(args: &[String]) {
         rc = 1;
     }
     let p = parse_opts(args);
-    let mut argv: Vec<&str> = vec!["upgrade"];
+    let mut argv: Vec<&str> = UPDATE_UPGRADE.to_vec();
     argv.extend(p.apt.iter().map(String::as_str));
     if apt(&argv) != 0 {
         eprintln!("pkx: apt upgrade failed");
@@ -1485,8 +1497,14 @@ fn cmd_update(args: &[String]) {
     let _ = apt(&["install", "-f"]);
     if find_in_path("zyvon-update") {
         println!("[zyvon] applying the OS release layer…");
-        if run(&["zyvon-update", "--apply"], true) != 0 {
+        let mut cmd = Command::new("zyvon-update");
+        cmd.arg("--apply");
+        if let Some((k, v)) = release_layer_env(rc == 0) {
+            cmd.env(k, v);
+        }
+        if !cmd.status().map(|st| st.success()).unwrap_or(false) {
             eprintln!("pkx: OS release layer failed (packages are still updated)");
+            rc = 1;
         }
     }
     if !p.names.is_empty() {
@@ -2301,6 +2319,13 @@ mod tests {
             assert!(gone(new).is_none(), "{new} is gone");
             assert!(!SUCCESSORS[..i].iter().any(|(o, _, _)| o == old), "{old} twice");
         }
+    }
+
+    #[test]
+    fn update_installs_new_kernels_and_tells_zyvon_update() {
+        assert_eq!(UPDATE_UPGRADE, ["upgrade", "--with-new-pkgs"]);
+        assert_eq!(release_layer_env(true), Some(("ZYVON_APT_DONE", "1")));
+        assert_eq!(release_layer_env(false), None);
     }
 
     #[test]
