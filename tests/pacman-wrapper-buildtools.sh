@@ -22,7 +22,7 @@ G="$T/compat/bin/gendesk"
 [ -x "$G" ] && [ -x "$T/compat/bin/arch-meson" ] && ok "both tools are written" || bad "tools missing"
 
 # Node: a current one only for packages that need it just to be built.
-eval "$(sed -n '/^srcinfo_get()/,/^}/p; /^node_makedep()/,/^}/p' "$W")"
+eval "$(sed -n '/^srcinfo_get()/,/^}/p; /^node_makedep()/,/^}/p; /^runs_on_node()/p' "$W")"
 WORK="$T/work"; mkdir -p "$WORK/build/app" "$WORK/build/tool"; : > "$WORK/node"
 printf 'pkgbase = app\n\tmakedepends = npm\n\tdepends = electron45\n\npkgname = app\n' > "$WORK/build/app/.SRCINFO"
 printf 'pkgbase = tool\n\tmakedepends = npm\n\tdepends = nodejs>=20\n\npkgname = tool\n' > "$WORK/build/tool/.SRCINFO"

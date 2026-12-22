@@ -330,6 +330,10 @@ mpv|mpv libmpv2|libmpv-dev
 gstreamer|libgstreamer1.0-0|libgstreamer1.0-dev
 gst-plugins-base-libs|libgstreamer-plugins-base1.0-0|libgstreamer-plugins-base1.0-dev
 qt5-base|libqt5core5t64 libqt5gui5t64 libqt5widgets5t64|qtbase5-dev
+qt5-declarative|libqt5quickwidgets5 qml-module-qtquick2 qml-module-qtquick-window2 qml-module-qtquick-layouts|qtdeclarative5-dev
+qt5-quickcontrols|qml-module-qtquick-controls qml-module-qtquick-dialogs|-
+qt5-quickcontrols2|libqt5quickcontrols2-5 qml-module-qtquick-controls2|qtquickcontrols2-5-dev
+qt5-translations|qttranslations5-l10n|-
 qt5-webchannel|libqt5webchannel5 qml-module-qtwebchannel|libqt5webchannel5-dev
 qt5-webengine|libqt5webengine5 libqt5webenginecore5 libqt5webenginewidgets5|qtwebengine5-dev
 qt5-location|libqt5positioning5 libqt5location5|qtpositioning5-dev qtlocation5-dev
@@ -421,6 +425,8 @@ xdg-utils|xdg-utils|-
 librsvg|librsvg2-2|librsvg2-dev librsvg2-bin
 libicns|libicns1|libicns-dev icnsutils
 dictd|dictd|dictzip
+wordnet-progs|wordnet|-
+wordnet-common|wordnet-base|-
 highway|libhwy1t64|libhwy-dev
 org.freedesktop.secrets|gnome-keyring|-
 MAP
@@ -1088,6 +1094,10 @@ aur_plan() {
     for _d in $(srcinfo_get "$_dir" "$_name" makedepends); do
         node_makedep "$_dir" "$_name" "$_d" && continue
         plan_dep "$_d" build || return 1
+        # A build tool that itself runs on Node (asar) wants a current one.
+        _d="${_d%%[<>=]*}"
+        [ -d "$WORK/build/$_d" ] && runs_on_node "$WORK/build/$_d" "$_d" \
+            && ! runs_on_node "$_dir" "$_name" && printf '%s\n' "$_base" >> "$WORK/node"
     done
     printf '%s\n' "$_base" >> "$WORK/order"
     return 0
@@ -1124,9 +1134,11 @@ ensure_rust() {
 # (depends=nodejs): its native modules must match Debian's.
 node_makedep() {
     case "${3%%[<>=]*}" in nodejs|nodejs-lts-*|npm|yarn|pnpm) ;; *) return 1 ;; esac
-    srcinfo_get "$1" "$2" depends | grep -qE '^nodejs([<>=-]|$)' && return 1
+    runs_on_node "$1" "$2" && return 1
     basename "$1" >> "$WORK/node"
 }
+
+runs_on_node() { srcinfo_get "$1" "$2" depends | grep -qE '^nodejs([<>=-]|$)'; }
 
 # Node: like Rust, Arch packages follow the current release. Debian 13 has
 # Node 20; notion-app-electron's asar "requires Node >=22.12.0", and no
