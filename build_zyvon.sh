@@ -2376,9 +2376,17 @@ chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # No extra Python deps are needed at first boot.
 # AUR helpers (yay/paru) need the unversioned libalpm.so symlink — Debian
 # only ships libalpm.so.15 — and an initialized pacman db directory.
-ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1)
-if [ -n "$ALPM" ] && [ ! -e "${ALPM%.so.*}.so" ] && [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then
-    ln -sf "$ALPM" /usr/lib/x86_64-linux-gnu/libalpm.so
+# This runs during boot: check the link first (libalpm-dev ships it), then
+# the usual places; walk all of /usr/lib (17k entries) only as a last try.
+if [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then
+    ALPM=
+    for f in /usr/lib/x86_64-linux-gnu/libalpm.so.* /usr/lib/libalpm.so.*; do
+        [ -e "$f" ] && { ALPM=$f; break; }
+    done
+    [ -n "$ALPM" ] || ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1)
+    if [ -n "$ALPM" ] && [ ! -e "${ALPM%.so.*}.so" ]; then
+        ln -sf "$ALPM" /usr/lib/x86_64-linux-gnu/libalpm.so
+    fi
 fi
 mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 [ -f /var/lib/pacman/local/ALPM_DB_VERSION ] || echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
