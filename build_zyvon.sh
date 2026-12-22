@@ -677,7 +677,7 @@ if [ -n "${ZYVON_KERNEL_DEB:-}" ]; then
 fi
 
 # ── OS identity: zyvon OS, not "Debian" ────────────────
-mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib/os-release"
+mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib"
 cat > "$INCLUDES/etc/os-release" << X
 PRETTY_NAME="zyvon OS ${VERSION} (${EDITION_NAME})"
 NAME="zyvon OS"
@@ -697,7 +697,10 @@ VENDOR_URL="https://zyvon.download"
 LOGO=zyvon
 ANSI_COLOR="38;2;215;10;83"
 X
-ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
+# /usr/lib/os-release is the fallback copy readers try when /etc has none;
+# point it at ours. (It was mkdir'ed before, so every image had a
+# directory there with the link inside it.)
+ln -sfn ../../etc/os-release "$INCLUDES/usr/lib/os-release"
 
 # Everything else that names the system: lsb_release/screenfetch-style
 # tools (/etc/lsb-release), remote logins (/etc/issue.net) and dpkg's
