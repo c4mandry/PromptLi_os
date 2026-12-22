@@ -3021,14 +3021,29 @@ echo ""
 
 lb build 2>&1 | tee "$BUILD_DIR/build.log"
 
+ISO_OUTPUT=$(find . -maxdepth 2 -name '*.iso' -print -quit)
+if [ -z "$ISO_OUTPUT" ]; then
+    echo "ERROR: lb build made no ISO (see $BUILD_DIR/build.log)." >&2
+    exit 1
+fi
+# The hook only warns when the bundled kernel does not install, and keeps
+# Debian's: that image is not the edition, and its payload would hand out
+# Debian's kernel files as the new kernel. The release is the one the .deb
+# installs (linux-image-<release>), as the hook reads it.
+KERNEL_RELEASE=""
+if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
+    _kpkg=$(dpkg-deb -f "$ZYVON_KERNEL_DEB" Package 2>/dev/null || true)
+    KERNEL_RELEASE=${_kpkg#linux-image-}
+    if [ -z "$KERNEL_RELEASE" ] || [ ! -f "$BUILD_DIR/chroot/boot/vmlinuz-$KERNEL_RELEASE" ] \
+        || [ ! -d "$BUILD_DIR/chroot/lib/modules/$KERNEL_RELEASE" ]; then
+        echo "ERROR: the bundled kernel (${_kpkg:-unreadable .deb}) is not in the image; see \"Custom kernel\" in $BUILD_DIR/build.log." >&2
+        exit 1
+    fi
+fi
+
 # Copy output
 mkdir -p "$OUTPUT_DIR"
-ISO_OUTPUT=$(find . -maxdepth 2 -name '*.iso' -print -quit)
-if [ -n "$ISO_OUTPUT" ]; then
-    cp "$ISO_OUTPUT" "$OUTPUT_DIR/$ISO_NAME.iso"
-else
-    echo "WARNING: no ISO found in build tree."
-fi
+cp "$ISO_OUTPUT" "$OUTPUT_DIR/$ISO_NAME.iso"
 
 # ── Update payload ──────────────────────────────────────
 # The self-updater (zyvon-update --apply) downloads this SMALL tarball
@@ -3098,11 +3113,8 @@ esac
 # kernel out when it is "unchanged since the last release" stranded every
 # machine that skipped the release which brought it: e.g. 1.40.0 -> 1.41.1
 # would keep the old promptli kernel forever. ~230 MB more per update.
+# (KERNEL_RELEASE was checked right after lb build.)
 KERNEL_IN_PAYLOAD="$ZYVON_KERNEL_SHIPPED"
-KERNEL_RELEASE=""
-if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E -- '-zyvon' | head -1 || true)
-fi
 if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
     UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
 fi
@@ -3221,8 +3233,10 @@ fi
 
 # The web server (running as the invoking user, not root) must be able to
 # write enrollments.jsonl + latest.json into this directory.
+# Everything in it is this build's (it was wiped at the start), and the
+# manifests are latest-N.json / latest-VERSION.json on editions 2-4.
 OUT_OWNER="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
-chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DIR" "$OUTPUT_DIR/$ISO_NAME.iso" "$OUTPUT_DIR/latest.json" "$UPDATE_PATH" 2>/dev/null || true
+chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DIR" "$OUTPUT_DIR"/* 2>/dev/null || true
 
 echo ""
 echo "================================================"
