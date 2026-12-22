@@ -452,11 +452,13 @@ apt_do() {
             case "$_k" in
                 rc) echo "$_a" > "$T/rc" ;;
                 dlstatus) bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_tx: downloading" ;;
-                pmstatus) case "$_a" in
-                        *dkms*) bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_tx: building it for your kernel (minutes)" ;;
-                        *) case "$_tx" in removing*) _m=$_tx ;; *) _m="$_tx: installing" ;; esac
-                            bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_m" ;;
-                    esac ;;
+                pmstatus)
+                    case "$_tx:$_a" in
+                        removing*) _m=$_tx ;;
+                        *dkms*) _m="$_tx: building it for your kernel (minutes)" ;;
+                        *) _m="$_tx: installing" ;;
+                    esac
+                    bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_m" ;;
             esac
         done
     [ "$(cat "$T/rc")" = 0 ]
@@ -609,7 +611,7 @@ nv_check() {
 nv_remove() {
     _old=$(nv_packages)
     # shellcheck disable=SC2086
-    [ -z "$_old" ] || { nv_only purge $_old && apt_do "the NVIDIA driver" purge $_old; } || return 1
+    [ -z "$_old" ] || { nv_only purge $_old && apt_do "removing the NVIDIA driver" purge $_old; } || return 1
     nv_drop_repo
 }
 
