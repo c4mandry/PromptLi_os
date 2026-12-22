@@ -267,7 +267,11 @@ fn run_installer(args: &[String]) -> i32 {
                 if final_cfg.installed {
                     0
                 } else {
-                    eprintln!("Installation did not complete.");
+                    match &final_cfg.install_error {
+                        Some(e) => eprintln!("Installation failed: {e}"),
+                        None => eprintln!("Installation did not complete."),
+                    }
+                    eprintln!("Details: /tmp/zyvon-install.log");
                     1
                 }
             }
@@ -346,6 +350,7 @@ fn install_and_report(cfg: &Config) -> i32 {
         }
         Err(e) => {
             eprintln!("✗ Installation failed: {e}");
+            eprintln!("  Details: /tmp/zyvon-install.log");
             1
         }
     }

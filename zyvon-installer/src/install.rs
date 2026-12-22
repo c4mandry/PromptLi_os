@@ -118,15 +118,39 @@ pub fn find_live_root() -> io::Result<PathBuf> {
     ))
 }
 
+/// Where the new system is mounted while it is installed.
+const TARGET_DIR: &str = "/mnt/zyvon-target";
+
 /// Run the full install. `progress` is called between steps (the TUI renders it).
 pub fn run_install(
     opts: &InstallOptions,
-    mut progress: impl FnMut(&str),
+    progress: impl FnMut(&str),
 ) -> io::Result<InstallState> {
-    let target_dir = Path::new("/mnt/zyvon-target");
+    let target_dir = Path::new(TARGET_DIR);
     // Refuse bad settings BEFORE the disk is wiped.
     check_options(opts, Path::new("/"))?;
+    // An earlier attempt that failed may still have the disk mounted.
+    release_target(target_dir);
+    let result = install_steps(opts, target_dir, progress);
+    if let Err(e) = &result {
+        install_log(&format!("error: installation failed: {e}"));
+        // Leave nothing mounted: a new attempt must find the disk free.
+        release_target(target_dir);
+    }
+    result
+}
 
+/// Unmount the target and everything under it (best effort).
+fn release_target(target_dir: &Path) {
+    let _ = run("sync", &[]);
+    let _ = run("umount", &["-R", target_dir.to_str().unwrap_or("")]);
+}
+
+fn install_steps(
+    opts: &InstallOptions,
+    target_dir: &Path,
+    mut progress: impl FnMut(&str),
+) -> io::Result<InstallState> {
     // Checked again right before the wipe: the disk must exist and must
     // not be in use (the live medium, mounted, swap, …).
     let disk = crate::disk::target_disk(&opts.disk)?;

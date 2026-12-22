@@ -35,8 +35,10 @@ pub struct Config {
     pub drivers: Vec<String>,
     /// Enable sshd on the installed system (server edition default).
     pub ssh: bool,
-    /// Set when the interactive TUI has run the install (success or not).
+    /// Set when the interactive TUI has installed the system.
     pub installed: bool,
+    /// Why the install the TUI ran failed.
+    pub install_error: Option<String>,
 }
 
 impl Default for Config {
@@ -70,6 +72,7 @@ impl Default for Config {
             drivers: vec!["wifi".to_string()],
             ssh: server_edition,
             installed: false,
+            install_error: None,
         }
     }
 }

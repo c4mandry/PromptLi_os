@@ -570,10 +570,25 @@ fn start_install(terminal: &mut Term, cfg: &mut Config, lines: &mut Vec<String>)
         let _ = terminal.draw(|f| draw_progress(f, lines));
     });
     match result {
-        Ok(_) => lines.push("✓ Done. Remove the install medium and reboot.".to_string()),
-        Err(e) => lines.push(format!("✗ ERROR: {e}")),
+        Ok(_) => {
+            lines.push("✓ Done. Remove the install medium and reboot.".to_string());
+            cfg.installed = true;
+        }
+        Err(e) => {
+            lines.push(format!("✗ ERROR: {e}"));
+            cfg.install_error = Some(e.to_string());
+        }
     }
-    cfg.installed = true;
+    // Keys pressed while it ran must not dismiss the result unread.
+    drain_input();
+}
+
+fn drain_input() {
+    while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
 }
 
 fn menu_next(s: &mut ListState, len: usize) {
@@ -1053,13 +1068,19 @@ fn draw_done(f: &mut ratatui::Frame, lines: &[String]) {
     };
     let mut text: Vec<Line> = vec![header, Line::from("")];
     text.extend(lines.iter().map(|l| Line::from(Span::raw(sanitize_line(l)))));
-    if !failed {
-        text.push(Line::from(""));
+    text.push(Line::from(""));
+    if failed {
+        text.push(Line::from(" Details: /tmp/zyvon-install.log"));
+    } else {
         text.push(Line::from(" Remove the install medium and reboot."));
     }
     text.push(Line::from(""));
     text.push(Line::from(" Press Enter to exit."));
-    f.render_widget(Paragraph::new(text).block(list_block(" Done ")), f.area());
+    // Wrapped: an error message is longer than one line.
+    f.render_widget(
+        Paragraph::new(text).block(list_block(" Done ")).wrap(Wrap { trim: false }),
+        f.area(),
+    );
 }
 
 /// Handle a single key while editing text. Esc cancels (discards) the edit.
