@@ -6,6 +6,7 @@
 mod common;
 mod config;
 mod disk;
+mod drivers;
 mod http_client;
 mod install;
 mod proc;
@@ -215,6 +216,10 @@ fn run_installer(args: &[String]) -> i32 {
 
     // ── Unattended: flags fully describe the install ──
     cfg.disk = disk_flag.unwrap_or_default();
+    if cfg.drivers_auto || cfg.drivers_all {
+        let found = drivers::find();
+        cfg.drivers = if cfg.drivers_all { found.all() } else { found.defaults() };
+    }
     install_and_report(&cfg)
 }
 
@@ -234,7 +239,14 @@ fn parse_install_args(args: &[String], cfg: &mut Config) -> Result<Option<String
             "--keymap" => cfg.keymap = value()?.to_ascii_lowercase(),
             "--timezone" => cfg.timezone = value()?,
             "--site" => cfg.site_url = value()?,
-            "--drivers" => cfg.drivers = parse_drivers(&value()?)?,
+            "--drivers" => {
+                let spec = value()?;
+                cfg.drivers_auto = spec.trim().eq_ignore_ascii_case("auto");
+                cfg.drivers_all = spec.trim().eq_ignore_ascii_case("all");
+                if !cfg.drivers_auto {
+                    cfg.drivers = parse_drivers(&spec)?;
+                }
+            }
             "--swap" => cfg.swap = true,
             "--no-swap" => cfg.swap = false,
             "--bios" => cfg.layout = crate::disk::PartitionScheme::Bios,
@@ -250,13 +262,14 @@ fn parse_install_args(args: &[String], cfg: &mut Config) -> Result<Option<String
     Ok(disk)
 }
 
-/// --drivers wifi,bluetooth,audio | all | none
+/// --drivers wifi,audio,nvidia | all | none (auto: see parse_install_args)
 fn parse_drivers(spec: &str) -> Result<Vec<String>, String> {
     let spec = spec.trim().to_ascii_lowercase();
-    let known: Vec<&str> = crate::install::DRIVER_GROUPS.iter().map(|(g, _)| *g).collect();
+    let groups: Vec<&str> = crate::install::DRIVER_GROUPS.iter().map(|(g, _)| *g).collect();
     if spec == "all" {
-        return Ok(known.iter().map(|g| g.to_string()).collect());
+        return Ok(groups.iter().map(|g| g.to_string()).collect());
     }
+    let known: Vec<&str> = groups.iter().chain(crate::drivers::DOWNLOADS).copied().collect();
     if spec.is_empty() || spec == "none" {
         return Ok(Vec::new());
     }
@@ -267,7 +280,7 @@ fn parse_drivers(spec: &str) -> Result<Vec<String>, String> {
             if known.contains(&s) {
                 Ok(s.to_string())
             } else {
-                Err(format!("unknown driver group '{s}' (use {}, all or none)", known.join(", ")))
+                Err(format!("unknown driver '{s}' (use auto, all, none, or some of {})", known.join(", ")))
             }
         })
         .collect()
@@ -332,7 +345,7 @@ fn print_usage() {
             "zyvon OS installer\n",
             "\n",
             "USAGE:\n",
-            "  zyvon-install                     Interactive guided TUI (offline)\n",
+            "  zyvon-install                     Interactive guided TUI\n",
             "  zyvon-install --disk sda [opts]   Unattended install\n",
             "  sudo pkx -Syu                     update the installed system (everything)\n",
             "\n",
@@ -347,7 +360,9 @@ fn print_usage() {
             "  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n",
             "  --site <url>         Enrollment server (default: https://zyvon.download)\n",
             "  --swap | --no-swap   Create a swap partition (default: swap on)\n",
-            "  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n",
+            "  --drivers <list>     auto: what this computer needs (default), all, none, or\n",
+            "                       names: wifi,bluetooth,audio (on the medium), nvidia,video,\n",
+            "                       firmware,printer,vm,… (downloaded: see zyvon-driver check)\n",
             "  --ssh                Enable sshd on the installed system (server-ready)\n",
             "  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n",
             "  --version <ver>      Accepted for compatibility (ignored)\n",
@@ -393,6 +408,12 @@ mod tests {
         assert!(parse(&["vda"]).unwrap_err().contains("unknown option 'vda'"));
         assert!(parse(&["--drivers", "wifi,blutooth"]).unwrap_err().contains("blutooth"));
         assert_eq!(parse(&["--drivers", "none"]).unwrap().1.drivers, Vec::<String>::new());
-        assert_eq!(parse(&["--drivers", "all"]).unwrap().1.drivers.len(), 3);
+        let all = parse(&["--drivers", "all"]).unwrap().1;
+        assert!(all.drivers_all && !all.drivers_auto);
+        assert_eq!(all.drivers.len(), 3);
+        assert_eq!(parse(&["--drivers", "wifi,nvidia"]).unwrap().1.drivers, ["wifi", "nvidia"]);
+        assert!(parse(&["--drivers", "auto"]).unwrap().1.drivers_auto);
+        assert!(parse(&[]).unwrap().1.drivers_auto);
+        assert!(!parse(&["--drivers", "none"]).unwrap().1.drivers_auto);
     }
 }

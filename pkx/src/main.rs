@@ -1016,6 +1016,11 @@ fn cmd_search(args: &[String]) {
 /// Debian or AUR repository carries (`<name>.sh`).
 const ZYVON_EXTRAS: &str = "/usr/share/zyvon/extras";
 
+/// Exit status of an extras script that failed and is the only good source
+/// (nvidia-driver: Debian's own package would leave the PC without a
+/// graphics driver).
+const EXTRA_IS_FINAL: i32 = 4;
+
 /// The extras install script for `pkg`, if zyvon ships one. Only plain
 /// package names qualify (no paths, no `.deb` files, no version pins).
 fn zyvon_extra(pkg: &str) -> Option<String> {
@@ -1099,6 +1104,10 @@ const SUCCESSORS: &[(&str, &str, &str)] = &[
     ("budgie", "budgie-desktop", "The Budgie desktop is budgie-desktop"),
     ("poetry", "python3-poetry", "Debian's Poetry is python3-poetry"),
     ("openshot", "openshot-qt", "Debian's OpenShot is openshot-qt"),
+    ("nvidia", "nvidia-driver", "NVIDIA's graphics driver is nvidia-driver"),
+    ("nvidia-open", "nvidia-driver", "NVIDIA's graphics driver is nvidia-driver (with the open kernel modules where they fit the card)"),
+    ("nvidia-dkms", "nvidia-driver", "NVIDIA's graphics driver is nvidia-driver"),
+    ("nvidia-open-dkms", "nvidia-driver", "NVIDIA's graphics driver is nvidia-driver (with the open kernel modules where they fit the card)"),
     ("steam", "steam-installer", "Debian's Steam is steam-installer (from contrib; it adds 32-bit libraries)"),
     ("mgba", "mgba-qt", "Debian's mGBA is mgba-qt (or mgba-sdl)"),
     // Not in Debian 13: the AUR package under its AUR name.
@@ -1439,8 +1448,13 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         //    apt repository so later updates arrive with `pkx update`.
         if let Some(script) = zyvon_extra(pkg) {
             println!("[zyvon] installing {pkg} with {script}…");
-            if run(&["sh", &script], true) == 0 && pkg_installed(pkg) {
+            let rc = run(&["sh", &script], true);
+            if rc == 0 && pkg_installed(pkg) {
                 ok = true;
+            } else if rc == EXTRA_IS_FINAL {
+                eprintln!("pkx: could not install '{typed}'");
+                failed = true;
+                continue;
             } else {
                 eprintln!("pkx: the zyvon install script for {pkg} failed — trying other sources");
             }
@@ -1449,6 +1463,9 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         if let Some(arch) = foreign_arch_for(pkg) {
             if !ok && !ensure_foreign_arch(arch) {
                 eprintln!("pkx: could not add the {arch} architecture that {pkg} needs");
+            } else if !ok && find_in_path("zyvon-driver") {
+                // Its games draw with this PC's graphics driver in 32 bits.
+                run(&["zyvon-driver", "32bit"], true);
             }
         }
 
@@ -1656,10 +1673,34 @@ fn cmd_update(args: &[String]) {
         cmd_install(args);
     }
     rebuild_aur(rc == 0);
+    nvidia_restart_note();
     if rc != 0 {
         eprintln!("pkx: the update did not finish: see the errors above");
         exit(rc);
     }
+}
+
+/// NVIDIA's libraries only work with the kernel module of the same
+/// version, and after an update the old module is still loaded: programs
+/// with 3D fail to start until the PC is restarted. Say so.
+fn nvidia_restart_note() {
+    let loaded = std::fs::read_to_string("/sys/module/nvidia/version").unwrap_or_default();
+    if loaded.is_empty() {
+        return;
+    }
+    let (_, installed) = capture(&["modinfo", "-F", "version", "nvidia"]);
+    if nvidia_changed(&loaded, &installed) {
+        println!(
+            "[!] NVIDIA's driver was updated ({} → {}): restart the computer now; games and other 3D programs do not start before that.",
+            loaded.trim(),
+            installed.trim()
+        );
+    }
+}
+
+fn nvidia_changed(loaded: &str, installed: &str) -> bool {
+    let (l, i) = (loaded.trim(), installed.trim());
+    !l.is_empty() && !i.is_empty() && l != i
 }
 
 /// Upgrade the AUR packages that have a newer version in the AUR (the
@@ -2481,6 +2522,13 @@ mod tests {
         assert_eq!(successor("steam").map(|s| s.0), Some("steam-installer"));
         assert_eq!(foreign_arch_for("steam-installer"), Some("i386"));
         assert_eq!(foreign_arch_for("firefox-esr"), None);
+        assert!(nvidia_changed("620.70.10\n", "620.85.02\n"));
+        assert!(!nvidia_changed("620.70.10\n", "620.70.10"));
+        assert!(!nvidia_changed("620.70.10\n", ""));
+        // Arch's names for the driver, which zyvon-driver installs.
+        for n in ["nvidia", "nvidia-open", "nvidia-dkms", "nvidia-open-dkms"] {
+            assert_eq!(successor(n).map(|s| s.0), Some("nvidia-driver"), "{n}");
+        }
         assert!(provides_name("fortune", "fortune"));
         assert!(provides_name("cookie, fortune (= 1:1.99)", "fortune"));
         assert!(!provides_name("fortune-mod, fortunes", "fortune"));

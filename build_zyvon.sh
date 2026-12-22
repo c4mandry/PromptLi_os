@@ -183,8 +183,27 @@ lb config noauto \
     --iso-publisher "zyvon" \
     --iso-volume "zyvon OS ${VERSION}" \
     --linux-flavours amd64 \
+    --firmware-chroot false \
     --memtest none \
     --binary-images iso-hybrid
+
+# ── Firmware: as new as the hardware ────────────────────
+# Debian 13's own is from April 2025: Wi-Fi, network and graphics chips
+# from after that did not start (MediaTek MT7902/MT7927, Realtek RTL8127,
+# Intel Panther Lake, …). backports has Debian's current files. Not for the
+# nouveau files: twice the size, and kernels fall back to the older ones.
+mkdir -p config/archives
+echo "deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware" \
+    > config/archives/zyvon-backports.list.chroot
+cat > config/archives/zyvon-backports.pref.chroot << 'X'
+Package: firmware-nvidia-*
+Pin: release n=trixie-backports
+Pin-Priority: 50
+
+Package: firmware-*
+Pin: release n=trixie-backports
+Pin-Priority: 990
+X
 
 # ── Bootloader: no menu, zyvon branding ───────────────
 # Override the live-build templates so the ISO boots straight into
@@ -250,6 +269,26 @@ libssl-dev pkgconf libalpm-dev libarchive-dev libcurl4-openssl-dev libgpgme-dev
 rustup intel-microcode amd64-microcode firmware-linux-free
 systemd-zram-generator earlyoom"
 
+# Firmware for the hardware of ordinary PCs, laptops and servers, in every
+# edition: a network card that needs a file cannot download that file.
+# (live-build's own choice, every firmware package there is, also had
+# 270 MB for data centre switches, smart NICs and an old NVIDIA server
+# driver.)
+PKG_FIRMWARE="firmware-misc-nonfree firmware-amd-graphics firmware-intel-graphics
+firmware-nvidia-graphics firmware-intel-misc firmware-intel-sound firmware-sof-signed
+firmware-cirrus firmware-iwlwifi firmware-realtek firmware-atheros firmware-ath9k-htc
+firmware-carl9170 firmware-brcm80211 firmware-mediatek firmware-libertas
+firmware-ti-connectivity firmware-zd1211 firmware-b43-installer
+firmware-b43legacy-installer bluez-firmware firmware-bnx2 firmware-bnx2x
+firmware-qlogic firmware-cavium firmware-netxen firmware-myricom firmware-ast
+firmware-siano wireless-regdb"
+
+# Hardware video decoding for Intel and AMD graphics (the Mesa that comes
+# with cage has 3D and Vulkan). NVIDIA's driver is downloaded, by the
+# installer or zyvon-driver: 300 MB that only its owners need.
+PKG_VIDEO="libva-drm2 libva-x11-2 mesa-va-drivers intel-media-va-driver-non-free
+i965-va-driver-shaders"
+
 # The console terminal (zyvon-term): foot, full screen in cage, with a
 # real font, colour emoji, true colour and scrollback — opened on request
 # (`zyvon-term`); a console login is the plain TTY. cage brings Mesa (the
@@ -263,7 +302,7 @@ case "$EDITION" in
     2)
         # Server: bash (with line editing + history), sshd, server
         # essentials only. NO zsh, NO fastfetch/fzf/ripgrep stack, NO
-        # python, NO wifi/audio/bluetooth drivers or firmware. gpm stays:
+        # python, NO wifi/audio/bluetooth tools. gpm stays:
         # a mouse on the console (select + paste) costs ~200 KB.
         PKG_EXTRA="gpm"
         ;;
@@ -274,9 +313,7 @@ case "$EDITION" in
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
-bluez pipewire pipewire-pulse wireplumber alsa-utils
-firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
-firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed"
+bluez pipewire pipewire-pulse wireplumber alsa-utils $PKG_VIDEO"
         ;;
     *)
         # 1 (fun) and 3 (stable user): bash + the modern tool stack + the
@@ -284,9 +321,7 @@ firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed"
         PKG_EXTRA="bash-completion
 fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
-bluez pipewire pipewire-pulse wireplumber alsa-utils
-firmware-linux firmware-misc-nonfree firmware-iwlwifi firmware-realtek
-firmware-ath9k-htc firmware-brcm80211 firmware-intel-sound firmware-sof-signed
+bluez pipewire pipewire-pulse wireplumber alsa-utils $PKG_VIDEO
 python3 python3-pip python3-venv"
         if [ "$EDITION" = 3 ]; then
             PKG_EXTRA="$PKG_EXTRA libwacom9"
@@ -297,6 +332,7 @@ esac
 {
     echo "# zyvon OS ${VERSION} (${EDITION_NAME} edition) — no WM, no DE, no Xorg."
     echo "$PKG_BASE"
+    echo "$PKG_FIRMWARE"
     echo "$PKG_EXTRA"
 } > config/package-lists/zyvon.list.chroot
 
@@ -678,6 +714,29 @@ done
 ln -sf /etc/systemd/system/zyvon-boot-tune.timer \
     "$INCLUDES/etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer"
 
+# ── Drivers (every edition) ──
+# zyvon-driver looks at the hardware and installs what is missing; the
+# installer uses it too. Its timer only runs after an installation without
+# internet, its service only where kernel modules are built (NVIDIA).
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-driver" "$INCLUDES/usr/local/bin/zyvon-driver"
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/prime-run" "$INCLUDES/usr/local/bin/prime-run"
+# zyvon-wifi: join a Wi-Fi network from a list (wpa_supplicant + networkd,
+# both in the image). Before, Wi-Fi needed NetworkManager, and that needed a
+# cable to be downloaded.
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-wifi" "$INCLUDES/usr/local/bin/zyvon-wifi"
+mkdir -p "$INCLUDES/usr/share/zyvon/drivers" "$INCLUDES/etc/apt/sources.list.d" \
+    "$INCLUDES/etc/systemd/system/multi-user.target.wants"
+install -m 644 "$SCRIPT_DIR_REPO"/tools/drivers/* "$INCLUDES/usr/share/zyvon/drivers/"
+# The firmware came from backports: its updates do too.
+install -m 644 "$SCRIPT_DIR_REPO/tools/drivers/zyvon-backports.sources" "$INCLUDES/etc/apt/sources.list.d/"
+for u in zyvon-driver.service zyvon-driver-pending.service zyvon-driver-pending.timer; do
+    install -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u" "$INCLUDES/etc/systemd/system/$u"
+done
+ln -sf /etc/systemd/system/zyvon-driver.service \
+    "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-driver.service"
+ln -sf /etc/systemd/system/zyvon-driver-pending.timer \
+    "$INCLUDES/etc/systemd/system/timers.target.wants/zyvon-driver-pending.timer"
+
 # ── Edition 4 (Fast): boot straight into zyvon, no bootloader in the way ──
 # UEFI firmware starts the kernel directly (EFI stub, trial-booted once
 # before it becomes the default), GRUB stays as a hidden fallback, and
@@ -720,6 +779,14 @@ if [ -n "${ZYVON_KERNEL_DEB:-}" ]; then
     fi
     mkdir -p "$INCLUDES/opt/zyvon/vendor"
     cp "$ZYVON_KERNEL_DEB" "$INCLUDES/opt/zyvon/vendor/zyvon-kernel.deb"
+    # Its headers (60 MB): without them no driver can be built for this
+    # kernel (NVIDIA, any DKMS module), and no archive has them.
+    ZYVON_HEADERS_DEB="$(dirname "$ZYVON_KERNEL_DEB")/$(basename "$ZYVON_KERNEL_DEB" | sed 's/^linux-image-/linux-headers-/')"
+    if [ ! -f "$ZYVON_HEADERS_DEB" ]; then
+        echo "error: the kernel's headers are missing: $ZYVON_HEADERS_DEB (kernel/build_kernel.sh makes both)" >&2
+        exit 1
+    fi
+    cp "$ZYVON_HEADERS_DEB" "$INCLUDES/opt/zyvon/vendor/zyvon-headers.deb"
     ZYVON_KERNEL_SHIPPED=1
     echo "[✓] Custom kernel bundled: $(basename "$ZYVON_KERNEL_DEB")"
 fi
@@ -833,6 +900,7 @@ cat > "$INCLUDES/etc/zyvon/tips" << X
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx -Syu
   Installer:  zyvon-install      Shell:   ${SHELL_NAME}
+  Drivers:    zyvon-driver       Wi-Fi:   zyvon-wifi
   Mouse:      zyvon-mouse        Docs:    https://zyvon.download
 
   Hide these tips: zyvon-tips off      Hide the logo: zyvon-logo off
@@ -1536,6 +1604,18 @@ if [ ! -e "$M/keymap-1" ]; then
     : > "$M/keymap-1"
 fi
 
+# ── 17. Drivers built on this PC (after an update) ─────────────
+# An update brings the kernel's own module lists, and those know nothing of
+# modules built here: without this, NVIDIA's driver was gone after it. For a
+# new kernel they are built now, before it starts. (Quick when there are none.)
+if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ -x /usr/local/bin/zyvon-driver ]; then
+    /usr/local/bin/zyvon-driver rebuild
+    # An NVIDIA card on the slow open driver: say what helps. (Never
+    # installed unasked.)
+    NVC=$(/usr/local/bin/zyvon-driver list 2>/dev/null | awk -F'\t' '$1 == "missing" && $2 == "nvidia" { print $4; exit }')
+    [ -z "$NVC" ] || say "graphics: ${NVC%%:*} runs on the slow open driver. NVIDIA's own: sudo zyvon-driver install nvidia"
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1567,6 +1647,7 @@ ln -sf /etc/systemd/system/zyvon-migrate.service \
 # /usr/share/zyvon/extras/<name>.sh, which sets the package up properly
 # (its own apt repository, so `pkx -Syu` updates it later).
 mkdir -p "$INCLUDES/usr/share/zyvon/extras"
+install -m 755 "$SCRIPT_DIR_REPO"/tools/extras/*.sh "$INCLUDES/usr/share/zyvon/extras/"
 cat > "$INCLUDES/usr/share/zyvon/extras/duxdm.sh" << 'X'
 #!/bin/sh
 # duxdm — the zyvon TUI display manager (Rust): console login + a menu to
@@ -3316,6 +3397,13 @@ if [ -f /opt/zyvon/vendor/zyvon-kernel.deb ]; then
         || DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq 2>/dev/null || true
     if [ -n "$ZK_REL" ] && [ -f "/boot/vmlinuz-$ZK_REL" ] && [ -d "/lib/modules/$ZK_REL" ]; then
         echo "  [✓] Custom kernel installed: /boot/vmlinuz-$ZK_REL"
+        if DEBIAN_FRONTEND=noninteractive dpkg -i /opt/zyvon/vendor/zyvon-headers.deb \
+            && [ -e "/lib/modules/$ZK_REL/build/Module.symvers" ]; then
+            apt-mark manual "linux-headers-$ZK_REL" >/dev/null 2>&1 || true
+            echo "  [✓] Its headers: /usr/src/linux-headers-$ZK_REL"
+        else
+            echo "  [!] The headers of $ZK_REL did not install"
+        fi
         # Drop every other kernel image so the ISO ships (and boots) exactly one.
         OTHER_KERNELS=$(dpkg -l 'linux-image-*' 2>/dev/null | awk '/^ii/{print $2}' | grep -vx "$ZK_PKG" || true)
         DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $OTHER_KERNELS 2>/dev/null || true
@@ -3329,7 +3417,7 @@ if [ -f /opt/zyvon/vendor/zyvon-kernel.deb ]; then
     else
         echo "  [!] Custom kernel $ZK_REL did not install — keeping Debian's kernel"
     fi
-    rm -f /opt/zyvon/vendor/zyvon-kernel.deb
+    rm -f /opt/zyvon/vendor/zyvon-kernel.deb /opt/zyvon/vendor/zyvon-headers.deb
 fi
 
 # ── Permissions ─────────────────────────────────────────
@@ -3496,6 +3584,10 @@ if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
         echo "ERROR: the bundled kernel (${_kpkg:-unreadable .deb}) is not in the image; see \"Custom kernel\" in $BUILD_DIR/build.log." >&2
         exit 1
     fi
+    if [ ! -e "$BUILD_DIR/chroot/usr/src/linux-headers-$KERNEL_RELEASE/Module.symvers" ]; then
+        echo "ERROR: the headers of $KERNEL_RELEASE are not in the image." >&2
+        exit 1
+    fi
 fi
 
 # Copy output
@@ -3541,6 +3633,8 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/multi-user.target.wants/zyvon-migrate.service \
   usr/local/sbin/zyvon-boot-tune etc/systemd/system/zyvon-boot-tune.service \
   etc/systemd/system/zyvon-boot-tune.timer etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer \
+  usr/local/bin/zyvon-driver usr/local/bin/prime-run usr/local/bin/zyvon-wifi etc/systemd/system/zyvon-driver.service \
+  etc/systemd/system/multi-user.target.wants/zyvon-driver.service \
   usr/share/zyvon usr/share/pixmaps/zyvon.svg usr/share/icons/hicolor/scalable/apps/zyvon.svg \
   usr/local/bin/zyvon-fetch usr/local/bin/zyvon-tips usr/local/bin/zyvon-logo etc/zyvon/tips etc/zyvon/foot.ini \
   etc/fastfetch etc/xdg/fastfetch etc/skel \
@@ -3570,7 +3664,7 @@ esac
 # (KERNEL_RELEASE was checked right after lb build.)
 KERNEL_IN_PAYLOAD="$ZYVON_KERNEL_SHIPPED"
 if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
-    UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
+    UPDATE_PATHS="$UPDATE_PATHS boot lib/modules usr/src/linux-headers-$KERNEL_RELEASE"
 fi
 # One-shot GRUB rebrand hook, shipped ONLY in the update payload.
 # Existing machines run an older zyvon-update binary that only

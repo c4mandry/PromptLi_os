@@ -1,0 +1,926 @@
+#!/bin/sh
+# zyvon-driver — look at this computer's hardware and install the drivers it
+# is missing. A driver you chose yourself is never replaced.
+#
+#   zyvon-driver                   check, show what is missing, ask, install
+#   zyvon-driver check             only look; changes nothing
+#   zyvon-driver install [NAME…]   install without asking (default: everything
+#                                  that is missing; NAME as `check` lists them)
+#   zyvon-driver remove nvidia     back to the open graphics driver (nouveau)
+#   zyvon-driver rebuild           build added modules (DKMS) for every kernel
+#
+# For other zyvon tools:
+#   list                 the items, tab separated (the installer's menu)
+#   install --progress   "PROGRESS <percent> <text>" lines instead of a bar
+#   later NAME…          remember items; `pending` installs them once online
+#   32bit                the graphics libraries for 32-bit programs (pkx: Steam)
+#   boot                 at startup: a PC never stays without a picture
+#
+# /etc/zyvon/driver.conf (optional)
+#   GPU=keep         never touch the graphics driver
+#   GPU=open         stay on the open driver (no NVIDIA driver)
+#   SKIP="printer"   items never to install
+#
+# What counts as chosen by you: a driver that is in use, NVIDIA's own .run
+# installer, a Driver line in /etc/X11/xorg.conf*, a module you switched off
+# in /etc/modprobe.d, packages on hold, and driver.conf.
+#
+# POSIX sh. Never removes a package that is not part of the driver it
+# replaces, and never starts on the live USB unless the installer asks.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+VERSION=1.0.0
+
+# NVIDIA's own repositories (Debian's 550 driver is from April 2025 and does
+# not build for new kernels). The ids are NVIDIA's list of supported chips
+# (README of 620.85.02, appendix A).
+NV_URL=https://developer.download.nvidia.com/compute/cuda/repos
+NV_NEW=620          # 1E00 and up: Turing (GTX 16, RTX 20) and newer, open modules
+NV_OLD=580          # 1340-1DFF: Maxwell, Pascal, Volta (GTX 750 to 10 series)
+NV_32="nvidia-driver-libs:i386 libnvcuvid1:i386 libnvidia-encode1:i386"
+NV_LIST=/etc/apt/sources.list.d/zyvon-nvidia.sources
+NV_PREF=/etc/apt/preferences.d/zyvon-nvidia.pref
+NV_LOCAL=/var/lib/zyvon/nvidia-$NV_OLD
+SHARE=/usr/share/zyvon/drivers       # NVIDIA's public keys, the backports source
+
+CONF=/etc/zyvon/driver.conf
+STATE=/var/lib/zyvon/driver
+LOG=/var/log/zyvon-driver.log
+SYS=${ZYVON_DRIVER_SYS:-/sys}          # the tests point these two elsewhere
+KLOG=${ZYVON_DRIVER_KLOG:-}
+K=${ZYVON_DRIVER_KERNEL:-$(uname -r)}
+
+PROGRESS=0; REPLACE=0
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'zyvon-driver: %s\n' "$*" >&2; }
+die()  { warn "$*"; exit 1; }
+root() { [ "$(id -u)" = 0 ]; }
+
+T=""
+tmp() { [ -n "$T" ] && return 0; T=$(mktemp -d /tmp/zyvon-driver.XXXXXX) || die "cannot write to /tmp"; }
+cleanup() { [ -z "$T" ] || rm -rf "$T"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM HUP
+
+conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -1 | tr -d "\"'"; }
+skipped() { case " $(conf SKIP) " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# ── Packages ────────────────────────────────────────────────────────
+# have <package>[:arch]: installed (without an arch: this system's own; the
+# 32-bit twin of a library does not count for it).
+have() {
+    case "$1" in
+        *:*) dpkg-query -W -f '${db:Status-Status}\n' "$1" ;;
+        *) dpkg-query -W -f '${Architecture} ${db:Status-Status}\n' "$1" | sed -nE 's/^(amd64|all) //p' ;;
+    esac 2>/dev/null | grep -qx installed
+}
+missing() { for _p in "$@"; do have "$_p" || printf '%s ' "$_p"; done; }
+i386() { dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386; }
+held() { apt-mark showhold 2>/dev/null | grep -qx -- "${1%%:*}"; }
+# Something that draws: Mesa or an X server is installed (every edition but
+# the Server one).
+graphical() { have libgl1-mesa-dri || have xserver-xorg-core; }
+
+# ── Hardware ────────────────────────────────────────────────────────
+short_vendor() {
+    case "$1" in
+        *NVIDIA*) echo NVIDIA ;; *AMD*|*ATI*) echo AMD ;; Intel*) echo Intel ;;
+        Realtek*) echo Realtek ;; MEDIATEK*|MediaTek*) echo MediaTek ;;
+        *Atheros*|Qualcomm*) echo Qualcomm ;; Broadcom*) echo Broadcom ;;
+        *) printf '%s\n' "$1" | sed -E 's/,? (Inc|Corp|Corporation|Co|Ltd|Limited|GmbH)\b.*//' ;;
+    esac
+}
+# pci_name <slot>: "NVIDIA GeForce RTX 2060"
+pci_name() {
+    _l=$(lspci -D -mm -s "$1" 2>/dev/null | head -1)
+    _v=$(short_vendor "$(printf '%s' "$_l" | cut -d'"' -f4)")
+    _d=$(printf '%s' "$_l" | cut -d'"' -f6)
+    case "$_d" in *"["*"]"*) _d=${_d##*"["}; _d=${_d%%"]"*} ;; esac
+    _d=$(printf '%s' "$_d" | sed -E 's# / .*##; s/ Rev\. .*//')
+    if [ -n "$_d" ]; then printf '%s %s\n' "$_v" "$_d" | cut -c1-44; else printf 'device %s\n' "$1"; fi
+}
+bound() { [ -e "$1/driver" ] && basename "$(readlink -f "$1/driver")"; }
+# pci_devs <class prefix>: the sysfs directories of all such devices
+pci_devs() {
+    for _d in "$SYS"/bus/pci/devices/*; do
+        [ -r "$_d/class" ] || continue
+        case "$(cat "$_d/class")" in "$1"*) printf '%s\n' "$_d" ;; esac
+    done
+}
+# usb_devs <class/sub/proto pattern>: interfaces
+usb_devs() {
+    for _d in "$SYS"/bus/usb/devices/*:*; do
+        [ -r "$_d/bInterfaceClass" ] || continue
+        # shellcheck disable=SC2254
+        case "$(cat "$_d/bInterfaceClass" "$_d/bInterfaceSubClass" "$_d/bInterfaceProtocol" | paste -sd/ -)" in
+            $1) printf '%s\n' "$_d" ;;
+        esac
+    done
+}
+usb_name() {   # <interface directory>
+    _p=${1%:*}; _p="$SYS/bus/usb/devices/$(basename "$_p")"
+    _n=$(lsusb -d "$(cat "$_p/idVendor" 2>/dev/null):$(cat "$_p/idProduct" 2>/dev/null)" 2>/dev/null | head -1 | sed 's/^.* ID [0-9a-f:]* //')
+    [ -n "$_n" ] || _n=$(cat "$_p/product" 2>/dev/null)
+    printf '%s\n' "${_n:-USB device}" | sed -E 's/,? (Inc|Corp|Corporation|Co|Ltd|Limited)\b\.?,?( Ltd\.?)?//g' | cut -c1-44
+}
+has_module() { modinfo -k "${2:-$K}" "$1" >/dev/null 2>&1; }
+secure_boot() {
+    _sb=$(od -An -t u1 "$SYS"/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c 2>/dev/null | awk '{ print $NF }')
+    [ "$_sb" = 1 ]
+}
+klog() {
+    if [ -n "$KLOG" ]; then cat "$KLOG"; return; fi
+    { dmesg 2>/dev/null || journalctl -k -b --no-pager -o cat 2>/dev/null; } | cat
+}
+
+# ── What the user set ───────────────────────────────────────────────
+# A module switched off in a file under /etc/modprobe.d that no package
+# owns (and that is not ours): prints the file.
+user_off() {
+    for _f in /etc/modprobe.d/*.conf; do
+        [ -f "$_f" ] || continue
+        grep -qE "^[[:space:]]*(blacklist[[:space:]]+$1[[:space:]]*\$|install[[:space:]]+$1[[:space:]]+(/usr)?/bin/(false|true))" "$_f" || continue
+        head -1 "$_f" | grep -q '^# zyvon' && continue
+        dpkg -S "$_f" >/dev/null 2>&1 && continue
+        printf '%s\n' "$_f"; return 0
+    done
+    return 1
+}
+# The graphics driver named in the user's X configuration.
+user_xorg() {
+    cat /etc/X11/xorg.conf /etc/X11/xorg.conf.d/*.conf 2>/dev/null | awk '
+        { l = tolower($0) } l ~ /^[ \t]*#/ { next }
+        l ~ /^[ \t]*section[ \t]+"device"/ { d = 1 } l ~ /^[ \t]*endsection/ { d = 0 }
+        d && l ~ /^[ \t]*driver[ \t]+"/ { split(l, a, "\""); print a[2]; exit }'
+}
+
+# ── NVIDIA ──────────────────────────────────────────────────────────
+nv_cards() { for _c in $(pci_devs 0x03); do [ "$(cat "$_c/vendor")" = 0x10de ] && printf '%s\n' "$_c"; done; }
+# nv_branch: the driver branch for every NVIDIA card here; fails when a card
+# is too old for both (Kepler and before: nouveau is the driver for those).
+nv_branch() {
+    _b=""
+    for _c in $(nv_cards); do
+        _id=$(($(cat "$_c/device")))
+        if [ "$_id" -ge 7680 ]; then [ "$_b" = "$NV_OLD" ] || _b=$NV_NEW       # 0x1E00
+        elif [ "$_id" -ge 4928 ]; then _b=$NV_OLD                               # 0x1340
+        else return 1; fi
+    done
+    [ -n "$_b" ] && printf '%s\n' "$_b"
+}
+# The version of the NVIDIA module in use or installed for this kernel.
+nv_version() { cat "$SYS/module/nvidia/version" 2>/dev/null || modinfo -k "$K" -F version nvidia 2>/dev/null || modinfo -k "$K" -F version nvidia-current 2>/dev/null; }
+nv_from_run() { [ -e /usr/bin/nvidia-uninstall ] && ! dpkg -S /usr/bin/nvidia-uninstall >/dev/null 2>&1; }
+nv_ours() { [ -e "$NV_LIST" ] && have nvidia-kernel-support; }
+# Installed, or stuck half-way (a module that did not build leaves the
+# package unconfigured): either way somebody asked for it.
+nv_installed() {
+    nv_from_run && return 0
+    dpkg-query -W -f '${db:Status-Status}\n' nvidia-driver nvidia-driver-cuda nvidia-kernel-dkms nvidia-kernel-open-dkms \
+        nvidia-open-kernel-dkms nvidia-tesla-535-driver 2>/dev/null | grep -qvxE 'not-installed|config-files'
+}
+# running | ready (after a restart) | broken (installed, no module) | none
+nv_state() {
+    for _c in $(nv_cards); do [ "$(bound "$_c")" = nvidia ] && { echo running; return; }; done
+    if has_module nvidia || has_module nvidia-current; then echo ready
+    elif nv_installed; then echo broken
+    else echo none; fi
+}
+# Why the graphics driver is not ours to change; fails when it is.
+nv_user_choice() {
+    case "$(conf GPU)" in
+        keep) echo "GPU=keep in $CONF"; return 0 ;;
+        open|nouveau) echo "GPU=open in $CONF"; return 0 ;;
+    esac
+    _x=$(user_xorg); case "$_x" in ''|nvidia) ;; *) echo "your X configuration uses \"$_x\""; return 0 ;; esac
+    _f=$(user_off nvidia) && { echo "you switched it off in $_f"; return 0; }
+    return 1
+}
+
+# ── The list ────────────────────────────────────────────────────────
+# One line per finding in $T/list:
+#   state | item | label | detail | packages | megabytes to download
+# state: ok, yours (left alone), missing (default), optional, restart, note
+put() { printf '%s|%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" >> "$T/list"; }
+# want <item> <label> <detail> <state> <package…>: an item when packages are missing
+want() {
+    _it=$1; _la=$2; _de=$3; _st=$4; shift 4
+    # shellcheck disable=SC2046
+    _mi=$(missing "$@"); _mi=${_mi% }
+    for _p in $_mi; do held "$_p" && _mi=$(printf '%s' " $_mi " | sed "s/ $_p / /; s/^ //; s/ \$//"); done
+    if [ -z "$_mi" ]; then put ok "$_it" "$_la" "$_de"
+    elif skipped "$_it"; then put yours "$_it" "$_la" "$_de: SKIP in $CONF"
+    else put "$_st" "$_it" "$_la" "$_de" "$_mi" "$(size_of $_mi)"; fi
+}
+# Megabytes to download; empty when apt has no lists yet.
+size_of() {
+    LC_ALL=C apt-get -o Debug::NoLocking=1 --print-uris -qq -y --no-install-recommends install "$@" 2>/dev/null \
+        | awk '$3 ~ /^[0-9]+$/ { s += $3 } END { if (s) printf "%d", s / 1000000 + 1 }'
+}
+
+find_graphics() {
+    _vaapi=""; _any=0; _names=""
+    for _g in $(pci_devs 0x03); do
+        _any=1; _slot=$(basename "$_g"); _dr=$(bound "$_g"); _nm=$(pci_name "$_slot")
+        case "$(cat "$_g/vendor")" in
+            0x10de) _names="$_names$_nm, "; continue ;;      # find_nvidia
+            0x1002) _vaapi="$_vaapi mesa-va-drivers" ;;
+            0x8086) _vaapi="$_vaapi intel-media-va-driver-non-free i965-va-driver-shaders" ;;
+        esac
+        if [ -n "$_dr" ]; then put ok graphics Graphics "$_nm ($_dr)"
+        else put note graphics Graphics "$_nm: no driver in kernel $K started for it"; fi
+    done
+    [ "$_any" = 1 ] && graphical || return 0
+    # Mesa: OpenGL and Vulkan for everything but NVIDIA's own driver, in 32
+    # bits too when this system runs 32-bit programs (Steam, Wine).
+    set -- libgl1-mesa-dri mesa-vulkan-drivers
+    i386 && set -- "$@" libgl1-mesa-dri:i386 mesa-vulkan-drivers:i386
+    want opengl "3D (Mesa)" "OpenGL and Vulkan" missing "$@"
+    # Hardware video decoding (VA-API). Either Intel package keeps the other
+    # out: the one that is there stays.
+    if [ -n "$_vaapi" ]; then
+        have intel-media-va-driver && _vaapi=$(printf '%s' "$_vaapi" | sed 's/intel-media-va-driver-non-free//')
+        have i965-va-driver && _vaapi=$(printf '%s' "$_vaapi" | sed 's/i965-va-driver-shaders//')
+        # shellcheck disable=SC2086
+        want video Video "hardware video decoding" missing libva-drm2 libva-x11-2 $_vaapi
+    fi
+}
+
+# The driver's libraries for 32-bit programs, once this system runs those.
+find_nvidia32() {
+    i386 && have nvidia-driver-libs && ! have nvidia-driver-libs:i386 || return 0
+    put missing nvidia32 Graphics "NVIDIA's 32-bit libraries, for Steam and Wine" "$NV_32" 65
+}
+find_nvidia() {
+    _cards=$(nv_cards); [ -n "$_cards" ] || return 0
+    _nm=$(pci_name "$(basename "$(printf '%s\n' "$_cards" | head -1)")")
+    _dr=$(bound "$(printf '%s\n' "$_cards" | head -1)")
+    case "$(nv_state)" in
+        running) put ok nvidia Graphics "$_nm (NVIDIA $(nv_version))"; find_nvidia32; return ;;
+        ready)   put restart nvidia Graphics "$_nm: NVIDIA $(nv_version) is installed, restart to use it"; find_nvidia32; return ;;
+        broken)
+            if _why=$(nv_user_choice); then put yours nvidia Graphics "$_nm: $_why"; return; fi
+            if nv_from_run; then
+                put yours nvidia Graphics "$_nm: your NVIDIA .run driver has no module for kernel $K: run its installer again"
+                return
+            fi
+            put missing nvidia Graphics "$_nm: the installed NVIDIA driver has no module for kernel $K" repair ""
+            return ;;
+    esac
+    if _why=$(nv_user_choice); then put yours nvidia Graphics "$_nm (${_dr:-no driver}): $_why"; return; fi
+    if ! _br=$(nv_branch); then
+        put ok nvidia Graphics "$_nm (${_dr:-nouveau}; NVIDIA has no driver for it any more)"
+        return
+    fi
+    _mb=370; [ "$_br" = "$NV_OLD" ] && _mb=420; i386 && _mb=$((_mb + 65))
+    # A server has no picture to speed up: there it is for computing, on request.
+    _st=missing; graphical || _st=optional
+    put "$_st" nvidia Graphics "$_nm: NVIDIA driver $_br (now ${_dr:-no driver}, slow)" nvidia "$_mb"
+}
+
+find_network() {
+    # Wi-Fi: PCI cards, and any wireless interface (USB sticks).
+    _wifi=""; _bcm=0
+    for _d in $(pci_devs 0x0280); do
+        _nm=$(pci_name "$(basename "$_d")"); _wifi="$_nm"
+        _if=$(ls "$_d/net" 2>/dev/null | head -1)
+        _mod=$(bound "$_d")
+        if [ -z "$_if" ] && [ "$(cat "$_d/vendor")" = 0x14e4 ]; then _bcm=1; continue; fi
+        if [ -z "$_if" ]; then
+            _f=""; for _m in $(modprobe -S "$K" -R "$(cat "$_d/modalias" 2>/dev/null)" 2>/dev/null); do _f=$(user_off "$_m") && break; done
+            if [ -n "$_f" ]; then put yours wifi Wi-Fi "$_nm: you switched it off in $_f"
+            elif [ -n "$_mod" ]; then put note wifi Wi-Fi "$_nm ($_mod): it did not start (firmware missing?)"
+            else put note wifi Wi-Fi "$_nm: no driver in kernel $K"; fi
+        fi
+    done
+    for _n in "$SYS"/class/net/*; do
+        [ -e "$_n/phy80211" ] || continue
+        case "$(readlink -f "$_n/device" 2>/dev/null)" in
+            */usb*) _wifi="USB adapter ($(basename "$_n"))" ;;
+            *) [ -n "$_wifi" ] || _wifi=$(basename "$_n") ;;
+        esac
+    done
+    if [ "$_bcm" = 1 ]; then
+        want broadcom Wi-Fi "$_wifi: Broadcom's own driver" missing broadcom-sta-dkms
+        want wifi Wi-Fi "tools to connect" missing wpasupplicant iw
+    elif [ -n "$_wifi" ]; then
+        if have iwd; then put ok wifi Wi-Fi "$_wifi (iwd)"
+        else want wifi Wi-Fi "$_wifi" missing wpasupplicant iw; fi
+    fi
+    for _d in $(pci_devs 0x0200); do
+        _mod=$(bound "$_d"); _nm=$(pci_name "$(basename "$_d")")
+        if [ -n "$_mod" ]; then put ok network Network "$_nm ($_mod)"
+        else put note network Network "$_nm: no driver in kernel $K"; fi
+    done
+}
+
+find_bluetooth() {
+    _st=missing; graphical || _st=optional
+    for _h in "$SYS"/class/bluetooth/hci*; do
+        [ -e "$_h" ] || continue
+        _u=$(usb_devs 'e0/01/01' | head -1)
+        want bluetooth Bluetooth "$( [ -n "$_u" ] && usb_name "$_u" || echo adapter)" "$_st" bluez
+        return
+    done
+}
+
+find_sound() {
+    ls "$SYS"/class/sound/card* >/dev/null 2>&1 || {
+        for _d in $(pci_devs 0x0403) $(pci_devs 0x0401); do
+            put note sound Sound "$(pci_name "$(basename "$_d")"): no driver started for it"
+        done
+        return 0
+    }
+    _st=missing; graphical || _st=optional
+    _nm=$(pci_devs 0x0403 | while read -r _d; do pci_name "$(basename "$_d")"; done | tail -1)
+    # Another sound server is the user's choice.
+    for _p in pulseaudio jackd2 jackd1; do have "$_p" && { put ok sound Sound "${_nm:-sound card} ($_p)"; return; }; done
+    want sound Sound "${_nm:-sound card}" "$_st" pipewire pipewire-pulse wireplumber alsa-utils
+}
+
+find_machine() {
+    # Processor fixes (microcode); in a virtual machine the host has them.
+    _virt=$(systemd-detect-virt -v 2>/dev/null) || _virt=none
+    case "$_virt" in
+        none)
+            case "$(sed -n 's/^vendor_id[^:]*: //p' /proc/cpuinfo 2>/dev/null | head -1)" in
+                GenuineIntel) want processor Processor "Intel microcode" missing intel-microcode ;;
+                AuthenticAMD) want processor Processor "AMD microcode" missing amd64-microcode ;;
+            esac ;;
+        kvm|qemu)
+            set --
+            [ -e /dev/virtio-ports/org.qemu.guest_agent.0 ] && set -- "$@" qemu-guest-agent
+            [ -e /dev/virtio-ports/com.redhat.spice.0 ] && graphical && set -- "$@" spice-vdagent
+            [ $# = 0 ] || want vm "Virtual machine" "tools for the host (QEMU)" missing "$@" ;;
+        vmware)
+            set -- open-vm-tools; have xserver-xorg-core && set -- "$@" open-vm-tools-desktop
+            want vm "Virtual machine" "VMware tools" missing "$@" ;;
+        microsoft) want vm "Virtual machine" "Hyper-V tools" missing hyperv-daemons ;;
+    esac
+    [ -e "$SYS/bus/thunderbolt/devices/domain0" ] && want thunderbolt Thunderbolt "docks and other devices" missing bolt
+    _u=$(usb_devs '07/*' | head -1)
+    [ -z "$_u" ] || want printer Printer "$(usb_name "$_u")" missing cups ipp-usb printer-driver-all
+}
+
+# Firmware the kernel asked for and did not get, when Debian has it (in the
+# release or in backports). Optional files nobody ships are not a problem.
+find_firmware() {
+    klog 2>/dev/null | sed -nE 's/.*(Direct firmware load for|firmware: failed to load) ([^ ]+).*/\2/p' | sort -u > "$T/fw"
+    [ -s "$T/fw" ] || return 0
+    _pk=$(firmware_packages < "$T/fw" | sort -u | paste -sd' ' -)
+    [ -n "$_pk" ] || return 0
+    put missing firmware Firmware "$(wc -l < "$T/fwhit" | tr -d ' ') file(s) for hardware in this PC" "$_pk" "$(size_of $_pk)"
+}
+# stdin: firmware file names; prints "package" for each one Debian ships and
+# this system lacks (from Debian's file lists, 70 KB, kept for a week).
+firmware_packages() {
+    : > "$T/fwhit"
+    _cd=/var/cache/zyvon; root && mkdir -p "$_cd" 2>/dev/null || _cd=$T
+    for _s in trixie-backports trixie; do
+        _c="$_cd/firmware-$_s.gz"
+        [ -s "$_c" ] && [ -z "$(find "$_c" -mtime +7 2>/dev/null)" ] && continue
+        curl -sf --max-time 20 -o "$_c.new" "http://deb.debian.org/debian/dists/$_s/non-free-firmware/Contents-all.gz" 2>/dev/null \
+            && mv -f "$_c.new" "$_c"
+        rm -f "$_c.new"
+    done
+    while IFS= read -r _f; do
+        [ -e "/lib/firmware/$_f" ] || [ -e "/lib/firmware/$_f.xz" ] || [ -e "/lib/firmware/$_f.zst" ] && continue
+        for _s in trixie trixie-backports; do
+            _p=$(zcat "$_cd/firmware-$_s.gz" 2>/dev/null | awk -v f="$_f" '
+                { n = $1; sub(/^(usr\/)?lib\/firmware\//, "", n) } n == f || n == f ".xz" || n == f ".zst" { p = $NF; sub(/.*\//, "", p); print p; exit }')
+            [ -n "$_p" ] || continue
+            echo "$_f" >> "$T/fwhit"
+            [ "$_s" = trixie-backports ] && _p="$_p/trixie-backports"
+            printf '%s\n' "$_p"; break
+        done
+    done
+}
+
+detect() {
+    tmp; : > "$T/list"
+    find_nvidia; find_graphics; find_network; find_bluetooth; find_sound; find_machine
+    root && find_firmware
+    return 0
+}
+
+# ── Showing it ──────────────────────────────────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    G=$(printf '\033[32m'); Y=$(printf '\033[33m'); R=$(printf '\033[31m'); D=$(printf '\033[2m'); N=$(printf '\033[0m')
+else G=""; Y=""; R=""; D=""; N=""; fi
+show() {
+    say "This computer:"
+    _i=0
+    while IFS='|' read -r st _ la de pk mb; do
+        case "$st" in
+            ok)      printf '  %s✓%s %-15s %s\n' "$G" "$N" "$la" "$de" ;;
+            yours)   printf '  %s=%s %-15s %s %s(left as you set it)%s\n' "$G" "$N" "$la" "$de" "$D" "$N" ;;
+            restart) printf '  %s!%s %-15s %s\n' "$Y" "$N" "$la" "$de" ;;
+            note)    printf '  %s!%s %-15s %s\n' "$R" "$N" "$la" "$de" ;;
+            missing|optional) _i=$((_i + 1))
+                printf '  %s%s%s %-15s %s%s%s\n' "$Y" "$_i" "$N" "$la" "$de" \
+                    "$( [ "$pk" = nvidia ] || [ "$pk" = repair ] || printf ' %s[%s]%s' "$D" "$pk" "$N")" \
+                    "$( [ -z "$mb" ] || printf ', %s MB' "$mb")$( [ "$st" = missing ] || printf ' %s(optional)%s' "$D" "$N")" ;;
+        esac
+    done < "$T/list"
+}
+items() { awk -F'|' -v s="$1" 'index(s, $1) { print $2 }' "$T/list"; }
+
+# ── Installing ──────────────────────────────────────────────────────
+APT="-y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Use-Pty=0"
+BASE=0; SPAN=100     # the part of the whole this step is, in percent
+bar() {   # <percent of this step> <text>
+    _pc=$((BASE + $1 * SPAN / 100)); [ "$_pc" -le 100 ] || _pc=100
+    if [ "$PROGRESS" = 1 ]; then printf 'PROGRESS %s %s\n' "$_pc" "$2"
+    elif [ -t 1 ]; then
+        _n=$((_pc / 5))
+        printf '\r  [%s%s] %3s%% %-46.46s' "$(printf '%*s' "$_n" '' | tr ' ' '#')" "$(printf '%*s' $((20 - _n)) '' | tr ' ' '.')" "$_pc" "$2"
+    fi
+}
+bar_end() { [ "$PROGRESS" = 1 ] || { [ -t 1 ] && printf '\r%-78s\r' ''; }; return 0; }
+# apt_do <text> <apt-get arguments…>: everything apt says goes to the log.
+apt_do() {
+    _tx=$1; shift
+    printf '\n### %s: apt-get %s\n' "$(date '+%F %T')" "$*" >> "$LOG"
+    : > "$T/rc"
+    # shellcheck disable=SC2086
+    { DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 apt-get $APT -o APT::Status-Fd=3 "$@" 3>&1 >> "$LOG" 2>&1 < /dev/null; echo "rc:$?"; } \
+        | while IFS=: read -r _k _a _p _m; do
+            case "$_k" in
+                rc) echo "$_a" > "$T/rc" ;;
+                dlstatus) bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_tx: downloading" ;;
+                pmstatus) case "$_a" in
+                        *dkms*) bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_tx: building it for your kernel (minutes)" ;;
+                        *) case "$_tx" in removing*) _m=$_tx ;; *) _m="$_tx: installing" ;; esac
+                            bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_m" ;;
+                    esac ;;
+            esac
+        done
+    [ "$(cat "$T/rc")" = 0 ]
+}
+online() {
+    _e=$(curl -sS --max-time 10 -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease 2>&1) && return 0
+    printf '%s\n' "no connection: $_e" >> "$LOG"; return 1
+}
+lists_fresh() { [ -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*_InRelease' -mmin -720 2>/dev/null | head -1)" ]; }
+backports() {
+    grep -rqsE '^[^#]*trixie-backports' /etc/apt/sources.list /etc/apt/sources.list.d && return 0
+    install -m 644 "$SHARE/zyvon-backports.sources" /etc/apt/sources.list.d/zyvon-backports.sources || return 1
+    apt_do "package lists" update
+}
+remember() { mkdir -p "$STATE"; for _p in "$@"; do grep -qxs -- "$_p" "$STATE/packages" || printf '%s\n' "$_p" >> "$STATE/packages"; done; }
+
+# Kernels installed here, newest last.
+kernels() { for _k in /lib/modules/*/kernel; do [ -d "$_k" ] && basename "$(dirname "$_k")"; done | sort -V; }
+headers_for() { [ -e "/lib/modules/$1/build/include/generated/autoconf.h" ] || [ -e "/lib/modules/$1/build/include/config/auto.conf" ]; }
+# Something to build modules against, for the kernel this PC will start.
+# Debian drops the headers of older kernels from its archive: then the
+# newest kernel is installed together with its headers.
+ensure_headers() {
+    _nk=$(kernels | tail -1); [ -n "$_nk" ] || _nk=$K
+    headers_for "$_nk" && return 0
+    case "$_nk" in
+        *zyvon*|*promptli*) warn "kernel $_nk came without its headers: run sudo pkx -Syu first"; return 1 ;;
+    esac
+    if apt-cache show "linux-headers-$_nk" >/dev/null 2>&1; then
+        _hp="linux-headers-$_nk"; have linux-image-amd64 && _hp="$_hp linux-headers-amd64"
+    else
+        _hp="linux-image-amd64 linux-headers-amd64"
+    fi
+    # shellcheck disable=SC2086
+    apt_do "kernel headers" install --no-install-recommends $_hp || return 1
+    _nk=$(kernels | tail -1); headers_for "$_nk"
+}
+
+# The parts of an NVIDIA driver that are installed, from whichever source.
+nv_packages() {
+    dpkg-query -W -f '${db:Status-Status}|${source:Package}|${Package}:${Architecture}\n' 2>/dev/null | awk -F'|' '
+        $1 != "not-installed" && $1 != "config-files" && ($3 ~ /^libnvidia-egl-/ || $2 ~ /^(nvidia-(graphics-drivers|open-gpu-kernel-modules|kmod-open|open|support|persistenced|settings|modprobe|xconfig|driver-pinning)|glx-alternatives|cuda-drivers)/) \
+            && $3 !~ /^(firmware-nvidia-graphics|libxnvctrl)/ { print $3 }'
+}
+# Would apt, asked to do this, remove anything but parts of the NVIDIA driver?
+nv_only() {
+    # shellcheck disable=SC2086
+    LC_ALL=C apt-get $APT -s "$@" > "$T/plan" 2>> "$LOG" || return 1
+    _bad=$(awk '/^(Remv|Purg)/ { print $2 }' "$T/plan" | grep -vE 'nvidia|^glx-|^update-glx$|^lib(cuda|nvcuvid|nvoptix|xnvctrl)' | paste -sd' ' -)
+    [ -z "$_bad" ] || { warn "apt would also remove $_bad: not doing that"; return 1; }
+}
+# nv_repo <branch>: where that branch comes from, and only that branch.
+nv_repo() {
+    _ar=amd64; i386 && _ar="amd64 i386"
+    if [ "$1" = "$NV_OLD" ]; then
+        nv_mirror || return 1
+        cat > "$NV_LIST" << X
+# NVIDIA's own graphics driver, the $1 branch for older cards (zyvon-driver;
+# "zyvon-driver remove nvidia" undoes it). The files in this directory were
+# checked against NVIDIA's signature when they were downloaded.
+Types: deb
+URIs: file:$NV_LOCAL
+Suites: ./
+Architectures: $_ar
+Trusted: yes
+X
+    else
+        [ -r "$SHARE/nvidia-debian13.gpg" ] || { warn "NVIDIA's signing key is missing ($SHARE)"; return 1; }
+        cat > "$NV_LIST" << X
+# NVIDIA's own graphics driver (zyvon-driver; "zyvon-driver remove nvidia" undoes it)
+Types: deb
+URIs: $NV_URL/debian13/x86_64/
+Suites: /
+Architectures: $_ar
+Signed-By: $SHARE/nvidia-debian13.gpg
+X
+    fi
+    cat > "$NV_PREF" << X
+# zyvon-driver: the $1 branch of NVIDIA's driver, with its fixes, and nothing
+# else from that repository (CUDA, …) unless you ask for it by name.
+Package: *
+Pin: origin developer.download.nvidia.com
+Pin-Priority: 100
+
+Package: src:nvidia-graphics-drivers:any src:nvidia-kmod-open:any src:nvidia-open:any
+Pin: version $1*
+Pin-Priority: 1000
+
+Package: src:nvidia-modprobe src:nvidia-persistenced src:nvidia-settings src:nvidia-xconfig
+Pin: version $1*
+Pin-Priority: 1000
+
+Package: libnvidia-egl-*:any
+Pin: origin developer.download.nvidia.com
+Pin-Priority: 600
+X
+}
+# The $NV_OLD branch is only in NVIDIA's repository for Debian 12, whose key
+# signed itself with SHA-1 in 2022: Debian 13's apt refuses such keys, and
+# that stays so. The key ships with zyvon, so it needs no signature of its
+# own: the list of files is checked with it here, every file against the
+# SHA-256 in that list, and apt gets them from a local directory.
+nv_mirror() {
+    _u="$NV_URL/debian12/x86_64"; mkdir -p "$NV_LOCAL" || return 1; chmod 755 "$NV_LOCAL"
+    command -v gpgv >/dev/null 2>&1 || apt_do "tools" install --no-install-recommends gpgv || return 1
+    curl -fsSL --max-time 60 -o "$T/InRelease" "$_u/InRelease" 2>> "$LOG" \
+        && gpgv --keyring "$SHARE/nvidia-debian12.gpg" -o "$T/Release" "$T/InRelease" 2>> "$LOG" \
+        || { warn "NVIDIA's list of files could not be downloaded or its signature is wrong"; return 1; }
+    _want=$(awk '/^SHA256:/ { s = 1; next } /^[A-Za-z]/ { s = 0 } s && $3 == "Packages.gz" { print $1 }' "$T/Release")
+    curl -fsSL --max-time 120 -o "$T/Packages.gz" "$_u/Packages.gz" 2>> "$LOG" || return 1
+    [ -n "$_want" ] && [ "$(sha256sum "$T/Packages.gz" | cut -d' ' -f1)" = "$_want" ] \
+        || { warn "NVIDIA's list of packages does not match its signature"; return 1; }
+    zcat "$T/Packages.gz" > "$T/Packages"
+    _nv=$(awk -v b="$NV_OLD" 'BEGIN { RS = "" } /(^|\n)Package: nvidia-driver\n/ && match($0, "\nVersion: " b "[^\n]*") { print substr($0, RSTART + 10, RLENGTH - 10) }' \
+        "$T/Packages" | sort -V | tail -1)
+    [ -n "$_nv" ] || return 1
+    awk -v v="$_nv" 'BEGIN { RS = ""; ORS = "\n\n" } index($0 "\n", "\nVersion: " v "\n") || /(^|\n)Package: libnvidia-egl-[a-z0-9]*\n/' \
+        "$T/Packages" > "$NV_LOCAL/Packages.new" && mv -f "$NV_LOCAL/Packages.new" "$NV_LOCAL/Packages"
+    printf '%s\n' "$_nv" > "$NV_LOCAL/version"
+}
+# Put the files apt is about to take from $NV_LOCAL there.
+nv_fetch() {
+    [ -e "$NV_LOCAL/Packages" ] || return 0
+    # shellcheck disable=SC2086
+    LC_ALL=C apt-get $APT --print-uris -qq install "$@" 2>> "$LOG" | sed -n "s#^'file:$NV_LOCAL/*\./*\([^']*\)' [^ ]* \([0-9]*\) .*#\1 \2#p" > "$T/files"
+    _all=$(awk '{ s += $2 } END { print s + 1 }' "$T/files"); _got=0
+    while read -r _f _sz; do
+        bar $((_got * 100 / _all)) "NVIDIA driver: downloading"
+        _want=$(awk -v f="./$_f" 'BEGIN { RS = "" } index($0 "\n", "\nFilename: " f "\n") && match($0, /\nSHA256: [0-9a-f]*/) { print substr($0, RSTART + 9, RLENGTH - 9); exit }' "$NV_LOCAL/Packages")
+        if [ "$(sha256sum "$NV_LOCAL/$_f" 2>/dev/null | cut -d' ' -f1)" != "$_want" ]; then
+            curl -fsSL --retry 2 --speed-limit 1024 --speed-time 45 -o "$NV_LOCAL/$_f.part" "$NV_URL/debian12/x86_64/$_f" 2>> "$LOG" < /dev/null || return 1
+            [ -n "$_want" ] && [ "$(sha256sum "$NV_LOCAL/$_f.part" | cut -d' ' -f1)" = "$_want" ] \
+                || { rm -f "$NV_LOCAL/$_f.part"; warn "$_f does not match NVIDIA's checksum"; return 1; }
+            mv -f "$NV_LOCAL/$_f.part" "$NV_LOCAL/$_f"
+        fi
+        _got=$((_got + _sz))
+    done < "$T/files"
+}
+# apt would take the driver from the right place (never quietly another one).
+nv_candidate() { LC_ALL=C apt-cache policy nvidia-driver 2>/dev/null | sed -n 's/^  Candidate: //p' | grep -q "^$1\."; }
+nv_drop_repo() { rm -f "$NV_LIST" "$NV_PREF"; rm -rf "$NV_LOCAL"; }
+# After installing: does everything a restart needs exist?
+nv_check() {
+    _nk=$(kernels | tail -1)
+    has_module nvidia "$_nk" || { warn "no NVIDIA module for kernel $_nk"; return 1; }
+    modprobe -S "$_nk" --show-depends nvidia-drm 2>/dev/null | grep -q /updates/ || { warn "modprobe does not find nvidia-drm"; return 1; }
+    grep -rqsE '^[[:space:]]*blacklist[[:space:]]+nouveau' /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d || { warn "nouveau is not kept off"; return 1; }
+    [ -z "$(dpkg --audit 2>/dev/null)" ]
+}
+nv_remove() {
+    _old=$(nv_packages)
+    # shellcheck disable=SC2086
+    [ -z "$_old" ] || { nv_only purge $_old && apt_do "the NVIDIA driver" purge $_old; } || return 1
+    nv_drop_repo
+}
+
+install_nvidia() {
+    if [ "$(nv_state)" = broken ]; then
+        # A driver the user installed: keep it if it can be made to work.
+        say "Building your NVIDIA driver for kernel $K ..."
+        if ensure_headers && command -v dkms >/dev/null 2>&1; then
+            bar 20 "NVIDIA driver: building it for your kernel (minutes)"
+            dkms autoinstall -k "$(kernels | tail -1)" >> "$LOG" 2>&1; bar_end
+            _nk=$(kernels | tail -1)
+            if has_module nvidia "$_nk" || has_module nvidia-current "$_nk"; then
+                say "Your NVIDIA driver works with this kernel now. Restart to use it."
+                return 0
+            fi
+        fi
+        _hv=$(dpkg-query -W -f '${Version}' nvidia-driver 2>/dev/null)
+        warn "the NVIDIA driver you installed (${_hv:-unknown version}) does not build for kernel $K"
+        if [ "$REPLACE" = 0 ]; then
+            if [ -t 0 ] && [ -t 1 ]; then
+                printf 'Replace it with NVIDIA %s, which does? [Y/n] ' "$(nv_branch || echo "$NV_NEW")"
+                read -r _a; case "$_a" in n*|N*) return 1 ;; esac
+            else
+                warn "to replace it: sudo zyvon-driver install nvidia --replace"
+                return 1
+            fi
+        fi
+    fi
+    _br=$(nv_branch) || { warn "NVIDIA has no driver for this card any more; nouveau stays"; return 1; }
+    _free=$(df -Pm /usr 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [ "${_free:-9999}" -ge 3000 ] || { warn "the NVIDIA driver needs 3 GB of free disk space (${_free} MB free)"; return 1; }
+    _b0=$BASE; _s0=$SPAN
+    SPAN=$((_s0 * 5 / 100))
+    ensure_headers || return 1
+    nv_repo "$_br" || { nv_drop_repo; BASE=$_b0; SPAN=$_s0; return 1; }
+    apt_do "NVIDIA driver" update
+    if ! nv_candidate "$_br"; then
+        bar_end; warn "apt does not offer NVIDIA $_br (see $LOG)"; nv_drop_repo; BASE=$_b0; SPAN=$_s0; return 1
+    fi
+    if [ "$_br" = "$NV_OLD" ]; then _mod=nvidia-kernel-dkms; else _mod=nvidia-kernel-open-dkms; fi
+    if graphical; then
+        # …-cuda: not only for computing: video decoding and recording (OBS,
+        # Discord, Steam) and nvidia-smi are in it.
+        set -- nvidia-driver "$_mod" nvidia-settings nvidia-driver-cuda
+        # shellcheck disable=SC2086
+        i386 && set -- "$@" $NV_32
+    else
+        set -- nvidia-driver-cuda "$_mod"       # a server: computing only
+    fi
+    # Everything is downloaded before anything changes. Then Debian's
+    # packages of the driver go completely: installed over them, NVIDIA's
+    # lost /etc/modprobe.d/nvidia.conf and nouveau came back.
+    BASE=$((_b0 + _s0 * 5 / 100)); SPAN=$((_s0 * 40 / 100))
+    if ! { nv_fetch "$@" && apt_do "NVIDIA driver" -d install "$@"; }; then
+        bar_end; warn "could not download the NVIDIA driver (see $LOG)"
+        nv_installed || nv_drop_repo
+        BASE=$_b0; SPAN=$_s0; return 1
+    fi
+    BASE=$((_b0 + _s0 * 45 / 100)); SPAN=$((_s0 * 5 / 100))
+    # shellcheck disable=SC2046
+    _old=$(nv_packages)
+    if [ -n "$_old" ]; then
+        # shellcheck disable=SC2086
+        nv_only purge $_old && apt_do "removing the old driver" purge $_old || { bar_end; BASE=$_b0; SPAN=$_s0; return 1; }
+    fi
+    BASE=$((_b0 + _s0 * 50 / 100)); SPAN=$((_s0 * 50 / 100))
+    if nv_only install "$@" && apt_do "NVIDIA driver" install "$@" && nv_check; then
+        bar_end; remember "$@"; rm -f "$NV_LOCAL"/*.deb
+        BASE=$_b0; SPAN=$_s0
+        if ! have xserver-xorg-core || [ "$(pci_devs 0x03 | wc -l)" -lt 2 ]; then :
+        else say "This PC has two graphics chips: start a program on the NVIDIA one with  prime-run <program>"; fi
+        if secure_boot; then
+            say "Secure Boot is on: the driver only loads after you turn Secure Boot off in the firmware"
+            say "settings, or accept its key once: sudo mokutil --import /var/lib/dkms/mok.pub, then restart."
+        fi
+        return 0
+    fi
+    bar_end; warn "the NVIDIA driver did not install (see $LOG): going back to the open driver"
+    BASE=$_b0; SPAN=$_s0
+    nv_remove || warn "could not clean up: sudo zyvon-driver remove nvidia"
+    return 1
+}
+
+# plain <item>: the packages listed for it, without removing anything.
+install_plain() {
+    _pk=$(awk -F'|' -v i="$1" '$2 == i && ($1 == "missing" || $1 == "optional") { print $5 }' "$T/list" | paste -sd' ' -)
+    [ -n "$_pk" ] || return 0
+    _la=$(awk -F'|' -v i="$1" '$2 == i { print $3; exit }' "$T/list")
+    case "$_pk" in *trixie-backports*) backports || return 1 ;; esac
+    case "$_pk" in *-dkms*) ensure_headers || return 1 ;; esac
+    _rec=--no-install-recommends; [ "$1" = printer ] && _rec=""
+    # shellcheck disable=SC2086
+    [ "$1" != nvidia32 ] || nv_fetch $_pk || { bar_end; warn "could not download $_pk (see $LOG)"; return 1; }
+    # shellcheck disable=SC2086
+    apt_do "$_la" install --no-remove $_rec $_pk || { bar_end; warn "could not install $_la: $_pk (see $LOG)"; return 1; }
+    bar_end
+    case "$1" in
+        wifi) systemctl unmask wpa_supplicant.service >/dev/null 2>&1 ;;
+        bluetooth) systemctl enable --now bluetooth.service >/dev/null 2>&1 ;;
+    esac
+    [ "$1" != nvidia32 ] || rm -f "$NV_LOCAL"/*.deb
+    # shellcheck disable=SC2086
+    remember $_pk
+}
+
+# pkx, when it turns on 32-bit programs (Steam): the graphics libraries for
+# them. Quiet when there is nothing to do.
+cmd_32bit() {
+    i386 || return 0
+    detect
+    # shellcheck disable=SC2046
+    set -- $(awk -F'|' '$1 == "missing" && ($2 == "nvidia32" || $2 == "opengl") { print $2 }' "$T/list")
+    [ $# = 0 ] || cmd_install "$@"
+}
+
+cmd_install() {
+    root || exec sudo -- "$0" install $( [ "$PROGRESS" = 0 ] || echo --progress) $( [ "$REPLACE" = 0 ] || echo --replace) "$@"
+    is_live && [ "${ZYVON_DRIVER_INSTALLER:-0}" = 0 ] && die "this is the live USB: the installer (zyvon-install) sets up the drivers"
+    mkdir -p "$STATE"; touch "$LOG"; tmp
+    detect
+    if [ $# = 0 ]; then
+        # shellcheck disable=SC2046
+        set -- $(items missing | sort -u)
+    fi
+    [ $# -gt 0 ] || { say "Nothing to install: every device has its driver."; return 0; }
+    online || { warn "no internet connection"; return 3; }
+    lists_fresh || { BASE=0; SPAN=3; apt_do "package lists" update || warn "the package lists could not be refreshed"; detect; }
+    _n=$#; _j=0; _bad=""; _good=""
+    for _w in "$@"; do
+        BASE=$((3 + _j * 97 / _n)); SPAN=$((97 / _n)); _j=$((_j + 1))
+        case "$_w" in
+            nvidia)
+                case "$(nv_state)" in
+                    running|ready) say "The NVIDIA driver $(nv_version) is already there."; continue ;;
+                esac
+                [ -n "$(nv_cards)" ] || { warn "there is no NVIDIA graphics card in this computer"; _bad="$_bad nvidia"; continue; }
+                if _why=$(nv_user_choice) && [ "$REPLACE" = 0 ]; then
+                    warn "left alone: $_why (--replace changes it anyway)"; _bad="$_bad nvidia"; continue
+                fi
+                if install_nvidia; then _good="$_good nvidia"; else _bad="$_bad nvidia"; fi ;;
+            *)
+                grep -q "^[a-z]*|$_w|" "$T/list" || { warn "nothing called \"$_w\" here (see zyvon-driver check)"; _bad="$_bad $_w"; continue; }
+                if install_plain "$_w"; then _good="$_good $_w"; else _bad="$_bad $_w"; fi ;;
+        esac
+    done
+    BASE=0; SPAN=100; bar 100 "done"; bar_end
+    [ -z "$_good" ] || say "Installed:$_good"
+    case " $_good " in *" nvidia "*|*" firmware "*|*" broadcom "*|*" processor "*) say "Restart the computer to use the new drivers." ;; esac
+    [ -z "$_bad" ] || { warn "not installed:$_bad"; return 1; }
+}
+
+cmd_auto() {
+    detect; show
+    _all=$(items "missing optional" | sort -u)
+    if [ -z "$(items missing)" ] && [ -z "$_all" ]; then
+        say ""; say "Every device has its driver."; return 0
+    fi
+    [ -t 0 ] && [ -t 1 ] || { say ""; say "To install what is missing: sudo zyvon-driver install"; return 0; }
+    say ""
+    printf 'Install? [Enter] = all that is missing, numbers = only those (1 3), n = nothing: '
+    read -r _a || return 0
+    case "$_a" in
+        n*|N*) return 0 ;;
+        ''|y*|Y*) # shellcheck disable=SC2046
+            set -- $(items missing | sort -u) ;;
+        *)
+            set --
+            for _x in $_a; do
+                _x=${_x%,}
+                _w=$(awk -F'|' -v n="$_x" '($1 == "missing" || $1 == "optional") && ++i == n { print $2 }' "$T/list")
+                [ -n "$_w" ] || { warn "there is no number $_x"; return 2; }
+                set -- "$@" "$_w"
+            done ;;
+    esac
+    [ $# -gt 0 ] || return 0
+    cmd_install "$@"
+}
+
+cmd_remove() {
+    [ "${1:-}" = nvidia ] || die "only the NVIDIA driver can be removed here: zyvon-driver remove nvidia"
+    root || exec sudo -- "$0" remove nvidia
+    nv_from_run && die "your NVIDIA driver came from NVIDIA's .run file: remove it with sudo nvidia-uninstall"
+    tmp; mkdir -p "$STATE"; touch "$LOG"
+    [ -n "$(nv_packages)" ] || { say "The NVIDIA driver is not installed."; nv_drop_repo; return 0; }
+    nv_remove || die "could not remove the NVIDIA driver (see $LOG)"
+    bar_end
+    sed -i '/nvidia/d' "$STATE/packages" 2>/dev/null
+    say "The NVIDIA driver is gone. Restart to use the open driver (nouveau)."
+}
+
+# ── Kernels change, added modules must follow ───────────────────────
+# zyvon-update replaces /lib/modules/<kernel> with its module lists, which
+# know nothing of modules built here: without this the NVIDIA driver was no
+# longer found after an update.
+dkms_used() { command -v dkms >/dev/null 2>&1 && ls -d /var/lib/dkms/*/*/ >/dev/null 2>&1; }
+cmd_rebuild() {
+    root || exec sudo -- "$0" rebuild
+    mkdir -p "$STATE"; touch "$LOG"; _rc=0
+    for _k in $(kernels); do
+        [ -d "/lib/modules/$_k/updates" ] || [ -d "/lib/modules/$_k/extra" ] && depmod "$_k" 2>> "$LOG"
+        dkms_used || continue
+        if ! headers_for "$_k"; then
+            [ "$_k" = "$(kernels | tail -1)" ] && { warn "no headers for kernel $_k: its added drivers cannot be built"; _rc=1; }
+            continue
+        fi
+        # The same kernel release built again has other symbol versions.
+        _new=$(cksum < "/lib/modules/$_k/build/Module.symvers" 2>/dev/null)
+        _was=$(cat "$STATE/symvers-$_k" 2>/dev/null)
+        if [ -n "$_was" ] && [ "$_new" != "$_was" ]; then
+            dkms status -k "$_k" 2>/dev/null | sed -n 's#^\([^/]*\)/\([^,]*\),.*: installed.*#\1/\2#p' | while read -r _m; do
+                say "Building $_m again for kernel $_k ..."
+                dkms install --force -k "$_k" "$_m" >> "$LOG" 2>&1 < /dev/null
+            done
+        fi
+        dkms autoinstall -k "$_k" >> "$LOG" 2>&1 < /dev/null || { warn "a driver did not build for kernel $_k (see $LOG)"; _rc=1; }
+        printf '%s\n' "$_new" > "$STATE/symvers-$_k"
+    done
+    # A newer branch chosen by a new release of this tool.
+    if nv_ours && _br=$(nv_branch) && ! grep -q "^Pin: version $_br\*" "$NV_PREF" 2>/dev/null; then nv_repo "$_br"; fi
+    _nk=$(kernels | tail -1)
+    if nv_installed && ! nv_from_run && [ -n "$(nv_cards)" ] && ! has_module nvidia "$_nk" && ! has_module nvidia-current "$_nk"; then
+        warn "the NVIDIA driver has no module for kernel $_nk: this PC starts with the open driver until it does"
+        _rc=1
+    fi
+    return $_rc
+}
+
+# At startup, only where modules are built here (/var/lib/dkms): the NVIDIA
+# driver keeps nouveau off, so when its module is not there for the kernel
+# that started, nothing would drive the screen.
+cmd_boot() {
+    root || die "only at startup"
+    _c=$(nv_cards | head -1); [ -n "$_c" ] || return 0
+    for _i in 1 2 3 4 5 6 7 8; do [ -n "$(bound "$_c")" ] && return 0; sleep 1; done
+    [ -z "$(conf GPU | grep keep)" ] || return 0
+    if ! has_module nvidia && ls "/lib/modules/$K"/updates/dkms/nvidia*.ko* >/dev/null 2>&1; then depmod "$K"; fi
+    if has_module nvidia && modprobe nvidia-drm 2>/dev/null && [ -n "$(bound "$_c")" ]; then
+        say "the NVIDIA module was not on the kernel's list: repaired"; return 0
+    fi
+    say "no NVIDIA module works with kernel $K: using the open driver (nouveau) this time"
+    modprobe nouveau 2>/dev/null
+    cmd_rebuild
+}
+
+# ── From the installer ──────────────────────────────────────────────
+is_live() { grep -qw boot=live /proc/cmdline 2>/dev/null; }
+cmd_later() { root || die "needs root"; mkdir -p "$STATE"; printf '%s\n' "$@" > "$STATE/pending"; }
+cmd_pending() {
+    root || die "needs root"
+    [ -s "$STATE/pending" ] || { rm -f "$STATE/pending"; return 0; }
+    online || return 0
+    # shellcheck disable=SC2046
+    set -- $(cat "$STATE/pending")
+    # Three tries, then the user takes over.
+    _t=$(($(cat "$STATE/tries" 2>/dev/null || echo 0) + 1)); echo "$_t" > "$STATE/tries"
+    if cmd_install "$@"; then
+        rm -f "$STATE/pending" "$STATE/tries"
+        echo "The drivers you chose while installing are ready: restart the computer to use them." | wall 2>/dev/null
+    elif [ "$_t" -ge 3 ]; then
+        rm -f "$STATE/pending" "$STATE/tries"
+        echo "Some drivers could not be installed. See: sudo zyvon-driver" | wall 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+cmd_list() { detect; awk -F'|' '{ printf "%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $6 }' "$T/list"; }
+
+usage() {
+    cat << 'X'
+zyvon-driver: check this computer's hardware and install the drivers it is missing
+
+  zyvon-driver                   show what is there and what is missing, then ask
+  zyvon-driver check             only look
+  sudo zyvon-driver install      install everything that is missing
+  sudo zyvon-driver install nvidia video    … or only these
+  sudo zyvon-driver remove nvidia           back to the open graphics driver
+  sudo zyvon-driver rebuild      build added drivers again for every kernel
+
+Drivers you set yourself are left alone. /etc/zyvon/driver.conf:
+  GPU=keep        never touch the graphics driver (GPU=open: no NVIDIA driver)
+  SKIP="printer"  never install these
+What it did: /var/log/zyvon-driver.log
+X
+}
+
+CMD=${1:-}; [ $# = 0 ] || shift
+_args=""
+for _a in "$@"; do
+    case "$_a" in
+        --progress) PROGRESS=1 ;;
+        --replace) REPLACE=1 ;;
+        -y|--yes) ;;      # install never asks; accepted for scripts
+        -h|--help) usage; exit 0 ;;
+        -*) warn "unknown option $_a (zyvon-driver --help)"; exit 2 ;;
+        *[!a-z0-9-]*) warn "bad name: $_a"; exit 2 ;;
+        *) _args="$_args $_a" ;;
+    esac
+done
+# shellcheck disable=SC2086
+set -- $_args
+case "$CMD" in
+    '')            cmd_auto ;;
+    -y|--yes)      cmd_install ;;
+    check|status)  detect; show; [ -z "$(items missing)" ] || { say ""; say "To install what is missing: sudo zyvon-driver install"; } ;;
+    install)       cmd_install "$@" ;;
+    remove)        cmd_remove "$@" ;;
+    rebuild)       cmd_rebuild ;;
+    list)          cmd_list ;;
+    later)         cmd_later "$@" ;;
+    pending)       cmd_pending ;;
+    32bit)         cmd_32bit ;;
+    boot)          cmd_boot ;;
+    -h|--help|help) usage ;;
+    -V|--version)  say "zyvon-driver $VERSION" ;;
+    *) warn "unknown command: $CMD (zyvon-driver --help)"; exit 2 ;;
+esac

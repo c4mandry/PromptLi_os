@@ -1,0 +1,305 @@
+#!/bin/sh
+# zyvon-wifi — join a Wi-Fi network: pick it from a list, type its password.
+#
+#   zyvon-wifi                    the networks nearby; choose one
+#   zyvon-wifi list               only show them
+#   zyvon-wifi join NAME          join NAME (asks for the password)
+#   zyvon-wifi forget NAME        never join NAME again
+#   zyvon-wifi off | on           stop using Wi-Fi, use it again
+#   zyvon-wifi status             what it is connected to
+#
+# For the installer: list --plain (signal, security, name; tab separated),
+# join NAME --stdin (the password from standard input), and
+# copy ROOT (take the networks along to the system in ROOT).
+#
+# wpa_supplicant joins the networks and systemd-networkd gets the address:
+# both are on every zyvon system that has Wi-Fi tools. Where NetworkManager
+# runs, it is asked instead (nmcli), so the two never fight over the card.
+#
+# POSIX sh. Passwords: only in /etc/wpa_supplicant (root, 0600), never on a
+# command line, never printed.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+NET=/etc/systemd/network/20-zyvon-wifi.network
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'zyvon-wifi: %s\n' "$*" >&2; }
+die()  { warn "$*"; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || exec sudo -- "$0" "$@"; }
+
+usage() {
+    cat << 'X'
+zyvon-wifi: join a Wi-Fi network
+
+  zyvon-wifi                 show the networks nearby and choose one
+  zyvon-wifi list            only show them
+  zyvon-wifi join NAME       join NAME (asks for its password)
+  zyvon-wifi forget NAME     never join NAME again
+  zyvon-wifi off | on        stop using Wi-Fi, use it again
+  zyvon-wifi status          what it is connected to
+
+A network is remembered and joined again at every start.
+X
+}
+
+# ── The card ────────────────────────────────────────────────────────
+card() {
+    for _i in /sys/class/net/*; do
+        [ -e "$_i/phy80211" ] || continue
+        # An access point or monitor interface is not ours to use.
+        case "$(iw dev "$(basename "$_i")" info 2>/dev/null | sed -n 's/^[[:space:]]*type //p')" in managed|'') basename "$_i"; return 0 ;; esac
+    done
+    return 1
+}
+nm() { command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; }
+conf_of() { printf '/etc/wpa_supplicant/wpa_supplicant-%s.conf' "$1"; }
+wake() {
+    # Airplane mode by key or by software: only the software one can go here.
+    for _r in /sys/class/rfkill/rfkill*; do
+        [ "$(cat "$_r/type" 2>/dev/null)" = wlan ] || continue
+        [ "$(cat "$_r/hard" 2>/dev/null)" = 1 ] && die "Wi-Fi is switched off by a switch or key on this computer"
+        echo 0 > "$_r/soft" 2>/dev/null
+    done
+    ip link set "$IF" up 2>/dev/null || die "the Wi-Fi card $IF does not start (sudo dmesg | tail)"
+}
+state() { wpa_cli -i "$IF" status 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
+
+# iw and wpa_cli write every byte of a name that is not plain ASCII as \xNN
+# ("Kodu v\xc3\xb5rk"): back to the name itself.
+real_names() {
+    LC_ALL=C awk '
+        BEGIN { for (i = 0; i < 256; i++) h[sprintf("%02x", i)] = i }
+        { o = ""; r = $0
+          while (match(r, /\\x[0-9a-fA-F][0-9a-fA-F]/)) {
+              o = o substr(r, 1, RSTART - 1) sprintf("%c", h[tolower(substr(r, RSTART + 2, 2))]); r = substr(r, RSTART + 4) }
+          print o r }'
+}
+
+# ── Networks nearby ─────────────────────────────────────────────────
+# signal (0-100) <tab> open|wpa|enterprise <tab> name, strongest first, each
+# name once.
+scan() {
+    if nm; then
+        nmcli -t -f SIGNAL,SECURITY,SSID device wifi list --rescan yes 2>/dev/null | awk -F: '
+            { n = $0; sub(/^[^:]*:[^:]*:/, "", n); gsub(/\\:/, ":", n); if (n == "" || (n in s)) next; s[n] = 1
+              printf "%d\t%s\t%s\n", $1, ($2 == "" || $2 == "--") ? "open" : ($2 ~ /802\.1X/) ? "enterprise" : "wpa", n }'
+        return
+    fi
+    wake
+    for _t in 1 2 3 4 5 6; do      # a card that is busy joining says "resource busy"
+        _o=$(iw dev "$IF" scan 2>/dev/null) && break
+        sleep 2
+    done
+    printf '%s\n' "$_o" | awk '
+        function out() {
+            if (name == "" || name ~ /^(\\x00)+$/) return
+            q = 2 * (sig + 100); if (q > 100) q = 100; if (q < 0) q = 0
+            if (!(name in best) || q > best[name]) { best[name] = q; sec[name] = ent ? "enterprise" : (key ? "wpa" : "open") }
+        }
+        /^BSS / { out(); name = ""; sig = -100; key = 0; ent = 0 }
+        /^\tsignal: / { sig = $2 }
+        /^\tSSID: / { name = substr($0, 8) }
+        /^\tcapability: .*Privacy/ { key = 1 }
+        /^\t(RSN|WPA):/ { key = 1 }
+        /Authentication suites: / { if ($0 ~ /802\.1X/ && $0 !~ /PSK|SAE/) ent = 1 }
+        END { out(); for (n in best) printf "%d\t%s\t%s\n", best[n], sec[n], n }' | real_names | sort -t"$(printf '\t')" -k1,1nr
+}
+show() {
+    _n=0
+    while IFS="$(printf '\t')" read -r _s _k _name; do
+        _n=$((_n + 1))
+        if [ "$_s" -ge 75 ]; then _b='####'; elif [ "$_s" -ge 50 ]; then _b='###.'; elif [ "$_s" -ge 25 ]; then _b='##..'; else _b='#...'; fi
+        case "$_k" in open) _k="(no password)" ;; enterprise) _k="(company login: not possible here)" ;; *) _k="" ;; esac
+        printf '  %2d  %s  %s %s\n' "$_n" "$_b" "$_name" "$_k"
+    done
+}
+
+# ── Joining ─────────────────────────────────────────────────────────
+hex() { printf '%s' "$1" | od -An -v -t x1 | tr -d ' \n'; }
+# The network's block in wpa_supplicant's file, without the one it replaces.
+# The name goes in as hex: any character is allowed in a Wi-Fi name.
+write_conf() {   # <name> <password; empty = open network>
+    _c=$(conf_of "$IF"); _h=$(hex "$1")
+    # The network picked last is preferred where several known ones are near.
+    _pr=$(sed -n 's/^[[:space:]]*priority=\([0-9]*\)$/\1/p' "$_c" 2>/dev/null | sort -n | tail -1)
+    # (Readable by root only from the first byte. In a subshell: the network
+    # file must stay readable for systemd-networkd, which is not root.)
+    (
+        umask 077
+        exec > "$_c.new"
+        if [ -s "$_c" ]; then drop_block "$_h" < "$_c"
+        else
+            say "# Wi-Fi networks of this computer (zyvon-wifi)"
+            say "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev"
+            say "update_config=0"
+        fi
+        say "network={"
+        say "	ssid=$_h"
+        say "	priority=$((${_pr:-0} + 1))"
+        if [ -z "$2" ]; then say "	key_mgmt=NONE"
+        else
+            # WPA2 and WPA3, whichever the access point has.
+            say "	key_mgmt=WPA-PSK WPA-PSK-SHA256 SAE"
+            say "	ieee80211w=1"
+            if [ ${#2} = 64 ] && ! printf '%s' "$2" | grep -q '[^0-9a-fA-F]'; then say "	psk=$2"
+            else printf '\tpsk="%s"\n' "$2"; fi
+        fi
+        say "}"
+    ) && mv -f "$_c.new" "$_c"
+}
+# stdin without the network block of this name (hex)
+drop_block() {
+    awk -v h="$1" '
+        /^network=\{/ { b = $0; inb = 1; hit = 0; next }
+        inb { b = b "\n" $0; if ($0 ~ "^[ \t]*ssid=" h "$") hit = 1; if ($0 ~ /^}/) { inb = 0; if (!hit) print b }; next }
+        { print }'
+}
+write_network() {
+    cat > "$NET" << 'X'
+# Wi-Fi (zyvon-wifi). A cable is used first when both are connected.
+[Match]
+Type=wlan
+WLANInterfaceType=station
+
+[Network]
+DHCP=yes
+IgnoreCarrierLoss=3s
+
+[DHCPv4]
+RouteMetric=600
+
+[IPv6AcceptRA]
+RouteMetric=600
+X
+    chmod 644 "$NET"
+}
+address() { ip -4 -o addr show dev "$IF" scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }'; }
+
+join() {   # <name> <password>
+    if [ -n "$2" ] && { [ ${#2} -lt 8 ] || [ ${#2} -gt 64 ]; }; then
+        warn "a Wi-Fi password has 8 to 63 characters"; return 1
+    fi
+    if nm; then
+        # (--ask reads the password from standard input, not the command line)
+        if [ -n "$2" ]; then printf '%s\n' "$2" | nmcli --ask device wifi connect "$1" >/dev/null 2>&1
+        else nmcli device wifi connect "$1" >/dev/null 2>&1; fi && { say "Connected to $1."; return 0; }
+        warn "could not join $1 (wrong password?)"; return 1
+    fi
+    command -v wpa_supplicant >/dev/null 2>&1 || die "wpa_supplicant is missing: sudo pkx -i wpasupplicant iw (with a cable)"
+    wake
+    _c=$(conf_of "$IF"); [ ! -e "$_c" ] || cp -p "$_c" "$_c.before"
+    write_conf "$1" "$2"; write_network
+    networkctl reload 2>/dev/null
+    _since=$(date '+%F %T')
+    systemctl enable --quiet "wpa_supplicant@$IF.service" 2>/dev/null
+    systemctl restart "wpa_supplicant@$IF.service" || { warn "wpa_supplicant did not start"; back_out; return 1; }
+    _w=0; _st=""
+    while [ "$_w" -lt 40 ]; do      # 20 seconds to join
+        _st=$(state wpa_state)
+        [ "$_st" = COMPLETED ] && [ "$(state ssid | real_names)" = "$1" ] && break
+        _st=""      # (not yet, or still the network from before)
+        journalctl -q -u "wpa_supplicant@$IF" --since "$_since" 2>/dev/null | grep -qE 'WRONG_KEY|pre-shared key may be incorrect|SAE.*(mismatch|failed)' && { _st=KEY; break; }
+        sleep 0.5; _w=$((_w + 1))
+    done
+    case "$_st" in
+        COMPLETED) ;;
+        KEY) warn "wrong password for $1"; back_out; return 2 ;;
+        *) warn "could not join $1 (too far away?)"; back_out; return 1 ;;
+    esac
+    rm -f "$_c.before"
+    networkctl reconfigure "$IF" 2>/dev/null
+    _w=0
+    while [ "$_w" -lt 40 ]; do [ -n "$(address)" ] && break; sleep 0.5; _w=$((_w + 1)); done
+    if [ -n "$(address)" ]; then say "Connected to $1 ($(address)). It is joined again at every start."
+    else say "Joined $1, but it gave this computer no address."; return 1; fi
+}
+back_out() {   # a failed try leaves the networks that worked before
+    _c=$(conf_of "$IF")
+    if [ -e "$_c.before" ]; then mv -f "$_c.before" "$_c"; systemctl restart "wpa_supplicant@$IF.service" 2>/dev/null
+    else rm -f "$_c"; systemctl disable --quiet --now "wpa_supplicant@$IF.service" 2>/dev/null; fi
+}
+
+ask_password() {   # <name>: prints it
+    printf 'Password for %s: ' "$1" >&2
+    _tty=$(stty -g 2>/dev/null); stty -echo 2>/dev/null
+    IFS= read -r _pw; stty "$_tty" 2>/dev/null; printf '\n' >&2
+    printf '%s' "$_pw"
+}
+
+cmd_choose() {
+    say "Looking for Wi-Fi networks ..."
+    _f=$(mktemp) || exit 1; trap 'rm -f "$_f"' EXIT
+    scan > "$_f"
+    [ -s "$_f" ] || die "no Wi-Fi network found"
+    show < "$_f"
+    [ -t 0 ] || exit 0
+    printf 'Join which one? (number, Enter = none): '
+    read -r _a || exit 0
+    [ -n "$_a" ] || exit 0
+    _l=$(sed -n "$(printf '%s' "$_a" | tr -cd 0-9)p" "$_f" 2>/dev/null)
+    [ -n "$_l" ] || die "there is no number $_a"
+    _k=$(printf '%s' "$_l" | cut -f2); _name=$(printf '%s' "$_l" | cut -f3-)
+    [ "$_k" != enterprise ] || die "$_name asks for a company login: use NetworkManager for that (sudo pkx -i network-manager)"
+    _p=""; [ "$_k" = open ] || _p=$(ask_password "$_name")
+    join "$_name" "$_p"
+}
+
+# ── Commands ────────────────────────────────────────────────────────
+CMD=${1:-}
+case "$CMD" in
+    -h|--help|help) usage; exit 0 ;;
+    copy)
+        # The networks joined on the live system, for the installed one.
+        [ "$(id -u)" = 0 ] && [ -d "${2:-}/etc" ] || die "usage: zyvon-wifi copy ROOT"
+        for _c in /etc/wpa_supplicant/wpa_supplicant-*.conf; do
+            [ -s "$_c" ] || continue
+            _if=$(basename "$_c" .conf); _if=${_if#wpa_supplicant-}
+            install -D -m 600 "$_c" "$2$_c"
+            mkdir -p "$2/etc/systemd/system/multi-user.target.wants"
+            ln -sf "/usr/lib/systemd/system/wpa_supplicant@.service" "$2/etc/systemd/system/multi-user.target.wants/wpa_supplicant@$_if.service"
+            install -D -m 644 "$NET" "$2$NET"
+        done
+        exit 0 ;;
+esac
+IF=$(card) || { [ "$CMD" = status ] && { say "No Wi-Fi card."; exit 1; }; die "this computer has no Wi-Fi card, or it has no driver (zyvon-driver)"; }
+command -v iw >/dev/null 2>&1 || nm || die "iw is missing: sudo pkx -i wpasupplicant iw (with a cable)"
+case "$CMD" in
+    '') need_root; cmd_choose ;;
+    list)
+        need_root "$@"
+        if [ "${2:-}" = --plain ]; then scan; else scan | show; fi ;;
+    join|connect)
+        [ -n "${2:-}" ] || die "which network? zyvon-wifi join NAME"
+        need_root "$@"
+        if [ "${3:-}" = --stdin ]; then IFS= read -r _p || :; join "$2" "${_p:-}"; exit; fi
+        _k=$(scan | awk -F'\t' -v n="$2" '$3 == n { print $2; exit }')
+        [ "$_k" != enterprise ] || die "$2 asks for a company login: use NetworkManager for that (sudo pkx -i network-manager)"
+        _p=""; [ "$_k" = open ] || _p=$(ask_password "$2")
+        join "$2" "$_p" ;;
+    forget)
+        [ -n "${2:-}" ] || die "which network? zyvon-wifi forget NAME"
+        need_root "$@"
+        if nm; then nmcli connection delete id "$2" >/dev/null 2>&1 || die "$2 was not saved"; say "Forgot $2."; exit 0; fi
+        _c=$(conf_of "$IF"); _h=$(hex "$2")
+        grep -qsE "^[[:space:]]*ssid=$_h\$" "$_c" || die "$2 was not saved"
+        ( umask 077; drop_block "$_h" < "$_c" > "$_c.new" ) && mv -f "$_c.new" "$_c"
+        if grep -q '^network=' "$_c"; then systemctl restart "wpa_supplicant@$IF.service"
+        else rm -f "$_c"; systemctl disable --quiet --now "wpa_supplicant@$IF.service" 2>/dev/null; fi
+        say "Forgot $2." ;;
+    off)
+        need_root "$@"
+        if nm; then nmcli radio wifi off; else systemctl disable --quiet --now "wpa_supplicant@$IF.service" 2>/dev/null; ip link set "$IF" down; fi
+        say "Wi-Fi is off." ;;
+    on)
+        need_root "$@"
+        if nm; then nmcli radio wifi on; say "Wi-Fi is on."; exit 0; fi
+        [ -s "$(conf_of "$IF")" ] || die "no network saved yet: zyvon-wifi"
+        wake; systemctl enable --quiet --now "wpa_supplicant@$IF.service" && say "Wi-Fi is on." ;;
+    status)
+        if nm; then nmcli -t -f NAME,DEVICE connection show --active | sed -n "s/:$IF\$//p" | sed 's/^/Connected to /'; exit 0; fi
+        _s=$(iw dev "$IF" link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p' | real_names)
+        if [ -n "$_s" ]; then say "Connected to $_s ($(address))."
+        else say "Not connected ($IF)."; exit 1; fi ;;
+    *) warn "unknown command: $CMD (zyvon-wifi --help)"; exit 2 ;;
+esac

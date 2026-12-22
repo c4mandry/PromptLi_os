@@ -2,13 +2,14 @@
 //!
 //! Modeled on archinstall: a single scrolling menu of steps you jump between
 //! before hitting "Install". Every step has a sane default, so a fresh disk
-//! installs end-to-end with basically Enter, Enter, Enter. The installer works
-//! fully OFFLINE — the only network step (website enrollment) is best-effort
-//! and non-fatal.
+//! installs end-to-end with basically Enter, Enter, Enter. Everything works
+//! without internet; with it, the drivers this computer needs are downloaded
+//! too (otherwise at the first start of the new system).
 
 use crate::common::Disk;
 use crate::config::{summary_rows, Config};
 use crate::disk::PartitionScheme;
+use crate::drivers::{Event as Job, Found, Jobs, Network, Source};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
@@ -58,6 +59,8 @@ enum Screen {
     Keymap,
     Timezone,
     Ssh,
+    Internet,
+    WifiPassword,
     Review,
     Done,
 }
@@ -81,7 +84,7 @@ static MENU: &[MenuItem] = &[
     MenuItem { label: "Disk", desc: "Pick the disk to install to. Its full contents will be erased.", target: Screen::Disk, action: MenuAction::Open },
     MenuItem { label: "Partitioning", desc: "UEFI/GPT (modern machines) or BIOS/MBR (legacy).", target: Screen::Layout, action: MenuAction::Open },
     MenuItem { label: "Swap", desc: "Optional auto-sized swap partition, sized from the disk.", target: Screen::Swap, action: MenuAction::Open },
-    MenuItem { label: "Drivers", desc: "Hardware driver groups: wifi, bluetooth, audio. Deselected groups are removed at install time (offline).", target: Screen::Drivers, action: MenuAction::Open },
+    MenuItem { label: "Drivers", desc: "What this computer needs: graphics, Wi-Fi, Bluetooth, sound.", target: Screen::Drivers, action: MenuAction::Open },
     MenuItem { label: "Hostname", desc: "The machine's network name.", target: Screen::Hostname, action: MenuAction::Open },
     MenuItem { label: "Username", desc: "Primary user account (gets sudo).", target: Screen::Username, action: MenuAction::Open },
     MenuItem { label: "Password", desc: "Password for the primary user. With SSH on (Server edition) it must be your own: not zyvon, not the user name.", target: Screen::Password, action: MenuAction::Open },
@@ -89,6 +92,7 @@ static MENU: &[MenuItem] = &[
     MenuItem { label: "Keyboard", desc: "Console keymap (et, us, fi, de, …) — pick from the list or type your own.", target: Screen::Keymap, action: MenuAction::Open },
     MenuItem { label: "Timezone", desc: "System timezone — pick from common zones or type one.", target: Screen::Timezone, action: MenuAction::Open },
     MenuItem { label: "SSH", desc: "Log in to this machine over the network. Off by default, except on the Server edition.", target: Screen::Ssh, action: MenuAction::Open },
+    MenuItem { label: "Internet", desc: "To download drivers now: a cable works by itself, Wi-Fi is set up here.", target: Screen::Internet, action: MenuAction::Open },
     MenuItem { label: "Review & install", desc: "Show the final configuration before anything is written.", target: Screen::Review, action: MenuAction::Open },
     MenuItem { label: "Install now", desc: "Start installing with the current settings. The target disk is erased!", target: Screen::Review, action: MenuAction::Install },
 ];
@@ -143,6 +147,63 @@ struct EditState {
     refused: bool,
 }
 
+/// What the jobs beside the screen found so far.
+#[derive(Default)]
+struct Live {
+    /// None: still looking at the hardware.
+    found: Option<Found>,
+    /// None: not known yet.
+    online: Option<bool>,
+    has_wifi: bool,
+    networks: Vec<Network>,
+    net_sel: usize,
+    /// "Looking for networks …", "Joining Home …": no input meanwhile.
+    busy: Option<String>,
+    /// The last answer from Wi-Fi, and whether it is bad news.
+    said: Option<(String, bool)>,
+    /// The network whose password is being typed.
+    joining: String,
+}
+
+impl Live {
+    fn take(&mut self, job: Job, cfg: &mut Config) {
+        match job {
+            Job::Hardware(found) => {
+                if cfg.drivers_all {
+                    cfg.drivers = found.all();
+                } else if cfg.drivers_auto {
+                    cfg.drivers = found.defaults();
+                }
+                self.found = Some(found);
+            }
+            Job::Online(yes) => self.online = Some(yes),
+            Job::Networks(n) => {
+                self.busy = None;
+                if n.is_empty() {
+                    self.said = Some(("no Wi-Fi network found".to_string(), true));
+                }
+                self.networks = n;
+                self.net_sel = 0;
+            }
+            Job::Joined(r) => {
+                self.busy = None;
+                self.said = Some(match r {
+                    Ok(t) => (t, false),
+                    Err(t) => (t, true),
+                });
+            }
+        }
+    }
+
+    fn look_for_networks(&mut self, jobs: &mut Jobs) {
+        if self.has_wifi && self.busy.is_none() {
+            self.busy = Some("Looking for Wi-Fi networks …".to_string());
+            self.said = None;
+            jobs.scan();
+        }
+    }
+}
+
 pub fn run(disks: Vec<Disk>, cfg: Config) -> io::Result<Option<Config>> {
     let mut terminal = init_terminal()?;
     let result = run_loop(&mut terminal, disks, cfg);
@@ -183,12 +244,33 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
     let mut ed = EditState::default();
     let mut progress_lines: Vec<String> = Vec::new();
     let mut frames: u64 = 0;
+    // The hardware and the internet connection are looked at beside the
+    // screen; the connection again and again (a cable may be plugged in).
+    let mut live = Live { has_wifi: crate::drivers::has_wifi(), ..Live::default() };
+    let mut jobs = Jobs::default();
+    jobs.look_at_hardware();
+    jobs.check_online();
+    let mut asked_online = std::time::Instant::now();
     tui_debug("run_loop started");
 
     loop {
+        for job in jobs.finished() {
+            let joined = matches!(job, Job::Joined(Ok(_)));
+            live.take(job, &mut cfg);
+            if joined {
+                jobs.check_online();
+                asked_online = std::time::Instant::now();
+            }
+        }
+        if screen != Screen::Done && asked_online.elapsed().as_secs() >= 10 {
+            jobs.check_online();
+            asked_online = std::time::Instant::now();
+        }
         terminal.draw(|f| match screen {
             Screen::Done => draw_done(f, &progress_lines),
-            _ => draw_menu(f, screen, &menu_state, &cfg, &disks, &input, &ed, disk_sel, picker_sel, driver_sel),
+            _ => draw_menu(
+                f, screen, &menu_state, &cfg, &disks, &input, &ed, disk_sel, picker_sel, driver_sel, &live,
+            ),
         })?;
         frames += 1;
 
@@ -221,7 +303,20 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
                 Edit::Cancel => {
                     input = Input::None;
                     ed = EditState::default();
-                    screen = Screen::Menu;
+                    screen = if screen == Screen::WifiPassword { Screen::Internet } else { Screen::Menu };
+                }
+                Edit::Commit if screen == Screen::WifiPassword => {
+                    let password = std::mem::take(buf);
+                    if (8..=64).contains(&password.len()) {
+                        input = Input::None;
+                        ed = EditState::default();
+                        live.busy = Some(format!("Joining {} …", live.joining));
+                        live.said = None;
+                        jobs.join(live.joining.clone(), password);
+                        screen = Screen::Internet;
+                    } else {
+                        ed.refused = true;
+                    }
                 }
                 Edit::Commit => {
                     if commit_text(screen, buf, &mut cfg, &mut ed) {
@@ -267,6 +362,9 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
                         screen = item.target;
                         input = editor_for(screen, &cfg);
                         picker_sel = picker_start(screen, &cfg);
+                        if screen == Screen::Internet && live.networks.is_empty() {
+                            live.look_for_networks(&mut jobs);
+                        }
                     }
                 }
                 _ => {}
@@ -331,27 +429,64 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
                 _ => {}
             },
             Screen::Drivers => {
+                let choices = live.found.as_ref().map(|f| f.choices.as_slice()).unwrap_or(&[]);
+                let mut set = |on: Option<bool>| {
+                    if let Some(c) = choices.get(driver_sel) {
+                        let has = cfg.drivers.contains(&c.key);
+                        cfg.drivers.retain(|d| *d != c.key);
+                        if on.unwrap_or(!has) {
+                            cfg.drivers.push(c.key.clone());
+                        }
+                        cfg.drivers_auto = false;
+                        cfg.drivers_all = false;
+                    }
+                };
                 match key.code {
                     KeyCode::Char('q') => return Ok(None),
-                    KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
                     KeyCode::Up | KeyCode::Char('k') => driver_sel = driver_sel.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if driver_sel + 1 < DRIVER_OPTIONS.len() {
-                            driver_sel += 1;
-                        }
+                        driver_sel = (driver_sel + 1).min(choices.len().saturating_sub(1));
                     }
-                    KeyCode::Char('y') | KeyCode::Char('n') | KeyCode::Enter => {
-                        let name = DRIVER_OPTIONS[driver_sel];
-                        let has = cfg.drivers.iter().any(|d| d == name);
-                        if has {
-                            cfg.drivers.retain(|d| d != name);
-                        } else {
-                            cfg.drivers.push(name.to_string());
-                        }
+                    KeyCode::Char(' ') => set(None),
+                    KeyCode::Char('y') => set(Some(true)),
+                    KeyCode::Char('n') => set(Some(false)),
+                    KeyCode::Char('w') => {
+                        screen = Screen::Internet;
+                        live.look_for_networks(&mut jobs);
                     }
                     _ => {}
                 }
             }
+            Screen::Internet => match key.code {
+                KeyCode::Char('q') => return Ok(None),
+                KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
+                _ if live.busy.is_some() => {}
+                KeyCode::Up | KeyCode::Char('k') => live.net_sel = live.net_sel.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    live.net_sel = (live.net_sel + 1).min(live.networks.len().saturating_sub(1));
+                }
+                KeyCode::Char('r') => live.look_for_networks(&mut jobs),
+                KeyCode::Enter => match live.networks.get(live.net_sel).cloned() {
+                    None => screen = Screen::Menu,
+                    Some(n) if n.security == "enterprise" => {
+                        live.said = Some((format!("{} asks for a company login: not possible here", n.name), true));
+                    }
+                    Some(n) if n.security == "open" => {
+                        live.busy = Some(format!("Joining {} …", n.name));
+                        live.said = None;
+                        jobs.join(n.name, String::new());
+                    }
+                    Some(n) => {
+                        live.joining = n.name;
+                        input = Input::Text(String::new());
+                        screen = Screen::WifiPassword;
+                    }
+                },
+                _ => {}
+            },
+            // (Always in its editor.)
+            Screen::WifiPassword => screen = Screen::Internet,
             Screen::Hostname
             | Screen::Username
             | Screen::Password
@@ -541,6 +676,7 @@ fn field_hint(screen: Screen, ed: &EditState) -> Option<(&'static str, bool)> {
         Screen::Hostname => Some(("letters, digits and -, at most 63 characters", ed.refused)),
         Screen::Keymap => Some(("a keymap name such as us, de, fi or et", ed.refused)),
         Screen::Timezone => Some(("a time zone such as Europe/Tallinn or UTC", ed.refused)),
+        Screen::WifiPassword => Some(("8 to 63 characters, as on the router", ed.refused)),
         Screen::Password | Screen::RootPassword if ed.mismatch => {
             Some(("the two entries did not match: type the password again", true))
         }
@@ -591,8 +727,15 @@ fn start_install(terminal: &mut Term, cfg: &mut Config, lines: &mut Vec<String>)
         ssh: cfg.ssh,
     };
     let _ = terminal.draw(|f| draw_progress(f, lines));
+    let mut updating = false;
     let result = crate::install::run_install(&opts, |step| {
-        lines.push(step.to_string());
+        // "\r…": how far the step before is, on one line that changes.
+        let update = step.strip_prefix('\r');
+        if update.is_some() && updating {
+            lines.pop();
+        }
+        lines.push(update.map(|u| format!("  {u}")).unwrap_or_else(|| step.to_string()));
+        updating = update.is_some();
         let _ = terminal.draw(|f| draw_progress(f, lines));
     });
     match result {
@@ -647,6 +790,7 @@ fn draw_menu(
     disk_sel: usize,
     picker_sel: usize,
     driver_sel: usize,
+    live: &Live,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -660,7 +804,7 @@ fn draw_menu(
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::raw("   "),
-        Span::styled("offline · guided · archinstall-style", Style::default().fg(Color::Gray)),
+        Span::styled("guided · works without internet too", Style::default().fg(Color::Gray)),
     ]));
     f.render_widget(title, chunks[0]);
 
@@ -670,7 +814,11 @@ fn draw_menu(
         Screen::Layout => draw_layout(f, chunks[1], cfg),
         Screen::Swap => draw_swap(f, chunks[1], cfg),
         Screen::Ssh => draw_ssh(f, chunks[1], cfg),
-        Screen::Drivers => draw_drivers(f, chunks[1], cfg, driver_sel),
+        Screen::Drivers => draw_drivers(f, chunks[1], cfg, live, driver_sel),
+        Screen::Internet => draw_internet(f, chunks[1], live),
+        Screen::WifiPassword => {
+            draw_text_prompt(f, chunks[1], screen, &format!("Password for {}", live.joining), cfg, input, ed)
+        }
         Screen::Hostname => draw_text_prompt(f, chunks[1], screen, "Hostname", cfg, input, ed),
         Screen::Username => draw_text_prompt(f, chunks[1], screen, "Username", cfg, input, ed),
         Screen::Password => draw_text_prompt(f, chunks[1], screen, "Password", cfg, input, ed),
@@ -711,7 +859,7 @@ fn draw_menu(
                 )
             }
         }
-        Screen::Review => draw_review(f, chunks[1], cfg),
+        Screen::Review => draw_review(f, chunks[1], cfg, live),
         _ => {}
     }
 
@@ -736,10 +884,14 @@ fn footer_hint(screen: Screen) -> Line<'static> {
             key("y/n"), Span::raw(" on/off   "), key("Enter"), Span::raw(" confirm"),
         ]),
         Screen::Drivers => Line::from(vec![
-            key("↑/↓"), Span::raw(" select   "), key("y/n"), Span::raw(" toggle   "),
-            key("Enter"), Span::raw(" confirm"),
+            key("↑/↓"), Span::raw(" select   "), key("Space"), Span::raw(" on/off   "),
+            key("w"), Span::raw(" Wi-Fi   "), key("Enter"), Span::raw(" confirm"),
         ]),
-        Screen::Hostname | Screen::Username | Screen::Password | Screen::RootPassword => {
+        Screen::Internet => Line::from(vec![
+            key("↑/↓"), Span::raw(" select   "), key("Enter"), Span::raw(" join   "),
+            key("r"), Span::raw(" look again   "), key("Esc"), Span::raw(" back"),
+        ]),
+        Screen::Hostname | Screen::Username | Screen::Password | Screen::RootPassword | Screen::WifiPassword => {
             Line::from(vec![
                 Span::raw("start typing   "),
                 key("Enter"),
@@ -932,10 +1084,8 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
 }
 
 fn draw_layout(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
-    let (efi, bios) = match cfg.layout {
-        PartitionScheme::Efi => ("●", " "),
-        PartitionScheme::Bios => (" ", "●"),
-    };
+    let efi = cfg.layout == PartitionScheme::Efi;
+    let (efi, bios) = (mark(efi), mark(!efi));
     let text = vec![
         Line::from(format!(" {efi} UEFI  (GPT — ESP + root)")),
         Line::from(format!(" {bios} BIOS  (MBR — single root)")),
@@ -946,7 +1096,7 @@ fn draw_layout(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
 }
 
 fn draw_swap(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
-    let mark = if cfg.swap { "●" } else { "○" };
+    let mark = mark(cfg.swap);
     let text = vec![
         Line::from(format!(" {mark} Create a swap partition (auto-sized)")),
         Line::from(""),
@@ -957,7 +1107,7 @@ fn draw_swap(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
 }
 
 fn draw_ssh(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
-    let mark = if cfg.ssh { "●" } else { "○" };
+    let mark = mark(cfg.ssh);
     let mut text = vec![
         Line::from(format!(" {mark} SSH on: log in over the network (ssh {}@{})", cfg.username, cfg.hostname)),
         Line::from(""),
@@ -978,28 +1128,122 @@ fn draw_ssh(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
     );
 }
 
-/// Driver groups selectable at install time (all shipped in the base image;
-/// deselected groups are purged offline in the chroot).
-const DRIVER_OPTIONS: &[&str] = &["wifi", "bluetooth", "audio"];
+/// On or off. Not ● and ○: the console has 256 or 512 glyphs, and both came
+/// out as the same small dot there.
+fn mark(on: bool) -> &'static str {
+    if on { "[x]" } else { "[ ]" }
+}
 
-fn draw_drivers(f: &mut ratatui::Frame, area: Rect, cfg: &Config, sel: usize) {
+/// `s` in exactly `width` columns ("…" when it was longer).
+fn fit(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        format!("{s:<width$}")
+    } else {
+        s.chars().take(width.saturating_sub(1)).chain(['…']).collect()
+    }
+}
+
+/// The connection in one line, and whether it is there.
+fn internet_line(live: &Live) -> (String, Color) {
+    match live.online {
+        Some(true) => ("Internet: connected".to_string(), Color::Green),
+        Some(false) if live.has_wifi => ("Internet: none yet. Plug in a cable, or press w for Wi-Fi".to_string(), AMBER),
+        Some(false) => ("Internet: none yet. Plug in a cable".to_string(), AMBER),
+        None => ("Internet: checking …".to_string(), Color::Gray),
+    }
+}
+
+fn draw_drivers(f: &mut ratatui::Frame, area: Rect, cfg: &Config, live: &Live, sel: usize) {
+    let gray = Style::default().fg(Color::Gray);
     let mut lines: Vec<Line> = Vec::new();
-    for (i, name) in DRIVER_OPTIONS.iter().enumerate() {
-        let has = cfg.drivers.iter().any(|d| d == name);
-        let mark = if has { "●" } else { "○" };
-        let cursor = if i == sel { "▶ " } else { "  " };
-        let desc = match *name {
-            "wifi" => "wpa_supplicant + iw + firmware (wireless networking)",
-            "bluetooth" => "bluez (Bluetooth adapters)",
-            "audio" => "pipewire + wireplumber + alsa-utils (sound)",
-            _ => "",
+    let Some(found) = &live.found else {
+        lines.push(Line::from(Span::styled(" Looking at this computer …", gray)));
+        f.render_widget(Paragraph::new(lines).block(list_block(" Drivers for this computer ")), area);
+        return;
+    };
+    // cursor, mark, label, device, where it comes from
+    let detail_width = usize::from(area.width).saturating_sub(2 + 6 + 17 + 18);
+    for r in &found.ready {
+        lines.push(Line::from(vec![
+            Span::styled("   ✓  ", Style::default().fg(Color::Green)),
+            Span::raw(fit("Graphics", 17)),
+            Span::raw(fit(r, detail_width)),
+            Span::styled(" ready", gray),
+        ]));
+    }
+    for (i, c) in found.choices.iter().enumerate() {
+        let on = cfg.drivers.contains(&c.key);
+        let from = match c.source {
+            Source::Medium => "on the medium".to_string(),
+            Source::Download(Some(mb)) => format!("download {mb} MB"),
+            Source::Download(None) => "download".to_string(),
         };
-        lines.push(Line::from(format!("{cursor}{mark} {name:<10} {desc}")));
+        let row = if i == sel { Style::default().fg(AMBER) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(if i == sel { "▶ " } else { "  " }, row),
+            Span::styled(format!("{} ", mark(on)), row),
+            Span::styled(fit(&c.label, 17), row.add_modifier(Modifier::BOLD)),
+            Span::styled(fit(&c.detail, detail_width), row),
+            Span::styled(format!(" {from}"), gray),
+        ]));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from("y/n or Enter toggles the selected group. Deselected groups"));
-    lines.push(Line::from("are removed from the installed system (fully offline)."));
-    f.render_widget(Paragraph::new(lines).block(list_block(" Drivers ")), area);
+    if let Some(c) = found.choices.get(sel) {
+        lines.push(Line::from(format!(" {}: {}", c.label, c.about())));
+        lines.push(Line::from(""));
+    }
+    let (text, color) = internet_line(live);
+    lines.push(Line::from(Span::styled(format!(" {text}"), Style::default().fg(color))));
+    let downloads = found.choices.iter().any(|c| c.source != Source::Medium && cfg.drivers.contains(&c.key));
+    if downloads && live.online == Some(false) {
+        lines.push(Line::from(" Downloads then wait for the new system's first start with internet."));
+    }
+    lines.push(Line::from(Span::styled(" Later, on the new system: zyvon-driver", gray)));
+    f.render_widget(Paragraph::new(lines).block(list_block(" Drivers for this computer ")), area);
+}
+
+fn draw_internet(f: &mut ratatui::Frame, area: Rect, live: &Live) {
+    let gray = Style::default().fg(Color::Gray);
+    let (text, color) = match live.online {
+        Some(true) => ("Connected: drivers are downloaded during the installation.", Color::Green),
+        Some(false) => ("Not connected. A network cable works by itself.", AMBER),
+        None => ("Checking the connection …", Color::Gray),
+    };
+    let mut lines = vec![Line::from(Span::styled(format!(" {text}"), Style::default().fg(color))), Line::from("")];
+    if !live.has_wifi {
+        lines.push(Line::from(Span::styled(" No Wi-Fi here (no card found, or this edition has no Wi-Fi tools).", gray)));
+    }
+    // The list scrolls so that the chosen network stays in view.
+    let room = usize::from(area.height).saturating_sub(7).max(1);
+    let first = live.net_sel.saturating_sub(room - 1);
+    for (i, n) in live.networks.iter().enumerate().skip(first).take(room) {
+        let bars = match n.signal {
+            75.. => "####",
+            50.. => "###.",
+            25.. => "##..",
+            _ => "#...",
+        };
+        let note = match n.security.as_str() {
+            "open" => "  no password",
+            "enterprise" => "  company login",
+            _ => "",
+        };
+        let row = if i == live.net_sel { Style::default().fg(AMBER) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {bars}  {}", if i == live.net_sel { "▶" } else { " " }, sanitize_line(&n.name)), row),
+            Span::styled(note, gray),
+        ]));
+    }
+    if let Some(b) = &live.busy {
+        lines.push(Line::from(Span::styled(format!(" {b}"), Style::default().fg(AMBER))));
+    }
+    if let Some((t, bad)) = &live.said {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", sanitize_line(t)),
+            Style::default().fg(if *bad { DANGER } else { Color::Green }),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines).block(list_block(" Internet ")), area);
 }
 
 fn draw_text_prompt(
@@ -1021,7 +1265,7 @@ fn draw_text_prompt(
         let candidate = if editing && !buf.is_empty() { buf.as_str() } else { cfg.password.as_str() };
         crate::install::weak_password(candidate, &cfg.username).is_some()
     });
-    let password = matches!(screen, Screen::Password | Screen::RootPassword);
+    let password = matches!(screen, Screen::Password | Screen::RootPassword | Screen::WifiPassword);
     let label = if password && ed.first.is_some() {
         format!("{label}: type it again")
     } else {
@@ -1058,7 +1302,7 @@ fn draw_text_prompt(
     );
 }
 
-fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
+fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config, live: &Live) {
     let rows = summary_rows(cfg);
     let mut text: Vec<Line> = rows
         .iter()
@@ -1069,6 +1313,19 @@ fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
             ])
         })
         .collect();
+    let waits: Vec<&str> = live
+        .found
+        .iter()
+        .flat_map(|f| &f.choices)
+        .filter(|c| c.source != Source::Medium && cfg.drivers.contains(&c.key))
+        .map(|c| c.label.as_str())
+        .collect();
+    if !waits.is_empty() && live.online == Some(false) {
+        text.push(Line::from(Span::styled(
+            format!(" No internet: {} will be downloaded at the first start.", waits.join(", ")),
+            Style::default().fg(AMBER),
+        )));
+    }
     text.push(Line::from(""));
     let target = if cfg.disk.is_empty() { "THE TARGET DISK".to_string() } else { cfg.disk.clone() };
     text.push(Line::from(Span::styled(
@@ -1166,7 +1423,20 @@ fn edit_text(buf: &mut String, key: crossterm::event::KeyEvent) -> Edit {
 
 /// Non-interactive step printer (used by the `--disk` unattended path).
 pub fn print_step(s: &str) {
-    eprintln!("\x1b[1;38;2;217;72;0m  ▶ {}\x1b[0m", s);
+    let Some(update) = s.strip_prefix('\r') else {
+        eprintln!("\x1b[1;38;2;217;72;0m  ▶ {}\x1b[0m", s);
+        return;
+    };
+    // How far the step is: a line when something new begins, not for
+    // every percent.
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let what = update.split_once("%  ").map_or(update, |(_, w)| w);
+    if let Ok(mut last) = LAST.lock()
+        && *last != what
+    {
+        eprintln!("      {what}");
+        *last = what.to_string();
+    }
 }
 
 #[cfg(test)]
@@ -1265,10 +1535,14 @@ mod tests {
 
     /// Draw one screen on an 80x24 console and return its text.
     fn render(screen: Screen, disks: &[Disk], cfg: &Config, disk_sel: usize) -> String {
+        render_live(screen, disks, cfg, disk_sel, &Live::default())
+    }
+
+    fn render_live(screen: Screen, disks: &[Disk], cfg: &Config, disk_sel: usize, live: &Live) -> String {
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         let menu = ListState::default();
         term.draw(|f| {
-            draw_menu(f, screen, &menu, cfg, disks, &Input::None, &EditState::default(), disk_sel, 0, 0)
+            draw_menu(f, screen, &menu, cfg, disks, &Input::None, &EditState::default(), disk_sel, 0, 0, live)
         })
         .unwrap();
         let buf = term.backend().buffer().clone();
@@ -1324,7 +1598,7 @@ mod tests {
 
         let off = Config { ssh: false, ..Config::default() };
         let out = render(Screen::Ssh, &[], &off, 0);
-        assert!(out.contains("○ SSH on"), "{out}");
+        assert!(out.contains("[ ] SSH on"), "{out}");
         assert!(!out.contains("password of your own"), "{out}");
         assert!(!password_blocks_install(&off));
 
@@ -1333,7 +1607,7 @@ mod tests {
         if std::env::var_os("SHOW_SCREENS").is_some() {
             println!("{out}\n{}", render(Screen::Menu, &[], &on, 0));
         }
-        assert!(out.contains("● SSH on"), "{out}");
+        assert!(out.contains("[x] SSH on"), "{out}");
         assert!(out.contains("password of your own"), "{out}");
         assert!(password_blocks_install(&on), "zyvon/zyvon behind SSH");
         assert!(!password_blocks_install(&Config { password: "my-own-1".to_string(), ..on }));
@@ -1343,6 +1617,74 @@ mod tests {
         for m in MENU {
             assert!(out.contains(m.label), "{} is not on the screen:\n{out}", m.label);
         }
+    }
+
+    #[test]
+    fn drivers_and_internet_on_an_80x24_console() {
+        use crate::drivers::Choice;
+        let choice = |key: &str, label: &str, detail: &str, source, default_on| Choice {
+            key: key.to_string(),
+            label: label.to_string(),
+            detail: detail.to_string(),
+            source,
+            default_on,
+        };
+        let found = Found {
+            choices: vec![
+                choice("nvidia", "NVIDIA driver", "NVIDIA GeForce RTX 4070 Ti SUPER", Source::Download(Some(300)), true),
+                choice("wifi", "Wi-Fi", "Intel Wi-Fi 6 AX200", Source::Medium, true),
+                choice("bluetooth", "Bluetooth", "not found in this computer", Source::Medium, false),
+            ],
+            ready: vec!["AMD Radeon 780M (amdgpu)".to_string()],
+        };
+        let mut cfg = Config::default();
+        let mut live = Live { has_wifi: true, ..Live::default() };
+        assert!(render_live(Screen::Drivers, &[], &cfg, 0, &live).contains("Looking at this computer"));
+
+        live.take(Job::Hardware(found), &mut cfg);
+        assert_eq!(cfg.drivers, ["nvidia", "wifi"], "what the hardware needs");
+        live.take(Job::Online(false), &mut cfg);
+        let out = render_live(Screen::Drivers, &[], &cfg, 0, &live);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}");
+        }
+        assert!(out.contains("▶ [x] NVIDIA driver"), "{out}");
+        assert!(out.contains("download 300 MB"), "{out}");
+        assert!(out.contains("  [x] Wi-Fi"), "{out}");
+        assert!(out.contains("  [ ] Bluetooth"), "{out}");
+        assert!(out.contains("AMD Radeon 780M (amdgpu)"), "{out}");
+        assert!(out.contains("press w for Wi-Fi"), "{out}");
+        assert!(out.contains("NVIDIA driver: NVIDIA's own driver: full speed"), "{out}");
+        assert!(out.contains("first start with internet"), "{out}");
+        let out = render_live(Screen::Review, &[], &cfg, 0, &live);
+        assert!(out.contains("No internet: NVIDIA driver will be downloaded"), "{out}");
+        live.take(Job::Online(true), &mut cfg);
+        let out = render_live(Screen::Drivers, &[], &cfg, 0, &live);
+        assert!(out.contains("Internet: connected") && !out.contains("first start"), "{out}");
+
+        // A choice of the user's own is not replaced by what is found.
+        let mut own = Config { drivers: vec!["wifi".to_string()], drivers_auto: false, ..Config::default() };
+        Live::default().take(Job::Hardware(live.found.clone().unwrap()), &mut own);
+        assert_eq!(own.drivers, ["wifi"]);
+
+        live.networks = (0..20)
+            .map(|i| Network { signal: 90 - i * 4, security: "wpa".to_string(), name: format!("Net {i}") })
+            .collect();
+        live.net_sel = 19;
+        live.said = Some(("wrong password for Net 19".to_string(), true));
+        let out = render_live(Screen::Internet, &[], &cfg, 0, &live);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}");
+        }
+        assert!(out.contains("Net 19") && !out.contains("Net 2 "), "{out}");
+        assert!(out.contains("wrong password for Net 19"), "{out}");
+    }
+
+    #[test]
+    fn long_names_are_cut_to_their_column() {
+        assert_eq!(fit("abc", 5), "abc  ");
+        assert_eq!(fit("abcdef", 5), "abcd…");
+        assert_eq!(fit("õäöüš", 5), "õäöüš");
     }
 
     #[test]
