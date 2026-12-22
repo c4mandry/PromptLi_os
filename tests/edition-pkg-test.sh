@@ -64,6 +64,8 @@ case "$ED" in
   *) chk kernel-debian "ls /boot/vmlinuz-* | grep -q -- -amd64\$" ;;
 esac
 chk usr-lib-os-release "test ! -d /usr/lib/os-release && grep -qx ID=zyvon /usr/lib/os-release"
+# The hook swaps the system bus for dbus-broker and only warns when apt fails there.
+chk system-bus "dpkg -s dbus-broker && dpkg -s systemd-resolved && test \"\$(readlink /etc/systemd/system/dbus.service)\" = /usr/lib/systemd/system/dbus-broker.service"
 # sshd makes its host keys on the first start: an image with keys would give every machine the same.
 chk no-ssh-hostkeys "! ls /etc/ssh/ssh_host_* >/dev/null 2>&1 && grep -qx \"ExecStartPre=/usr/bin/ssh-keygen -A\" /etc/systemd/system/ssh.service.d/zyvon-hostkeys.conf"
 [ "$ED" = 2 ] && chk sshd-enabled "test -e /etc/systemd/system/multi-user.target.wants/ssh.service"
