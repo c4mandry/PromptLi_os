@@ -131,13 +131,18 @@ chk zyvon-session "[ -x /usr/local/bin/zyvon-session ] && sh -n /usr/local/bin/z
 chk console-font-24 "[ -f /usr/share/consolefonts/zyvon24.psf.gz ] && grep -q \"WANT=24\" /usr/local/bin/zyvon-console-font"
 case "$ED" in
   2)
-    # Server: the letters fonts (Cyrillic, Greek, all European Latin), and a UTF-8 locale that exists.
-    chk console-letters "( for s in 16 24 32; do f=/usr/share/consolefonts/zyvon\$s.psf.gz; zcat \$f | grep -aq Ж && zcat \$f | grep -aq λ && zcat \$f | grep -aq ł || exit 1; done )"
-    chk locale-utf8 "grep -qx LANG=C.UTF-8 /etc/locale.conf && sh -n /etc/profile.d/zyvon-locale.sh"
-    chk locale-ssh-fallback "env -i LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 /bin/sh -c \". /etc/profile.d/zyvon-locale.sh; /usr/bin/env\" > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl" ;;
+    # Server: the letters fonts (Cyrillic, Greek, all European Latin).
+    chk console-letters "( for s in 16 24 32; do f=/usr/share/consolefonts/zyvon\$s.psf.gz; zcat \$f | grep -aq Ж && zcat \$f | grep -aq λ && zcat \$f | grep -aq ł || exit 1; done )" ;;
   *)
     chk console-braille "zcat /usr/share/consolefonts/zyvon16.psf.gz | grep -aq ⣿" ;;
 esac
+# A UTF-8 locale that exists (only C.UTF-8 is built in), also for an SSH
+# client that sends its own LANG/LC_*.
+chk locale-utf8 "grep -qx LANG=C.UTF-8 /etc/locale.conf && sh -n /etc/profile.d/zyvon-locale.sh"
+chk locale-ssh-fallback "env -i LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 /bin/sh -c \". /etc/profile.d/zyvon-locale.sh; /usr/bin/env\" > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl"
+if [ "$ED" = 4 ]; then
+    chk locale-fish-fallback "env -i HOME=/root PATH=/usr/bin:/bin LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 fish -c /usr/bin/env > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl"
+fi
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 chk duxdm-ctrl-keys "duxdm --help | grep -q Ctrl+Q"

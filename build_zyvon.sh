@@ -777,12 +777,12 @@ case ":$PATH:" in
 esac
 export PATH
 X
-if [ "$EDITION" = 2 ]; then
-# The Server edition has only the built-in C.UTF-8 locale (no `locales`).
+# Every edition has only the built-in C.UTF-8 locale (none is generated).
 # SSH hands the client's own LANG/LC_* on (sshd AcceptEnv), and a locale
 # this machine does not have drops every program to plain ASCII: letters
 # like õ ä ж λ come out as ? or \303\265. Swap those for C.UTF-8. Only
-# shell builtins: no process is started (bash startup stays fast).
+# shell builtins: no process is started (bash startup stays fast). fish
+# (edition 4) does the same in /etc/fish/conf.d/zyvon.fish.
 cat > "$INCLUDES/etc/profile.d/zyvon-locale.sh" << 'X'
 # zyvon OS — keep text UTF-8, so every letter shows (also over SSH).
 for __zl in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
@@ -802,7 +802,6 @@ for __zl in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
 done
 unset __zl __zv
 X
-fi
 cat > "$INCLUDES/etc/issue" << 'X'
 \S{PRETTY_NAME} \n \l
 
@@ -1303,23 +1302,22 @@ for lu in zyvon zyvun promptli; do
     fi
 done
 
-# ── 11. Locale: UTF-8 that this machine really has (edition 2) ─
-# The Server edition has only the built-in C.UTF-8 locale. A missing
+# ── 11. Locale: UTF-8 that this machine really has ────────────
+# Only the built-in C.UTF-8 locale exists (none is generated). A missing
 # /etc/locale.conf, or one naming a locale that is not installed, leaves
 # every program in plain ASCII, where letters like õ ä ж do not show.
-if [ "$ED" = 2 ]; then
-    L=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | tr -d '"' | head -1)
-    case "$L" in
-        C.UTF-8|C.utf8) ;;
-        *)
-            if [ -z "$L" ] || ! { [ -e /usr/lib/locale/locale-archive ] || \
-                [ -d "/usr/lib/locale/$L" ] || [ -d "/usr/lib/locale/${L%%.*}.utf8" ]; }; then
-                rm -f /etc/locale.conf
-                echo LANG=C.UTF-8 > /etc/locale.conf
-                say "locale: LANG=C.UTF-8 (was ${L:-not set})"
-            fi ;;
-    esac
-fi
+# (LANG=C or POSIX is somebody's choice: kept.)
+L=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | tr -d '"' | head -1)
+case "$L" in
+    C.UTF-8|C.utf8|C|POSIX) ;;
+    *)
+        if [ -z "$L" ] || ! { [ -e /usr/lib/locale/locale-archive ] || \
+            [ -d "/usr/lib/locale/$L" ] || [ -d "/usr/lib/locale/${L%%.*}.utf8" ]; }; then
+            rm -f /etc/locale.conf
+            echo LANG=C.UTF-8 > /etc/locale.conf
+            say "locale: LANG=C.UTF-8 (was ${L:-not set})"
+        fi ;;
+esac
 
 # ── 12. One SSH agent per user (once) ─────────────────────────
 # /etc/profile.d/zyvon-ssh-agent.sh points every login at the agent of
@@ -1662,6 +1660,35 @@ cat > "$INCLUDES/etc/fish/conf.d/zyvon.fish" << 'X'
 # Admin tools on the PATH, as in the other editions (Arch-style): fish does
 # not read /etc/profile.d, so sysctl, swapon, fdisk … were missing for users.
 fish_add_path -g /usr/local/sbin /usr/sbin
+# Keep text UTF-8, also over SSH: sshd passes the client's LANG/LC_* on,
+# and a locale this machine does not have (only C.UTF-8 is built in)
+# drops programs to plain ASCII. The check of
+# /etc/profile.d/zyvon-locale.sh, which fish does not read; builtins only.
+function __zyvon_locale
+    for v in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
+            LC_MONETARY LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE \
+            LC_MEASUREMENT LC_IDENTIFICATION
+        set -q $v; or continue
+        set -l val $$v
+        switch "$val"
+            case C.UTF-8 C.utf8 C POSIX
+                continue
+            case ''
+                test $v = LANG; or continue
+            case '*'
+                test -e /usr/lib/locale/locale-archive; and continue
+                test -d /usr/lib/locale/$val; and continue
+                test -d /usr/lib/locale/(string split -m1 -f1 . -- $val).utf8; and continue
+        end
+        if test $v = LANG
+            set -gx LANG C.UTF-8
+        else
+            set -e $v
+        end
+    end
+end
+__zyvon_locale
+functions -e __zyvon_locale
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 # Plain console: zyvon pink palette + a pink mouse pointer, re-applied
 # before each prompt because `reset` restores the kernel defaults. Printed
@@ -3293,7 +3320,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/zyvon-mouse-setup.service etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service \
   etc/systemd/system/zyvon-console-font.service \
   etc/systemd/system/multi-user.target.wants/zyvon-console-font.service \
-  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
+  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/profile.d/zyvon-locale.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
   usr/local/bin/pacman usr/local/bin/zyvon-session usr/local/bin/zyvon usr/local/bin/zyvon-term \
@@ -3320,9 +3347,6 @@ done
 case "$EDITION" in
     1|3)
         UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost"
-        ;;
-    2)
-        UPDATE_PATHS="$UPDATE_PATHS etc/profile.d/zyvon-locale.sh"
         ;;
     4)
         UPDATE_PATHS="$UPDATE_PATHS etc/fish \
