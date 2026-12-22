@@ -42,6 +42,12 @@ const APT_UPGRADE: &[&str] = &[
     "-y",
 ];
 
+/// pkx -Syu and the pacman wrapper run apt-get update + upgrade themselves
+/// and then call `zyvon-update --apply` with ZYVON_APT_DONE=1.
+fn apt_already_done() -> bool {
+    std::env::var_os("ZYVON_APT_DONE").is_some_and(|v| v == "1")
+}
+
 fn run_apt_upgrade() -> io::Result<i32> {
     let status = std::process::Command::new(proc::resolve_cmd("apt-get"))
         .env("DEBIAN_FRONTEND", "noninteractive")
@@ -187,9 +193,15 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
 }
 
 pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
-    // 1. apt upgrade first (the base Debian packages).
-    println!("Updating zyvon OS (apt-get upgrade) ...");
-    let code = run_apt_upgrade()?;
+    // 1. apt upgrade first (the base Debian packages), unless pkx or the
+    // pacman wrapper ran exactly that just before calling us: they set
+    // ZYVON_APT_DONE=1, and a second pass would only repeat the work.
+    let code = if apt_already_done() {
+        0
+    } else {
+        println!("Updating zyvon OS (apt-get upgrade) ...");
+        run_apt_upgrade()?
+    };
 
     // 2. Then the zyvon release layer, if a newer release exists.
     // The manifest is fetched once and reused for both the version check
