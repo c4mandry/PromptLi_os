@@ -29,10 +29,13 @@ pub struct Config {
     pub timezone: String,
     /// Enrollment site URL.
     pub site_url: String,
-    /// Hardware driver groups to install: subset of wifi/bluetooth/audio.
-    /// (All groups ship in the base image; the installer purges the
-    /// deselected ones — works fully offline.)
+    /// Drivers to install: the groups on the medium (wifi, bluetooth,
+    /// audio: deselected ones are removed) and downloads (nvidia, video, …).
     pub drivers: Vec<String>,
+    /// Nobody chose yet: what the hardware needs (see drivers::Found).
+    pub drivers_auto: bool,
+    /// --drivers all: everything found, also what is only optional.
+    pub drivers_all: bool,
     /// Enable sshd on the installed system (server edition default).
     pub ssh: bool,
     /// Set when the interactive TUI has installed the system.
@@ -70,6 +73,8 @@ impl Default for Config {
             timezone: "UTC".to_string(),
             site_url: crate::common::DEFAULT_SITE_URL.to_string(),
             drivers: vec!["wifi".to_string()],
+            drivers_auto: true,
+            drivers_all: false,
             ssh: server_edition,
             installed: false,
             install_error: None,

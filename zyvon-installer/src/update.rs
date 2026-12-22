@@ -1090,6 +1090,11 @@ fn finish_release_layer() {
         ],
     );
 
+    // zyvon-migrate also builds added kernel modules (NVIDIA's driver) for a
+    // new kernel: minutes in which nothing would be printed.
+    if modules_built_here(Path::new("/var/lib/dkms")) {
+        println!("Checking the drivers built on this PC (for a new kernel this takes a few minutes) ...");
+    }
     // zyvon-migrate (shipped in the payload): removes the old promptli /
     // zyvun names, moves edition 2 from dash to bash, forces the new logo
     // on once, cleans up the old kernel, … It also runs at every boot
@@ -1102,6 +1107,16 @@ fn finish_release_layer() {
     if !out.trim().is_empty() {
         println!("{}", out.trim_end());
     }
+}
+
+/// Does DKMS build modules on this machine (/var/lib/dkms/<name>/<version>)?
+fn modules_built_here(dkms: &Path) -> bool {
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p)
+            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+            .unwrap_or_default()
+    };
+    dirs(dkms).iter().any(|m| !dirs(m).is_empty())
 }
 
 /// Do two version strings belong to the same edition? The major version IS
@@ -1192,6 +1207,17 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
         let dotted = parse_tar_listing("-rw-r--r-- root/root 1 2026-12-21 22:17 ./etc/os-release\n");
         assert_eq!(has_member(&dotted, "etc/os-release").as_deref(), Some("./etc/os-release"));
         assert_eq!(has_member(&m, "etc/os-release"), None);
+    }
+
+    #[test]
+    fn dkms_modules_are_noticed() {
+        let t = TestDir::new("dkms");
+        let d = t.0.join("dkms");
+        assert!(!modules_built_here(&d));
+        write(&d.join("mok.key"), "x");
+        assert!(!modules_built_here(&d));
+        write(&d.join("nvidia/620.70.10/source/dkms.conf"), "x");
+        assert!(modules_built_here(&d));
     }
 
     #[test]

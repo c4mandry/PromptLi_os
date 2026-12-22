@@ -1,0 +1,15 @@
+#!/bin/sh
+# prime-run <program> [arguments…]: start a program on the faster graphics
+# chip of a PC with two (laptops: the built-in one draws the screen).
+case "${1:-}" in
+    ''|-h|--help)
+        echo "Usage: prime-run <program> [arguments]"
+        echo "Runs the program on the second, faster graphics chip of this PC."
+        [ -n "${1:-}" ]; exit ;;
+esac
+if [ -e /sys/module/nvidia_drm ]; then
+    export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
+else
+    export DRI_PRIME=1
+fi
+exec "$@"

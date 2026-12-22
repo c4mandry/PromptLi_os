@@ -229,6 +229,26 @@ eval "timeout 2 earlyoom $EA --dryrun" >/tmp/eo 2>&1; EARC=$?
 chk earlyoom-args "test $EARC = 124" || cat /tmp/eo
 chk earlyoom-ram-only "grep -q \"swap free <= 100.00%\" /tmp/eo"
 chk memory-tunables "grep -qx \"vm.page-cluster = 0\" /etc/sysctl.d/90-zyvon.conf && grep -q lru_gen/min_ttl_ms /etc/tmpfiles.d/zyvon-memory.conf"
+echo ===DRIVERS
+# zyvon-driver: there, able to work (keys, backports), quiet by itself.
+chk driver-tool "sh -n /usr/local/bin/zyvon-driver && zyvon-driver --version | grep -q ^zyvon-driver && zyvon-driver check | grep -q \"^This computer:\""
+chk driver-keys "[ -s /usr/share/zyvon/drivers/nvidia-debian13.gpg ] && [ -s /usr/share/zyvon/drivers/nvidia-debian12.gpg ]"
+chk driver-units "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-driver.service ] && [ -L /etc/systemd/system/timers.target.wants/zyvon-driver-pending.timer ] && grep -q ConditionPathIsDirectory=/var/lib/dkms /etc/systemd/system/zyvon-driver.service"
+chk driver-nvidia-name "sh -n /usr/share/zyvon/extras/nvidia-driver.sh && grep -q \"zyvon-driver install nvidia\" /usr/share/zyvon/extras/nvidia-driver.sh"
+chk wifi-tool "sh -n /usr/local/bin/zyvon-wifi && zyvon-wifi --help | grep -q \"zyvon-wifi join\""
+[ "$ED" = 2 ] || chk video-decoding "[ -e /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so ] && [ -e /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so ]"
+# Firmware as new as the hardware, without what no PC needs.
+chk firmware-new "[ -e /lib/firmware/mediatek/WIFI_RAM_CODE_MT7902_1.bin ] && [ -e /lib/firmware/rtl_nic/rtl8127a-1.fw ] && dpkg-query -W firmware-iwlwifi | grep -q bpo13"
+chk firmware-lean "! dpkg -s firmware-marvell-prestera >/dev/null 2>&1 && ! dpkg -s firmware-nvidia-tesla-535-gsp >/dev/null 2>&1"
+chk firmware-common "for p in amd-graphics intel-graphics nvidia-graphics iwlwifi realtek atheros mediatek brcm80211 misc-nonfree sof-signed; do dpkg -s firmware-\$p >/dev/null 2>&1 || exit 1; done"
+chk backports-quiet "apt-cache policy | grep -A1 trixie-backports | grep -q . || true; ! apt-get -s upgrade 2>/dev/null | grep -q \"^Inst.*bpo\""
+if ls -d /lib/modules/*-zyvon >/dev/null 2>&1; then
+    ZK=$(basename "$(ls -d /lib/modules/*-zyvon | tail -1)")
+    chk kernel-headers "[ -e /lib/modules/$ZK/build/Module.symvers ] && [ -x /lib/modules/$ZK/build/scripts/mod/modpost ] && [ -x /lib/modules/$ZK/build/tools/objtool/objtool ]"
+    # They really build a module for this kernel.
+    mkdir -p /tmp/km && printf "obj-m := zt.o\n" > /tmp/km/Makefile && printf "#include <linux/module.h>\nMODULE_LICENSE(\"GPL\");\nMODULE_DESCRIPTION(\"t\");\nstatic int __init i(void) { return 0; }\nstatic void __exit e(void) { }\nmodule_init(i);\nmodule_exit(e);\n" > /tmp/km/zt.c
+    chk kernel-module-builds "make -s -C /lib/modules/$ZK/build M=/tmp/km modules && modinfo -F vermagic /tmp/km/zt.ko | grep -q \"^$ZK \""
+fi
 echo ===BOOT
 # The image: boot-speed defaults, but still a working live USB.
 chk boot-tune-tool "sh -n /usr/local/sbin/zyvon-boot-tune && [ -L /etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer ] && grep -q \"apply --if-needed\" /etc/systemd/system/zyvon-boot-tune.service"

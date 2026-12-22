@@ -1,0 +1,12 @@
+# Drivers chosen in the installer without an internet connection.
+[Unit]
+Description=zyvon: download the drivers chosen while installing
+Documentation=https://zyvon.download/info#drivers
+ConditionPathExists=/var/lib/zyvon/driver/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zyvon-driver pending
+TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle

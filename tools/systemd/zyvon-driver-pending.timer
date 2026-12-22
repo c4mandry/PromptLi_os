@@ -1,0 +1,11 @@
+[Unit]
+Description=zyvon: try again until the chosen drivers are there
+ConditionPathExists=/var/lib/zyvon/driver/pending
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
