@@ -22,7 +22,7 @@
 # POSIX sh. Edition 4 only, unless /etc/zyvon/boot.conf sets DIRECT_BOOT=1.
 set -u
 
-VERSION=1.1.0
+VERSION=1.1.1
 CONF=/etc/zyvon/boot.conf
 STATE_DIR=/var/lib/zyvon/boot
 ESP=/boot/efi
@@ -78,11 +78,29 @@ cmdline() {
         | tr -s ' '
 }
 
-# Copy only when different; write-then-rename so a power cut mid-copy
-# never leaves a truncated kernel where the firmware looks.
-copy_if_changed() {
-    cmp -s "$1" "$2" 2>/dev/null && return 1
-    cp "$1" "$2.new" && sync && mv -f "$2.new" "$2" && sync
+# Copy the kernel and its initrd to the EFI partition, only what changed.
+# Both are written next to the old ones first and renamed only when both are
+# on the disk: a power cut leaves the old pair or the new one, never a cut
+# kernel, and hardly ever a kernel with the initrd of another one. On a full
+# EFI partition the old pair stays.
+copy_kernel() {   # <kernel version>
+    _new=""
+    for _p in "/boot/vmlinuz-$1:$ESP_DIR/vmlinuz.efi" "/boot/initrd.img-$1:$ESP_DIR/initrd.img"; do
+        _src=${_p%%:*}; _dst=${_p#*:}
+        rm -f "$_dst.new"
+        cmp -s "$_src" "$_dst" 2>/dev/null && continue
+        if ! cp "$_src" "$_dst.new" || ! cmp -s "$_src" "$_dst.new"; then
+            rm -f "$ESP_DIR"/*.new
+            log "could not copy $_src to the EFI partition (full?): the old kernel stays there"
+            return 1
+        fi
+        _new="$_new $_dst"
+    done
+    [ -n "$_new" ] || return 0
+    sync
+    for _dst in $_new; do mv -f "$_dst.new" "$_dst"; done
+    sync
+    log "kernel $1 copied to the EFI partition"
 }
 
 # efibootmgr: "Boot0003* zyvon OS<TAB>HD(...)" (older: two spaces + path)
@@ -125,9 +143,14 @@ grub_num() {
 
 boot_order() { efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p'; }
 
+# Runs on every boot (sync --boot): write BootOrder only when it changes,
+# not one firmware variable write per boot for an order that is already right.
 set_first() {
-    _rest=$(boot_order | tr ',' '\n' | grep -vix "$1" | paste -sd, -)
-    efibootmgr -q -o "$1${_rest:+,$_rest}" >/dev/null 2>&1
+    _sf_old=$(boot_order)
+    _rest=$(printf '%s\n' "$_sf_old" | tr ',' '\n' | grep -vix "$1" | paste -sd, -)
+    _sf_new="$1${_rest:+,$_rest}"
+    [ "$(printf '%s' "$_sf_new" | tr 'a-f' 'A-F')" = "$(printf '%s' "$_sf_old" | tr 'a-f' 'A-F')" ] && return 0
+    efibootmgr -q -o "$_sf_new" >/dev/null 2>&1
 }
 
 create_entry() {
@@ -196,9 +219,8 @@ cmd_sync() {
         log "no kernel + initrd in /boot yet"; return 0
     fi
     mkdir -p "$ESP_DIR" "$STATE_DIR"
-    copy_if_changed "/boot/vmlinuz-$_k" "$ESP_DIR/vmlinuz.efi" && log "kernel $_k copied to the EFI partition"
-    copy_if_changed "/boot/initrd.img-$_k" "$ESP_DIR/initrd.img" && log "initrd $_k copied to the EFI partition"
-    echo "$_k" > "$STATE_DIR/kernel"
+    copy_kernel "$_k" && echo "$_k" > "$STATE_DIR/kernel"
+    [ -f "$ESP_DIR/vmlinuz.efi" ] && [ -f "$ESP_DIR/initrd.img" ] || return 0
 
     _args=$(cmdline) || { log "cannot find the root filesystem UUID"; return 0; }
     _n=$(direct_num)
@@ -284,9 +306,19 @@ cmd_menu_next() {
     log "the GRUB menu will show on the next boot"
 }
 
-cmd_disable() {
+# Set DIRECT_BOOT in boot.conf and keep the rest of the file: it also
+# holds zyvon-boot-tune's settings (FAST_BOOT, EFI_FALLBACK, SERIAL_CONSOLE…).
+set_direct_boot() {
     mkdir -p "$(dirname "$CONF")"
-    printf 'DIRECT_BOOT=0\n' > "$CONF"
+    if grep -q '^DIRECT_BOOT=' "$CONF" 2>/dev/null; then
+        sed -i "s/^DIRECT_BOOT=.*/DIRECT_BOOT=$1/" "$CONF"
+    else
+        printf 'DIRECT_BOOT=%s\n' "$1" >> "$CONF"
+    fi
+}
+
+cmd_disable() {
+    set_direct_boot 0
     if efi_ok; then
         _n=$(direct_num) && efibootmgr -q -b "$_n" -B >/dev/null 2>&1
         _g=$(grub_num) && set_first "$_g"
@@ -296,8 +328,7 @@ cmd_disable() {
 }
 
 cmd_enable() {
-    mkdir -p "$(dirname "$CONF")"
-    printf 'DIRECT_BOOT=1\n' > "$CONF"
+    set_direct_boot 1
     rm -f "$STATE_DIR/state" "$STATE_DIR/args"
     cmd_setup
 }

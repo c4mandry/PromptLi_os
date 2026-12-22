@@ -53,9 +53,9 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=1.1.0
+VERSION=1.1.1
 # Bump TUNE when `apply` gains a step that machines tuned before need.
-TUNE=2
+TUNE=3
 CONF=/etc/zyvon/boot.conf
 STATE=/var/lib/zyvon/boot-tune
 ESP=/boot/efi
@@ -67,7 +67,7 @@ LATER_TIMERS='apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer logro
 # starts a 50 MB daemon that then stays).
 NOCATCHUP_TIMERS='fwupd-refresh.timer'
 # Started by D-Bus the moment a program asks for them.
-ONDEMAND='polkit udisks2 accounts-daemon'
+ONDEMAND='polkit udisks2 accounts-daemon wpa_supplicant'
 
 QUIET=0
 IMAGE=0
@@ -516,8 +516,11 @@ tune_services() {
             | put 644 "$_sd/$_t.d/zyvon-later.conf" && RELOAD=1
     done
     # polkit, udisks2 (disks in file managers), accounts-daemon (user list
-    # of login screens): D-Bus starts each the moment something asks; they
-    # need not start, and sit in memory, from the boot on.
+    # of login screens), wpa_supplicant (its global instance manages no
+    # interface until a D-Bus client asks; at boot it only delayed
+    # network.target, and with it the login prompt): D-Bus starts each the
+    # moment something asks; they need not start, and sit in memory, from
+    # the boot on. wpa_supplicant@<iface> units are not touched.
     for _s in $ONDEMAND; do
         grep -qsx "SystemdService=$_s.service" /usr/share/dbus-1/system-services/*.service || continue
         for _w in multi-user graphical; do
@@ -592,6 +595,19 @@ write_csv() {
     [ -f "$1/shimx64.efi" ] && command -v iconv >/dev/null 2>&1 || return 0
     printf 'shimx64.efi,%s,,This is the boot entry for zyvon OS\n' "$LABEL" \
         | iconv -f UTF-8 -t UTF-16 | put 644 "$1/BOOTX64.CSV" || true
+}
+
+# GRUB started from \EFI\BOOT (a disk moved to another PC, a firmware that
+# lost its entries) reads the grub.cfg next to it. grub-install copies the
+# loader there but not that file, and the PC stopped at the "grub>" prompt.
+fallback_cfg() {   # <esp> <our loader directory>
+    _fb=$(find "$1/EFI" -maxdepth 1 -iname boot -type d 2>/dev/null | head -1)
+    [ -n "$_fb" ] && [ -f "$2/grub.cfg" ] || return 0
+    _fg=$(find "$_fb" -maxdepth 1 -iname grubx64.efi 2>/dev/null | head -1)
+    [ -n "$_fg" ] && cmp -s "$_fg" "$2/grubx64.efi" || return 0
+    [ -z "$(find "$_fb" -maxdepth 1 -iname grub.cfg 2>/dev/null)" ] || return 0
+    cp "$2/grub.cfg" "$_fb/grub.cfg" && log "the fallback loader \\EFI\\BOOT got its grub.cfg"
+    return 0
 }
 
 # Loader directories of older installs of THIS system on the ESP
@@ -703,6 +719,7 @@ EOF
         direct_boot && _label=$LABEL_GRUB
     fi
     write_csv "$_dir"
+    fallback_cfg "$_esp" "$_dir"
 
     _ents=$(entries)
     _keep=""; _drop=""; _fallback=""; _stale=""; _old=""
