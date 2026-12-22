@@ -775,9 +775,14 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
             // "zyvon OS" entry below. \EFI\BOOT\BOOTX64.EFI is written too,
             // so a firmware that lost its entries still finds the loader;
             // zyvon-boot-tune removes it once "zyvon OS" has booted the PC.
+            // GRUB there reads the grub.cfg next to it, and grub-install
+            // writes that one only to \EFI\zyvon: without the copy, a disk
+            // moved to another PC stopped at the "grub>" prompt.
             let script = "if [ -d /sys/firmware/efi ]; then \
                 grub-install --target=x86_64-efi --efi-directory=/boot/efi \
-                --bootloader-id=zyvon --force-extra-removable --no-nvram --recheck; \
+                --bootloader-id=zyvon --force-extra-removable --no-nvram --recheck && \
+                { [ ! -d /boot/efi/EFI/BOOT ] || \
+                  cp /boot/efi/EFI/zyvon/grub.cfg /boot/efi/EFI/BOOT/grub.cfg || true; }; \
               else \
                 grub-install --target=x86_64-efi --efi-directory=/boot/efi \
                 --bootloader-id=zyvon --removable --no-nvram --recheck; \

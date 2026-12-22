@@ -597,6 +597,19 @@ write_csv() {
         | iconv -f UTF-8 -t UTF-16 | put 644 "$1/BOOTX64.CSV" || true
 }
 
+# GRUB started from \EFI\BOOT (a disk moved to another PC, a firmware that
+# lost its entries) reads the grub.cfg next to it. grub-install copies the
+# loader there but not that file, and the PC stopped at the "grub>" prompt.
+fallback_cfg() {   # <esp> <our loader directory>
+    _fb=$(find "$1/EFI" -maxdepth 1 -iname boot -type d 2>/dev/null | head -1)
+    [ -n "$_fb" ] && [ -f "$2/grub.cfg" ] || return 0
+    _fg=$(find "$_fb" -maxdepth 1 -iname grubx64.efi 2>/dev/null | head -1)
+    [ -n "$_fg" ] && cmp -s "$_fg" "$2/grubx64.efi" || return 0
+    [ -z "$(find "$_fb" -maxdepth 1 -iname grub.cfg 2>/dev/null)" ] || return 0
+    cp "$2/grub.cfg" "$_fb/grub.cfg" && log "the fallback loader \\EFI\\BOOT got its grub.cfg"
+    return 0
+}
+
 # Loader directories of older installs of THIS system on the ESP
 # (\EFI\promptLi, \EFI\debian from GRUB updates before GRUB_DISTRIBUTOR was
 # "zyvon OS"): every directory whose grub.cfg searches for this system's
@@ -706,6 +719,7 @@ EOF
         direct_boot && _label=$LABEL_GRUB
     fi
     write_csv "$_dir"
+    fallback_cfg "$_esp" "$_dir"
 
     _ents=$(entries)
     _keep=""; _drop=""; _fallback=""; _stale=""; _old=""
