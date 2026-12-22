@@ -13,6 +13,7 @@
 #  * a library named as a dependency maps to the Debian package shipping it
 #  * GObject typelibs and PySide modules the code imports become dependencies
 #  * an Arch Python package maps to Debian by the module it installs
+#  * a library only 32-bit files need never refuses a package
 set -u
 W="${1:-$(dirname "$0")/../tools/pacman-wrapper}"
 command -v gcc >/dev/null 2>&1 && command -v dpkg-shlibdeps >/dev/null 2>&1 || {
@@ -238,6 +239,28 @@ printf '%s\n' \
 r=$(soname_packages libblas.so.3 liblapack.so.3 libgif.so.7 libnothere.so.1 | tr '\n' ' ')
 [ "$r" = "libblas.so.3 libblas3 liblapack.so.3 liblapack3 libgif.so.7 libgif7 " ] \
     && ok "libblas.so.3 / liblapack.so.3 → libblas3 / liblapack3" || bad "blas/lapack: '$r'"
+
+# A library only 32-bit files need (proton-ge-custom-bin's ld-linux.so.2)
+#    never refuses the package, also with a launcher script in /usr/bin.
+eval "$(sed -n '/^main_program()/,/^}/p; /^missing_lib_packages()/,/^}/p; /^join_list()/,/^}/p' "$W")"
+warn() { echo "$*" >&2; }
+P="$T/pkg-32"; mkdir -p "$P/usr/bin" "$P/usr/share/tool/files"
+printf '#!/bin/sh\nexec /usr/share/tool/files/run "$@"\n' > "$P/usr/bin/tool"
+echo "ld-linux.so.2 elf32-i386 $P/usr/share/tool/files/wine" > "$T/miss32"
+if missing_lib_packages "$T/miss32" tool-bin "$P" > /dev/null 2> "$T/err32"; then
+    ok "a library only 32-bit files need does not refuse the package"
+else bad "32-bit only: $(cat "$T/err32")"; fi
+echo "libnothere.so.1 elf64-x86-64 $P/usr/share/tool/files/run" >> "$T/miss32"
+missing_lib_packages "$T/miss32" tool-bin "$P" > /dev/null 2>&1 \
+    && bad "a missing 64-bit library of the launcher's program was let through" \
+    || ok "a missing 64-bit library of the launcher's program still does"
+
+# write_maint_scripts must not change its caller's _pkg (install_pkgs then
+#    tried "asar-bin" after notion-app-electron had failed).
+eval "$(sed -n '/^write_maint_scripts()/,/^}/p' "$W")"
+mkdir -p "$T/ms/DEBIAN"; _pkg=notion-app-electron
+write_maint_scripts "$T/ms" asar 1.0-1 "" >/dev/null 2>&1
+[ "$_pkg" = notion-app-electron ] && ok "converting a dependency keeps the name of the app" || bad "_pkg became $_pkg"
 
 [ "$fails" -eq 0 ] && echo "all library checks passed" || echo "$fails library check(s) failed"
 [ "$fails" -eq 0 ]

@@ -754,12 +754,13 @@ archcompat_refresh() {
     done
 }
 
+BUILD_NODE=""    # build_base: the directory of ensure_node's Node, or empty
 run_builder() {
     _dir="$1"; shift
     runuser -u "$BUILD_USER" -- env -i \
         HOME="$BUILD_HOME" USER="$BUILD_USER" LOGNAME="$BUILD_USER" \
         TERM="${TERM:-dumb}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-        PATH="$BUILD_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$ARCHCOMPAT/bin" \
+        PATH="${BUILD_NODE:+$BUILD_NODE:}$BUILD_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$ARCHCOMPAT/bin" \
         MAKEFLAGS="-j$(nproc 2>/dev/null || echo 2)" \
         GOTOOLCHAIN=auto GOFLAGS="-buildvcs=false" DEB_PYTHON_INSTALL_LAYOUT=deb \
         LIBRARY_PATH="$ARCHCOMPAT/lib" PKG_CONFIG_PATH="$ARCHCOMPAT/pkgconfig" \
@@ -807,7 +808,7 @@ work_init() {
     mkdir -p "$WORK/info" "$WORK/build"
     chown "$BUILD_USER" "$WORK/build" 2>/dev/null || true
     : > "$WORK/planned"; : > "$WORK/bases"; : > "$WORK/order"; : > "$WORK/wanted"
-    : > "$WORK/apt"; : > "$WORK/flags"; : > "$WORK/official"
+    : > "$WORK/apt"; : > "$WORK/flags"; : > "$WORK/official"; : > "$WORK/node"
 }
 work_cleanup() {
     appimage_binfmt_on
@@ -1079,6 +1080,7 @@ aur_plan() {
         plan_dep "$_d" "$_dkind" || return 1
     done
     for _d in $(srcinfo_get "$_dir" "$_name" makedepends); do
+        node_makedep "$_dir" "$_name" "$_d" && continue
         plan_dep "$_d" build || return 1
     done
     printf '%s\n' "$_base" >> "$WORK/order"
@@ -1109,6 +1111,56 @@ ensure_rust() {
     run_builder "$BUILD_HOME" "command -v rustup >/dev/null || exit 0; rustup toolchain install stable --profile minimal --no-self-update && rustup default stable >/dev/null" \
         || warn "rustup could not install or update the stable toolchain"
     return 0
+}
+
+# node_makedep <dir> <pkgname> <dep>: does ensure_node supply this
+# makedepends entry? Not for a package that runs on the system's Node
+# (depends=nodejs): its native modules must match Debian's.
+node_makedep() {
+    case "${3%%[<>=]*}" in nodejs|nodejs-lts-*|npm|yarn|pnpm) ;; *) return 1 ;; esac
+    srcinfo_get "$1" "$2" depends | grep -qE '^nodejs([<>=-]|$)' && return 1
+    basename "$1" >> "$WORK/node"
+}
+
+# Node: like Rust, Arch packages follow the current release. Debian 13 has
+# Node 20; notion-app-electron's asar "requires Node >=22.12.0", and no
+# Debian package has pnpm. Packages that need Node only to be built get the
+# newest LTS from nodejs.org (checksum verified) with yarn and pnpm, in the
+# build user's cache and on the build PATH only; it is renewed after 30
+# days. Without it, Debian's.
+ensure_node() {
+    local _nd
+    [ -s "$WORK/node" ] || return 0
+    _nd="$BUILD_HOME/.cache/zyvon-node"
+    [ -x "$_nd/bin/npm" ] && [ -z "$(find "$_nd/.stamp" -mtime +30 2>/dev/null)" ] && return 0
+    log ":: getting the current Node.js LTS for the build (Debian's is too old for many packages)"
+    cat > "$WORK/node.sh" << 'NODE'
+set -e
+site=https://nodejs.org/dist
+get() { curl --proto '=https' --tlsv1.2 -fsSL --max-time 600 "$@"; }
+v=$(get "$site/index.json" | jq -r '[.[] | select(.lts != false)][0].version')
+case "$v" in v[0-9]*) ;; *) exit 1 ;; esac
+mkdir -p "$HOME/.cache"
+t=$(mktemp -d "$HOME/.cache/zyvon-node.XXXXXX")
+trap 'rm -rf "$t"' EXIT
+f="node-$v-linux-x64.tar.xz"
+get -o "$t/$f" "$site/$v/$f"
+get "$site/$v/SHASUMS256.txt" | grep "  $f\$" > "$t/sum"
+[ -s "$t/sum" ]
+(cd "$t" && sha256sum -c --quiet sum)
+mkdir "$t/node"
+tar -xJf "$t/$f" -C "$t/node" --strip-components=1 --no-same-owner
+PATH="$t/node/bin:$PATH" npm install -g --prefix "$t/node" --no-fund --no-audit --loglevel=error yarn pnpm || echo "no yarn/pnpm"
+touch "$t/node/.stamp"
+rm -rf "$HOME/.cache/zyvon-node"
+mv "$t/node" "$HOME/.cache/zyvon-node"
+NODE
+    chmod 644 "$WORK/node.sh"
+    run_builder "$BUILD_HOME" "sh '$WORK/node.sh'" && return 0
+    [ -x "$_nd/bin/npm" ] && { warn "could not renew Node.js: building with the one from before"; return 0; }
+    warn "could not get Node.js from nodejs.org: building with Debian's"
+    : > "$WORK/node"
+    apt_do install nodejs npm yarnpkg || true
 }
 
 install_apt_plan() {
@@ -1180,6 +1232,8 @@ build_base() {
     archcompat_refresh
     log ":: building $_base (makepkg as $BUILD_USER)"
     _mk="$REAL_MAKEPKG --nodeps --nocheck --noconfirm --noprogressbar --force --cleanbuild"
+    BUILD_NODE=""
+    grep -qx "$_base" "$WORK/node" 2>/dev/null && BUILD_NODE="$BUILD_HOME/.cache/zyvon-node/bin"
     appimage_binfmt_off
     if ! run_builder "$_dir" "$_mk"; then
         warn "makepkg failed for $_base — retrying without PGP verification"
@@ -1259,10 +1313,10 @@ aur_install() {
     if [ "$_deps" -eq 1 ]; then
         aur_step "$_done" "$_tot" "Debian dependencies"
         install_apt_plan
-        ensure_rust
+        ensure_rust; ensure_node
         _done=1
     else
-        install_apt_plan; ensure_rust
+        install_apt_plan; ensure_rust; ensure_node
     fi
     while IFS= read -r _b; do
         aur_step "$_done" "$_tot" "build $_b"
@@ -1549,6 +1603,7 @@ missing_lib_packages() {
         printf '%s\n' "$_found" | awk -v s="$_so" '$1 == s { f = 1 } END { exit !f }' && continue
         _isfatal=0
         while IFS= read -r _mf; do
+            [ -n "$_mf" ] || continue    # only 32-bit files need it
             case "$_mf" in *.so|*.so.[0-9]*|*.node) continue ;; esac
             main_program "$_mr" "$_mf" "$_mp" && { _isfatal=1; break; }
         done <<EOF
@@ -1567,6 +1622,7 @@ EOF
 
 # Maintainer script: the Arch .INSTALL functions + libalpm hook equivalents.
 write_maint_scripts() {
+    local _pkg    # install_pkgs has one too, and still needs it afterwards
     _root="$1"; _pkg="$2"; _ver="$3"; _install="$4"
     _hooks=""
     [ -d "$_root/usr/lib/sysusers.d" ] && _hooks="$_hooks
@@ -2083,7 +2139,7 @@ aur_upgrade() {
         if aur_plan "$_n" explicit; then
             # keep the dependency reason of packages that were pulled in as deps
             grep -qx 'reason = dep' "$AUR_META/$_n.PKGINFO" 2>/dev/null && sed -i "s/^\([^ ]* $_n\) explicit$/\1 dep/" "$WORK/wanted"
-            install_apt_plan; ensure_rust
+            install_apt_plan; ensure_rust; ensure_node
             while IFS= read -r _b; do
                 build_base "$_b" || optional_base "$_b" || { _f=1; break; }
             done < "$WORK/order"

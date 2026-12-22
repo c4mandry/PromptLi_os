@@ -5,6 +5,7 @@
 #  * gendesk writes <pkgname>.desktop from its options (netbeans-bin, …)
 #  * gendesk without options reads pkgname/pkgdesc from ../PKGBUILD
 #  * arch-meson is meson setup with Arch's defaults
+#  * packages that need Node only for the build get a current one
 set -u
 W="${1:-$(dirname "$0")/../tools/pacman-wrapper}"
 T=$(mktemp -d) || exit 1
@@ -19,6 +20,16 @@ eval "$(sed -n '/^archcompat_tools()/,/^archcompat_refresh()/p' "$W" | sed '$d')
 ARCHCOMPAT="$T/compat" archcompat_tools
 G="$T/compat/bin/gendesk"
 [ -x "$G" ] && [ -x "$T/compat/bin/arch-meson" ] && ok "both tools are written" || bad "tools missing"
+
+# Node: a current one only for packages that need it just to be built.
+eval "$(sed -n '/^srcinfo_get()/,/^}/p; /^node_makedep()/,/^}/p' "$W")"
+WORK="$T/work"; mkdir -p "$WORK/build/app" "$WORK/build/tool"; : > "$WORK/node"
+printf 'pkgbase = app\n\tmakedepends = npm\n\tdepends = electron45\n\npkgname = app\n' > "$WORK/build/app/.SRCINFO"
+printf 'pkgbase = tool\n\tmakedepends = npm\n\tdepends = nodejs>=20\n\npkgname = tool\n' > "$WORK/build/tool/.SRCINFO"
+node_makedep "$WORK/build/app" app 'npm>=9' && ! node_makedep "$WORK/build/app" app python \
+    && ! node_makedep "$WORK/build/tool" tool npm && [ "$(cat "$WORK/node")" = app ] \
+    && ok "an app that only builds with Node gets the current one, one that runs on it Debian's" \
+    || bad "node: $(cat "$WORK/node")"
 
 mkdir -p "$T/pkg/src"
 printf 'pkgname=(netbeans-bin)\npkgdesc="Integrated development environment"\n' > "$T/pkg/PKGBUILD"
