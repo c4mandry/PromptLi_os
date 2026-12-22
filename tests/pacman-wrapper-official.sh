@@ -70,7 +70,7 @@ cat > "$T/bin/bsdtar" <<'F'
 printf 'depend = python-steam>=2\ndepend = python-requests\ndepend = libfoo.so=1-64\ndepend = sh\ndepend = python-gone\n'
 F
 chmod +x "$T/bin/bsdtar"
-resolve_runtime() { case "$1" in python-requests) echo python3-requests ;; esac; }
+resolve_runtime() { case "$1" in python-requests) echo python3-requests ;; *) return 1 ;; esac; }
 aur_side_provides() { return 1; }
 work_init() { :; }; work_cleanup() { :; }; log() { :; }
 aur_provider() { case "$1" in python-steam|python-gone) printf '%s' "$1" ;; *) return 1 ;; esac; }
@@ -84,11 +84,12 @@ chaotic_aur_deps "$T/x.pkg.tar.zst"
 # plan_dep: who provides a dependency Debian does not have.
 eval "$(sed -n '/^plan_dep()/,/^}/p; /^optional_base()/,/^}/p; /^aur_outdated()/,/^}/p' "$W")"
 rm -rf "$WORK"; mkdir -p "$WORK/info"; : > "$WORK/official"; : > "$WORK/wanted"; : > "$T/plan"
-resolve_runtime() { :; }; gone_runtime() { return 1; }
-aur_provider() { case "$1" in ttf-carlito) echo ttf-google-fonts-git ;; ncspot) echo ncspot-git ;; tool) echo tool-bin ;; *) return 1 ;; esac; }
+resolve_runtime() { [ "$1" = boost-libs ]; }; gone_runtime() { return 1; }
+aur_provider() { case "$1" in ttf-carlito) echo ttf-google-fonts-git ;; ncspot) echo ncspot-git ;; tool) echo tool-bin ;; boost-libs) echo boost-git ;; *) return 1 ;; esac; }
 aur_plan() { echo "$1 $2" >> "$T/plan"; [ "$1" != broken ]; }
 NO_AUR_DEPS=0
 plan_dep 'ttf-carlito' runtime; plan_dep ncspot runtime; plan_dep tool runtime; plan_dep nothing-at-all runtime
+plan_dep boost-libs runtime    # known, nothing to install by name
 [ "$(tr '\n' ',' < "$T/plan")" = "ttf-carlito dep,ncspot-git dep,tool-bin dep," ] \
     && ok "a font from Arch itself, compiled packages from the AUR" || bad "planned: $(cat "$T/plan")"
 [ "$(cat "$WORK/official")" = ttf-carlito ] && [ -s "$WORK/info/ttf-carlito" ] \

@@ -362,6 +362,10 @@ libopenshot|libopenshot25t64 python3-openshot|libopenshot-dev
 cmark|cmark libcmark0.30.2|libcmark-dev
 python-opengl|python3-opengl|-
 python-pyserial|python3-serial|-
+protobuf|libprotobuf32t64|libprotobuf-dev protobuf-compiler
+python-protobuf|python3-protobuf|protobuf-compiler
+grpc|libgrpc++1.51t64|libgrpc++-dev protobuf-compiler-grpc
+python-grpcio-tools|python3-grpc-tools|protobuf-compiler
 python-wxpython|python3-wxgtk4.0|-
 python-pychromecast|python3-pychromecast python3-casttube|-
 nodejs|nodejs|-
@@ -973,7 +977,9 @@ plan_dep() {
     if [ "$_kind" = build ]; then
         _pk=$(resolve_build "$_dn")
     else
-        _pk=$(resolve_runtime "$_dn")
+        # Known, and nothing to install by name ("-" in the map: boost-libs,
+        # whose libraries the .deb conversion finds): not a case for the AUR.
+        _pk=$(resolve_runtime "$_dn") && [ -z "$_pk" ] && return 0
     fi
     if [ -n "$_pk" ]; then
         # shellcheck disable=SC2086
@@ -2183,7 +2189,7 @@ chaotic_aur_deps() {
     for _d in $(bsdtar -xOf "$1" .PKGINFO 2>/dev/null | sed -n 's/^depend = //p'); do
         _dn="${_d%%[<>=]*}"
         case "$_dn" in *.so|*.so.*|rust|cargo|rustup) continue ;; esac
-        [ -n "$(resolve_runtime "$_dn")" ] && continue
+        resolve_runtime "$_dn" >/dev/null && continue
         aur_side_provides "$_dn" && continue
         command -v "$_dn" >/dev/null 2>&1 && continue
         work_init
