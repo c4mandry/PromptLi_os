@@ -322,29 +322,34 @@ fn env_version() -> String {
 }
 
 fn print_usage() {
-    println!(
-        "zyvon OS installer\n\n\
-USAGE:\n\
-  zyvon-install                     Interactive guided TUI (offline)\n\
-  zyvon-install --disk sda [opts]   Unattended install\n\
-  zyvon-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\
-  zyvon-update --fix-identity       repair /etc/os-release when a Debian\n\
-                                       package overwrote the zyvon branding\n\
-OPTIONS:\n\
-  --disk <disk>        Target disk: sda, /dev/nvme0n1 or /dev/disk/by-id/…\n\
-  --hostname <name>    Hostname (default: zyvon)\n\
-  --user <user>        Username  (default: zyvon)\n\
-  --password <pass>    User password (default: zyvon)\n\
-  --root-password <p>  Root password (default: root login disabled)\n\
-  --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n\
-  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
-  --site <url>         Enrollment server (default: https://zyvon.download)\n\
-  --swap | --no-swap   Create a swap partition (default: swap on)\n\
-  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n\
-  --ssh                Enable sshd on the installed system (server-ready)\n\
-  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n\
-  --version <ver>      Version to record\n\
-  -h, --help           Show this help\n"
+    // (concat! keeps the indentation: a `\` line continuation in a string
+    // literal also swallows the next line's leading spaces.)
+    print!(
+        "{}",
+        concat!(
+            "zyvon OS installer\n",
+            "\n",
+            "USAGE:\n",
+            "  zyvon-install                     Interactive guided TUI (offline)\n",
+            "  zyvon-install --disk sda [opts]   Unattended install\n",
+            "  sudo pkx -Syu                     update the installed system (everything)\n",
+            "\n",
+            "OPTIONS:\n",
+            "  --disk <disk>        Target disk: sda, /dev/nvme0n1 or /dev/disk/by-id/…\n",
+            "  --hostname <name>    Hostname (default: zyvon)\n",
+            "  --user <user>        Username  (default: zyvon)\n",
+            "  --password <pass>    User password (default: zyvon)\n",
+            "  --root-password <p>  Root password (default: root login disabled)\n",
+            "  --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n",
+            "  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n",
+            "  --site <url>         Enrollment server (default: https://zyvon.download)\n",
+            "  --swap | --no-swap   Create a swap partition (default: swap on)\n",
+            "  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n",
+            "  --ssh                Enable sshd on the installed system (server-ready)\n",
+            "  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n",
+            "  --version <ver>      Accepted for compatibility (ignored)\n",
+            "  -h, --help           Show this help\n",
+        )
     );
 }
 
