@@ -606,6 +606,25 @@ fn pkg_in_apt(pkg: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Does an installed package provide `pkg`? apt installs a name that only
+/// exists as another package's Provides (fortune → fortune-mod); pkx then
+/// found no package "fortune", called the install failed and went on to
+/// a doomed AUR build.
+fn pkg_provided(pkg: &str) -> bool {
+    let (st, out) = capture(&["dpkg-query", "-W", "-f=${db:Status-Abbrev}${Provides}\n"]);
+    st == 0
+        && out
+            .lines()
+            .any(|l| l.starts_with("ii") && provides_name(l.get(3..).unwrap_or(""), pkg))
+}
+
+/// Is `name` in a Provides field ("fortune, foo (= 1.0)")?
+fn provides_name(provides: &str, name: &str) -> bool {
+    provides
+        .split(',')
+        .any(|p| p.split_whitespace().next() == Some(name))
+}
+
 fn pkg_installed(pkg: &str) -> bool {
     if pkg.is_empty() || pkg.contains('/') {
         return false;
@@ -970,7 +989,8 @@ const SUCCESSORS: &[(&str, &str, &str)] = &[
     ("kde", "kde-standard", "The KDE Plasma desktop with its standard apps is kde-standard"),
     ("budgie", "budgie-desktop", "The Budgie desktop is budgie-desktop"),
     ("poetry", "python3-poetry", "Debian's Poetry is python3-poetry"),
-    ("fortune", "fortune-mod", "Debian's fortune is the fortune-mod package"),
+    ("openshot", "openshot-qt", "Debian's OpenShot is openshot-qt"),
+    ("steam", "steam-installer", "Debian's Steam is steam-installer (from contrib; it adds 32-bit libraries)"),
     ("mgba", "mgba-qt", "Debian's mGBA is mgba-qt (or mgba-sdl)"),
     // Not in Debian 13: the AUR package under its AUR name.
     ("telegram", "telegram-desktop-bin", "Debian 13 has no Telegram; telegram-desktop-bin is the official build"),
@@ -1316,13 +1336,19 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             }
         }
 
+        if let Some(arch) = foreign_arch_for(pkg) {
+            if !ok && !ensure_foreign_arch(arch) {
+                eprintln!("pkx: could not add the {arch} architecture that {pkg} needs");
+            }
+        }
+
         // 1. apt (Debian repositories).
         if !ok && pkg_in_apt(pkg) {
             println!("[apt] installing {pkg}…");
             let mut argv: Vec<&str> = vec!["install"];
             argv.extend(&apt_flags);
             argv.push(pkg);
-            if apt(&argv) == 0 && pkg_installed(pkg) {
+            if apt(&argv) == 0 && (pkg_installed(pkg) || pkg_provided(pkg)) {
                 ok = true;
             } else {
                 eprintln!("pkx: apt could not install {pkg} — trying other sources");
@@ -2053,6 +2079,26 @@ fn debget_install(pkg: &str) -> bool {
     ok
 }
 
+/// Packages that need a second dpkg architecture: Debian's Steam depends
+/// on steam-libs-i386 (32-bit games), which apt cannot even consider until
+/// dpkg knows i386 ("pkx -i steam" failed as "not in Debian or the AUR").
+fn foreign_arch_for(pkg: &str) -> Option<&'static str> {
+    match pkg {
+        "steam-installer" | "steam-libs-i386" => Some("i386"),
+        _ => None,
+    }
+}
+
+/// Add a dpkg architecture (once) and refresh the lists for it.
+fn ensure_foreign_arch(arch: &str) -> bool {
+    let (_, out) = capture(&["dpkg", "--print-foreign-architectures"]);
+    if out.lines().any(|l| l.trim() == arch) {
+        return true;
+    }
+    println!("[prep] adding the {arch} architecture (32-bit libraries)…");
+    run(&["dpkg", "--add-architecture", arch], true) == 0 && apt_update() == 0
+}
+
 /// deb-get asks before it installs an app with a licence to accept
 /// (Chrome, …). With nobody at a terminal that question reads end-of-file,
 /// counts as "no", and the install failed; deb-get skips it under
@@ -2308,6 +2354,13 @@ mod tests {
         assert!(gone("python2").is_some());
         assert!(gone("python3").is_none());
         assert!(gone("skype").is_some_and(|w| w.contains("Teams")));
+        assert_eq!(successor("steam").map(|s| s.0), Some("steam-installer"));
+        assert_eq!(foreign_arch_for("steam-installer"), Some("i386"));
+        assert_eq!(foreign_arch_for("firefox-esr"), None);
+        assert!(provides_name("fortune", "fortune"));
+        assert!(provides_name("cookie, fortune (= 1:1.99)", "fortune"));
+        assert!(!provides_name("fortune-mod, fortunes", "fortune"));
+        assert!(!provides_name("", "fortune"));
         // Vendor apps under their deb-get names.
         assert_eq!(successor("vscodium").map(|s| s.0), Some("codium"));
         assert_eq!(successor("vivaldi").map(|s| s.0), Some("vivaldi-stable"));
