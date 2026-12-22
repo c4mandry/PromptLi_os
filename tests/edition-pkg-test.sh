@@ -11,6 +11,10 @@ ISO="$1"
 WORK="$2"
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(dirname "$HERE")
+# The version the file name promises (zyvon-os-<version>-amd64.iso); the
+# matrix checks the image against it (skipped for other file names).
+ZYVON_EXPECT_VERSION=$(basename "$ISO" | sed -n 's/^zyvon-os-\(.*\)-amd64\.iso$/\1/p')
+export ZYVON_EXPECT_VERSION
 
 [ -f "$ISO" ] || { echo "no iso: $ISO" >&2; exit 2; }
 rm -rf --one-file-system "$WORK" 2>/dev/null || true
@@ -43,11 +47,42 @@ echo "[*] running the package matrix"
 echo 'zyvon ALL=(ALL) NOPASSWD: ALL' > "$WORK/root/etc/sudoers.d/zz-pkgtest"
 "$HERE/safe-chroot.sh" "$WORK/root" /bin/bash -c '
 export DEBIAN_FRONTEND=noninteractive
-ok() { echo "PASS $1"; }; bad() { echo "FAIL $1"; }
+# chk returns 1 on FAIL, so "chk ... || tail -5 /tmp/t.log" shows the log.
+ok() { echo "PASS $1"; }; bad() { echo "FAIL $1"; return 1; }
 chk() { if eval "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
 apt-get update -qq >/dev/null 2>&1
 echo ===OS; head -3 /etc/os-release
-echo ===USERS; grep -E "promptli|zyvun" /etc/passwd && bad legacy-users || ok no-legacy-users
+ED=$(sed -n "s/^VARIANT_ID=edition-//p" /etc/os-release)
+VID=$(sed -n "s/^VERSION_ID=//p" /etc/os-release | tr -d \")
+echo ===IMAGE
+# What the build promises, checked before anything below installs or tunes.
+chk version-edition "test \"\${VID%%.*}\" = \"\$ED\""
+[ -n "${ZYVON_EXPECT_VERSION:-}" ] && chk version-iso-name "test \"\$VID\" = \"\$ZYVON_EXPECT_VERSION\" && grep -qx \"export ZYVON_VERSION=\$VID\" /etc/profile.d/zyvon-version.sh && grep -qx \"DISTRIB_RELEASE=\$VID\" /etc/lsb-release"
+chk one-kernel "test \$(ls /boot/vmlinuz-* | wc -l) = 1 && test -d /lib/modules/\$(ls /boot/vmlinuz-* | sed \"s,.*/vmlinuz-,,\")"
+case "$ED" in
+  1|4) chk kernel-zyvon "ls /boot/vmlinuz-* | grep -q -- -zyvon\$" ;;
+  *) chk kernel-debian "ls /boot/vmlinuz-* | grep -q -- -amd64\$" ;;
+esac
+chk usr-lib-os-release "test ! -d /usr/lib/os-release && grep -qx ID=zyvon /usr/lib/os-release"
+# sshd makes its host keys on the first start: an image with keys would give every machine the same.
+chk no-ssh-hostkeys "! ls /etc/ssh/ssh_host_* >/dev/null 2>&1 && grep -qx \"ExecStartPre=/usr/bin/ssh-keygen -A\" /etc/systemd/system/ssh.service.d/zyvon-hostkeys.conf"
+[ "$ED" = 2 ] && chk sshd-enabled "test -e /etc/systemd/system/multi-user.target.wants/ssh.service"
+pw_is() { h=$(getent shadow "$1" | cut -d: -f2); perl -e "exit(crypt(\$ARGV[0], \$ARGV[1]) eq \$ARGV[1] ? 0 : 1)" "$2" "$h"; }
+chk live-user "id -nG zyvon | grep -qw sudo && id -nG zyvon | grep -qw netdev && id -nG zyvon | grep -qw video && pw_is zyvon zyvon"
+case "$ED" in 4) SH=/usr/bin/fish ;; *) SH=/bin/bash ;; esac
+chk login-shells "getent passwd zyvon | grep -q :\$SH\$ && getent passwd root | grep -q :\$SH\$"
+# Every shipped shell script parses (bash -n / sh -n by its #! line).
+bad_sh=""
+for f in /usr/local/bin/* /usr/local/sbin/* /usr/local/lib/zyvon/* /usr/share/zyvon/extras/*.sh /etc/zyvon/autostart.d/*.sh /etc/profile.d/zyvon-*.sh /opt/zyvon/setup.sh /etc/grub.d/0*_zyvon* /etc/kernel/postinst.d/zz-zyvon* /etc/initramfs/post-update.d/zz-zyvon*; do
+  [ -f "$f" ] || continue
+  case "$(head -c 24 "$f" | tr -d "\000")" in
+    "#!/bin/bash"*|"#!/usr/bin/env bash"*) bash -n "$f" 2>/dev/null || bad_sh="$bad_sh $f" ;;
+    "#!/bin/sh"*) sh -n "$f" 2>/dev/null || bad_sh="$bad_sh $f" ;;
+    *) case "$f" in *.sh) sh -n "$f" 2>/dev/null || bad_sh="$bad_sh $f" ;; esac ;;
+  esac
+done
+chk scripts-syntax "test -z \"\$bad_sh\"" || echo "  syntax errors:$bad_sh"
+echo ===USERS; if grep -E "promptli|zyvun" /etc/passwd; then bad legacy-users; else ok no-legacy-users; fi
 echo ===BINS; for b in zyvon-install zyvon-update zyvon-v pkx pacman makepkg; do chk "bin-$b" "command -v $b"; done
 pkx -V; pacman -V
 echo ===INTEGRATION
@@ -96,7 +131,6 @@ chk gpm-enabled "test -e /etc/systemd/system/multi-user.target.wants/gpm.service
 chk console-font "test -s /usr/share/consolefonts/zyvon16.psf.gz && grep -q ^FONT=zyvon16 /etc/vconsole.conf && grep -q zyvon16 /etc/default/console-setup"
 chk console-quiet "grep -q \"^kernel.printk = 3\" /etc/sysctl.d/90-zyvon.conf"
 echo ===SHELL
-ED=$(sed -n "s/^VARIANT_ID=edition-//p" /etc/os-release)
 chk no-zsh "! dpkg -s zsh >/dev/null 2>&1 && ! test -e /usr/share/oh-my-zsh && ! grep -q zsh /etc/passwd"
 chk bashrc-syntax "bash -n /etc/zyvon/bashrc"
 case "$ED" in 1|2|3)
@@ -221,6 +255,11 @@ echo ===UPDATE-CMD
 # it must not hit apt locks (it used to, and every other step asked polkit).
 chk update-help-pkx "zyvon-update --help | grep -q \"sudo pkx -Syu\""
 chk update-check-user "su - zyvon -c \"zyvon-update --check\" </dev/null > /tmp/uc.log 2>&1 && ! grep -qiE \"lock|permission denied\" /tmp/uc.log" || cat /tmp/uc.log
+echo ===BRANDING
+# A Debian base-files upgrade rewrites os-release and the dpkg vendor: the apt
+# hook puts zyvon back (reinstall, or the upgrade when this version is gone).
+apt-get install --reinstall -y -q -o Dpkg::Options::=--force-confold base-files >/tmp/bf.log 2>&1 || apt-get install -y -q -o Dpkg::Options::=--force-confold base-files >>/tmp/bf.log 2>&1
+chk os-release-guard "grep -qx ID=zyvon /etc/os-release && grep -qx ID=zyvon /usr/lib/os-release && test \"\$(dpkg-vendor --query Vendor)\" = zyvon" || tail -5 /tmp/bf.log
 echo ===DONE
 ' > "$WORK/report.log" 2>&1 || rc=$?
 rc=${rc:-0}
