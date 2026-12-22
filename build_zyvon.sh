@@ -734,7 +734,7 @@ for u in zyvon-driver.service zyvon-driver-pending.service zyvon-driver-pending.
 done
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/dkms-zyvon.conf" "$INCLUDES/etc/dkms/framework.conf.d/zyvon.conf"
 # A fast screen runs at its full rate in every session, also from a login screen.
-install -D -m 644 "$SCRIPT_DIR_REPO/tools/Xsession-refresh" "$INCLUDES/etc/X11/Xsession.d/45zyvon-refresh"
+install -D -m 644 "$SCRIPT_DIR_REPO/tools/Xsession-refresh" "$INCLUDES/etc/X11/Xsession.d/38zyvon-refresh"
 install -D -m 644 "$SCRIPT_DIR_REPO/tools/systemd/NetworkManager-zyvon-wifi.conf" \
     "$INCLUDES/etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf"
 ln -sf /etc/systemd/system/zyvon-driver.service \
@@ -3640,7 +3640,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/zyvon-boot-tune.timer etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer \
   usr/local/bin/zyvon-driver usr/local/bin/prime-run usr/local/bin/zyvon-wifi etc/systemd/system/zyvon-driver.service \
   etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf etc/dkms/framework.conf.d/zyvon.conf \
-  etc/X11/Xsession.d/45zyvon-refresh \
+  etc/X11/Xsession.d/38zyvon-refresh \
   etc/systemd/system/multi-user.target.wants/zyvon-driver.service \
   usr/share/zyvon usr/share/pixmaps/zyvon.svg usr/share/icons/hicolor/scalable/apps/zyvon.svg \
   usr/local/bin/zyvon-fetch usr/local/bin/zyvon-tips usr/local/bin/zyvon-logo etc/zyvon/tips etc/zyvon/foot.ini \

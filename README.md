@@ -58,7 +58,9 @@ and installs that after asking. The installer's Drivers step uses it too.
   the open driver when a kernel has no NVIDIA module.
 
 `zyvon-wifi` (`tools/zyvon-wifi`) joins Wi-Fi networks with wpa_supplicant and
-systemd-networkd, or asks NetworkManager where that runs.
+systemd-networkd, or asks NetworkManager where that runs. When NetworkManager is
+installed later (GNOME and KDE bring it), its service first runs `zyvon-wifi
+handover`: it gets the saved networks and the card.
 
 ## Build
 
