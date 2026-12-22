@@ -900,6 +900,7 @@ cat > "$INCLUDES/etc/zyvon/tips" << X
   Packages:   pkx install pkg    (apt + AUR in one command)
   Search:     pkx search pkg     Update:  pkx -Syu
   Installer:  zyvon-install      Shell:   ${SHELL_NAME}
+  Drivers:    zyvon-driver       Wi-Fi:   zyvon-wifi
   Mouse:      zyvon-mouse        Docs:    https://zyvon.download
 
   Hide these tips: zyvon-tips off      Hide the logo: zyvon-logo off
@@ -1609,6 +1610,10 @@ fi
 # new kernel they are built now, before it starts. (Quick when there are none.)
 if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ -x /usr/local/bin/zyvon-driver ]; then
     /usr/local/bin/zyvon-driver rebuild
+    # An NVIDIA card on the slow open driver: say what helps. (Never
+    # installed unasked.)
+    NVC=$(/usr/local/bin/zyvon-driver list 2>/dev/null | awk -F'\t' '$1 == "missing" && $2 == "nvidia" { print $4; exit }')
+    [ -z "$NVC" ] || say "graphics: ${NVC%%:*} runs on the slow open driver. NVIDIA's own: sudo zyvon-driver install nvidia"
 fi
 
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then

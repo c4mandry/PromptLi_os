@@ -1673,10 +1673,34 @@ fn cmd_update(args: &[String]) {
         cmd_install(args);
     }
     rebuild_aur(rc == 0);
+    nvidia_restart_note();
     if rc != 0 {
         eprintln!("pkx: the update did not finish: see the errors above");
         exit(rc);
     }
+}
+
+/// NVIDIA's libraries only work with the kernel module of the same
+/// version, and after an update the old module is still loaded: programs
+/// with 3D fail to start until the PC is restarted. Say so.
+fn nvidia_restart_note() {
+    let loaded = std::fs::read_to_string("/sys/module/nvidia/version").unwrap_or_default();
+    if loaded.is_empty() {
+        return;
+    }
+    let (_, installed) = capture(&["modinfo", "-F", "version", "nvidia"]);
+    if nvidia_changed(&loaded, &installed) {
+        println!(
+            "[!] NVIDIA's driver was updated ({} → {}): restart the computer now; games and other 3D programs do not start before that.",
+            loaded.trim(),
+            installed.trim()
+        );
+    }
+}
+
+fn nvidia_changed(loaded: &str, installed: &str) -> bool {
+    let (l, i) = (loaded.trim(), installed.trim());
+    !l.is_empty() && !i.is_empty() && l != i
 }
 
 /// Upgrade the AUR packages that have a newer version in the AUR (the
@@ -2498,6 +2522,9 @@ mod tests {
         assert_eq!(successor("steam").map(|s| s.0), Some("steam-installer"));
         assert_eq!(foreign_arch_for("steam-installer"), Some("i386"));
         assert_eq!(foreign_arch_for("firefox-esr"), None);
+        assert!(nvidia_changed("620.70.10\n", "620.85.02\n"));
+        assert!(!nvidia_changed("620.70.10\n", "620.70.10"));
+        assert!(!nvidia_changed("620.70.10\n", ""));
         // Arch's names for the driver, which zyvon-driver installs.
         for n in ["nvidia", "nvidia-open", "nvidia-dkms", "nvidia-open-dkms"] {
             assert_eq!(successor(n).map(|s| s.0), Some("nvidia-driver"), "{n}");
