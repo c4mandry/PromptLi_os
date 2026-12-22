@@ -1,0 +1,8 @@
+# zyvon OS: a session from a login screen (duxdm, lightdm, ...) runs each
+# screen at its highest refresh rate too, as zyvon-session does; X starts
+# many fast screens at 60 Hz. To keep the rate as it is:
+#   mkdir -p ~/.config/zyvon && touch ~/.config/zyvon/keep-refresh-rate
+# (Read by /etc/X11/Xsession, which stops at any error: never fail.)
+if [ -x /usr/local/bin/zyvon-session ]; then
+    /usr/local/bin/zyvon-session refresh >/dev/null 2>&1 || true
+fi

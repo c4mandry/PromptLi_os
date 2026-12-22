@@ -13,7 +13,9 @@
 #
 # Inside the session it also switches each screen to its highest refresh
 # rate at the current resolution (X often starts at 60 Hz), unless
-# ~/.config/zyvon/keep-refresh-rate exists.
+# ~/.config/zyvon/keep-refresh-rate exists. `zyvon-session refresh` does
+# only that; sessions from a login screen (duxdm, lightdm, …) run it through
+# /etc/X11/Xsession.d/45zyvon-refresh.
 set -u
 
 XS=/usr/share/xsessions
@@ -221,6 +223,7 @@ case "${1:-}" in
     setup)       shift; cmd_setup "$@" ;;
     list)        sessions | while IFS="$(printf '\t')" read -r n t f; do printf '%-16s %-8s %s\n' "$n" "$t" "$(desktop_name "$f")"; done ;;
     __run)       shift; cmd_run "$@" ;;
-    -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+    refresh)     best_refresh ;;
+    -h|--help|help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
     *)           cmd_start "$@" ;;
 esac
