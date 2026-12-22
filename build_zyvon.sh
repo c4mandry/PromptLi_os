@@ -1349,7 +1349,7 @@ esac
 # boot, and a recreated vconsole.conf would lose the font). Only our own
 # file (zyvon/zyvun/promptli marker on line 1) is rewritten.
 TF=/etc/tmpfiles.d/debian.conf
-if head -n1 "$TF" 2>/dev/null | grep -qE '^# (zyvon|zyvun|promptli):' && grep -qE '^(FONT|KEYMAP)=' "$TF"; then
+if head -n1 "$TF" 2>/dev/null | grep -qiE '^# (zyvon|zyvun|promptli):' && grep -qE '^(FONT|KEYMAP)=' "$TF"; then
     cat > "$TF" << 'TCF'
 # zyvon: shadows Debian's debian.conf — keeps the console keymap instead
 # of re-symlinking /etc/vconsole.conf to /etc/default/keyboard.
