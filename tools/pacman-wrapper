@@ -863,15 +863,25 @@ aur_provider() {
     printf '%s' "$_p"
 }
 
-# arch_official_base <name>: the package base of an official Arch package
-# (lite-xl, ncspot, anki, pinta: nothing in Debian, nothing in the AUR);
-# fails when Arch's repositories do not have it either.
-arch_official_base() {
+# arch_official <name> <pkgbase|version> [any]: one field of an official
+# Arch package (lite-xl, ncspot, anki: nothing in Debian, nothing in the
+# AUR); fails when Arch's repositories do not have it either. "any": only
+# if it holds no compiled code (a font, a script, an icon theme).
+arch_official() {
     local _oj
     case "$1" in ""|*[!a-zA-Z0-9@._+-]*) return 1 ;; esac
     [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 1
     _oj=$(curl -fsS --max-time 15 "https://archlinux.org/packages/search/json/?name=$(urlenc "$1")" 2>/dev/null) || return 1
-    printf '%s' "$_oj" | jq -re --arg n "$1" '[.results[] | select(.pkgname == $n)][0].pkgbase // empty' 2>/dev/null
+    printf '%s' "$_oj" | jq -re --arg n "$1" --arg f "$2" --arg a "${3:-}" '
+        [.results[] | select(.pkgname == $n and ($a == "" or .arch == $a))][0] // empty
+        | if $f == "version" then (if .epoch > 0 then "\(.epoch):" else "" end) + "\(.pkgver)-\(.pkgrel)"
+          else .[$f] end' 2>/dev/null
+}
+
+# use_official <name> <pkgbase>: plan <name> from Arch's own PKGBUILD.
+use_official() {
+    jq -nc --arg n "$1" --arg b "$2" '{Name: $n, PackageBase: $b}' > "$WORK/info/$1"
+    grep -qx "$2" "$WORK/official" || printf '%s\n' "$2" >> "$WORK/official"
 }
 
 # Official Arch packages are built from the PKGBUILD Arch itself keeps;
@@ -942,7 +952,7 @@ aur_side_provides() {
 # plan_dep <arch-dep> <runtime|build>: decide where a dependency comes from.
 # Debian first (prebuilt, signed), then the AUR (built before its users).
 plan_dep() {
-    local _dn _kind _pk _prov _gone
+    local _dn _kind _pk _prov _gone _ob
     _dn="${1%%[<>=]*}"; _kind="$2"
     [ -n "$_dn" ] || return 0
     case "$_dn" in
@@ -976,7 +986,22 @@ plan_dep() {
         warn "${_name:+$_name needs }$_dn: $_gone"
         return 1
     fi
-    if _prov=$(aur_provider "$_dn"); then
+    _prov=$(aur_provider "$_dn") || _prov=""
+    # Arch's own package, when it holds no compiled code, before an AUR
+    # package that only says it provides the name: onlyoffice-bin's
+    # ttf-carlito (3 MB) came from ttf-google-fonts-git, which clones every
+    # Google font; notion-app-electron's asar came from nowhere at all.
+    case "$_prov" in
+        "$_dn"|"$_dn-bin") ;;
+        *)  if _ob=$(arch_official "$_dn" pkgbase any); then
+                log "   $_dn → Arch's own package (base $_ob)"
+                use_official "$_dn" "$_ob"
+                aur_plan "$_dn" dep && return 0
+                warn "$_dn could not be planned — going on without it"
+                return 0
+            fi ;;
+    esac
+    if [ -n "$_prov" ]; then
         aur_side_provides "$_prov" && return 0
         if _gone=$(gone_runtime "$_prov"); then
             warn "${_name:+$_name needs }$_dn ($_prov): $_gone"
@@ -1030,10 +1055,9 @@ aur_plan() {
         [ "$_ai" -eq 2 ] && return 2
         # Not in the AUR: a name typed by the user may be an official
         # Arch package that Debian lacks, built from Arch's own PKGBUILD.
-        [ "$_why" = explicit ] && _base=$(arch_official_base "$_name") || return 1
+        [ "$_why" = explicit ] && _base=$(arch_official "$_name" pkgbase) || return 1
         log ":: $_name is an official Arch package (base $_base): building it from Arch's PKGBUILD"
-        jq -nc --arg n "$_name" --arg b "$_base" '{Name: $n, PackageBase: $b}' > "$WORK/info/$_name"
-        printf '%s\n' "$_base" >> "$WORK/official"
+        use_official "$_name" "$_base"
     fi
     printf '%s\n' "$_name" >> "$WORK/planned"
     _base=$(aur_field "$_name" PackageBase); [ -n "$_base" ] || _base="$_name"
@@ -1188,7 +1212,12 @@ build_base() {
             if [ "$_pass" = wanted ]; then
                 printf '%s\n' "$_wanted" | grep -qx "$_an" || continue
                 _why=$(awk -v n="$_an" '$2 == n { print $3; exit }' "$WORK/wanted")
-                install_arch_archive "$_art" "$_why" && _ok=1
+                install_arch_archive "$_art" "$_why" && {
+                    _ok=1
+                    # The AUR does not know it: upgrades ask Arch instead.
+                    grep -qx "$_base" "$WORK/official" 2>/dev/null \
+                        && echo 'origin = arch' >> "$AUR_META/$_an.PKGINFO"
+                }
             else
                 [ "$_ok" -eq 1 ] || break
                 printf '%s\n' "$_wanted" | grep -qx "$_an" && continue
@@ -1204,6 +1233,11 @@ build_base() {
     done
     [ "$_ok" -eq 1 ] || { warn "$_base built, but none of [$(echo $_wanted)] were produced"; return 1; }
     return 0
+}
+
+# optional_base <pkgbase>: an official Arch package wanted only as a dependency.
+optional_base() {
+    grep -qx "$1" "$WORK/official" && ! awk -v b="$1" '$1 == b && $3 == "explicit" { f = 1 } END { exit !f }' "$WORK/wanted"
 }
 
 # aur_install <pkgname...>: plan everything, install Debian deps once, then
@@ -1232,7 +1266,12 @@ aur_install() {
     fi
     while IFS= read -r _b; do
         aur_step "$_done" "$_tot" "build $_b"
-        build_base "$_b" || return 1
+        build_base "$_b" || {
+            # A font or helper script Arch ships itself: until now these
+            # were left out with a warning, so they never stop the build.
+            optional_base "$_b" || return 1
+            warn "going on without $_b"
+        }
         _done=$((_done + 1))
     done < "$WORK/order"
     [ "$_tot" -gt 1 ] && aur_step "$_tot" "$_tot" "done"
@@ -2005,7 +2044,13 @@ aur_outdated() {
     _q=""
     for _p in $_list; do _q="$_q&arg[]=$(urlenc "$_p")"; done
     _j=$(aur_get "$AUR_URL/rpc/v5/info?${_q#&}") || { warn "the AUR is unreachable — cannot check AUR updates"; return 1; }
-    printf '%s' "$_j" | jq -r '.results[] | "\(.Name)\t\(.Version)"' | while IFS="$(printf '\t')" read -r _n _av; do
+    {
+        printf '%s' "$_j" | jq -r '.results[] | "\(.Name)\t\(.Version)"'
+        for _p in $_list; do
+            grep -qx 'origin = arch' "$AUR_META/$_p.PKGINFO" 2>/dev/null || continue
+            _av=$(arch_official "$_p" version) && printf '%s\t%s\n' "$_p" "$_av"
+        done
+    } | while IFS="$(printf '\t')" read -r _n _av; do
         pkg_installed "$_n" || continue
         _iv=$(aur_installed_version "$_n")
         [ -n "$_iv" ] || continue
@@ -2039,7 +2084,9 @@ aur_upgrade() {
             # keep the dependency reason of packages that were pulled in as deps
             grep -qx 'reason = dep' "$AUR_META/$_n.PKGINFO" 2>/dev/null && sed -i "s/^\([^ ]* $_n\) explicit$/\1 dep/" "$WORK/wanted"
             install_apt_plan; ensure_rust
-            while IFS= read -r _b; do build_base "$_b" || { _f=1; break; }; done < "$WORK/order"
+            while IFS= read -r _b; do
+                build_base "$_b" || optional_base "$_b" || { _f=1; break; }
+            done < "$WORK/order"
         else
             _f=1
         fi
@@ -2049,23 +2096,25 @@ aur_upgrade() {
 }
 
 # ── Chaotic-AUR (prebuilt) fallback ─────────────────────────────────
+# (Names of its own: the AUR dependencies built in here use _pkg, _dest, …)
 chaotic_fallback() {
-    _pkg="$1"
+    local _cpkg _cfile _cdest _crc
+    _cpkg="$1"
     command -v curl >/dev/null 2>&1 || return 1
     _index="/var/tmp/pacman-chaotic-index.html"
     if [ ! -s "$_index" ] || [ -n "$(find "$_index" -mmin +10 2>/dev/null)" ]; then
         curl -sfL --max-time 40 "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/" -o "$_index" || return 1
     fi
-    _file=$(grep -o "\"${_pkg}-[0-9r][^\"/]*-x86_64\.pkg\.tar\.zst\"" "$_index" 2>/dev/null | head -1 | tr -d '"')
-    [ -n "$_file" ] || return 1
-    log ":: $_pkg could not be built — installing the prebuilt Chaotic-AUR package"
-    _dest="/var/tmp/$_file"
-    curl -sfL --max-time 600 "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/$_file" -o "$_dest" || return 1
-    chaotic_aur_deps "$_dest"
-    install_arch_archive "$_dest" explicit
-    _rc=$?
-    rm -f "$_dest"
-    return $_rc
+    _cfile=$(grep -o "\"${_cpkg}-[0-9r][^\"/]*-x86_64\.pkg\.tar\.zst\"" "$_index" 2>/dev/null | head -1 | tr -d '"')
+    [ -n "$_cfile" ] || return 1
+    log ":: $_cpkg could not be built — installing the prebuilt Chaotic-AUR package"
+    _cdest="/var/tmp/$_cfile"
+    curl -sfL --max-time 600 "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/$_cfile" -o "$_cdest" || return 1
+    chaotic_aur_deps "$_cdest"
+    install_arch_archive "$_cdest" explicit
+    _crc=$?
+    rm -f "$_cdest"
+    return $_crc
 }
 
 # chaotic_aur_deps <archive>: the dependencies of a prebuilt package that
@@ -2100,7 +2149,7 @@ aur_has_any() {
     if [ "$_ah" -eq 1 ] && [ "${1%-bin}" = "$1" ]; then
         aur_info "$1-bin"; _ah=$?
     fi
-    [ "$_ah" -eq 1 ] && arch_official_base "$1" >/dev/null && _ah=0
+    [ "$_ah" -eq 1 ] && arch_official "$1" pkgbase >/dev/null && _ah=0
     work_cleanup
     [ "$_ah" -ne 1 ]
 }
