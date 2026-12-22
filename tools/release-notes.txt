@@ -1,9 +1,9 @@
-Updates survive a power cut: every file is put in place only once it is complete. A cut could leave empty system files before.
-`pkx -Syu` says so when the update server could not be reached, instead of "updated"
-The installer has an SSH step. SSH is off in new installs, except on the Server edition, and needs a password of your own; installed systems keep their setting
-A freshly installed disk also starts in another PC: the fallback boot loader was missing its configuration and stopped at "grub>"
-More AUR apps install: small packages Arch ships itself, a current Node.js for builds, JetBrains IDEs, Proton GE, ProtonUp-Qt, Stremio, ONLYOFFICE, Notion and many more
-pkx stops with "the disk is full" instead of trying every source
-Low memory: the biggest program is ended before the whole system freezes
-Live USB: no SSH login with the published password
-Keyboard layout, console fonts and boot time: many small fixes
+Drivers: the installer shows this computer's hardware and lets you choose what to install and download, NVIDIA's own driver included
+New command `zyvon-driver`: checks the computer and installs the drivers it is missing; drivers you set yourself are left alone
+NVIDIA cards at full speed: driver 620 for GTX 16, RTX 20 and newer, 580 for the GTX 750 to the 10 series (they ran on the slow open driver)
+`pkx -i nvidia-driver` installs the version that works; Debian's did not build for the zyvon kernel and left the PC without a graphics driver
+New command `zyvon-wifi`: pick a network from the list, type the password; also in the installer. Wi-Fi needed a cable first before
+Firmware from this autumn instead of spring 2025: recent Wi-Fi, network and graphics chips start
+Hardware video decoding for Intel and AMD graphics is in the image
+Editions with the zyvon kernel bring its headers: DKMS drivers can be built, and they survive updates
+Sound and Bluetooth are switched on in new installs when the computer has them
