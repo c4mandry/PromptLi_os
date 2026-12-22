@@ -57,24 +57,40 @@ fn trim_slash(s: &str) -> &str {
     s.trim_end_matches('/')
 }
 
-/// GET /api/os/latest → the release manifest (version, iso_url, sha256, …).
-/// `edition` (the installed major version) is sent so the server can return
-/// the per-edition manifest; when the server ignores it, the caller must
-/// still verify the major matches (see newer_release_available). Returns the
-/// parsed JSON, or None if the endpoint is unreachable/missing.
-pub fn fetch_latest(site_url: &str, edition: &str) -> Option<serde_json::Value> {
-    let resp = agent()
-        .get(&format!(
-            "{}/api/os/latest?edition={edition}",
-            trim_slash(site_url)
-        ))
+/// GET /api/os/latest → the release manifest (version, update_filename,
+/// sha256, …). `edition` (the installed major version) is sent so the server
+/// can return the per-edition manifest; the caller must still verify that
+/// the major matches. The error says in plain words why there is none: it
+/// used to be dropped, and `pkx -Syu` then ended with "zyvon OS updated"
+/// although it had never reached the server.
+pub fn fetch_latest(site_url: &str, edition: &str) -> io::Result<serde_json::Value> {
+    fetch_latest_with(&agent(), site_url, edition)
+}
+
+fn fetch_latest_with(agent: &ureq::Agent, site_url: &str, edition: &str) -> io::Result<serde_json::Value> {
+    let site = trim_slash(site_url);
+    let resp = agent
+        .get(&format!("{site}/api/os/latest?edition={edition}"))
         .set("Accept", "application/json")
         .call()
-        .ok()?;
-    if resp.status() != 200 {
-        return None;
+        .map_err(|e| {
+            io::Error::other(match e {
+                ureq::Error::Status(code, _) => format!("{site} answered with an error (HTTP {code})"),
+                ureq::Error::Transport(t) if t.to_string().contains("timed out") => {
+                    format!("{site} did not answer in time")
+                }
+                ureq::Error::Transport(t) => format!("cannot reach {site} ({})", t.kind()),
+            })
+        })?;
+    let slow = |e: &io::Error| e.kind() == io::ErrorKind::TimedOut || e.to_string().contains("timed out");
+    let odd = || io::Error::other(format!("{site} sent something that is not a zyvon release"));
+    let manifest: serde_json::Value = resp.into_json().map_err(|e| {
+        if slow(&e) { io::Error::other(format!("{site} did not answer in time")) } else { odd() }
+    })?;
+    match manifest["version"].as_str() {
+        Some(v) if !v.is_empty() => Ok(manifest),
+        _ => Err(odd()),
     }
-    resp.into_json::<serde_json::Value>().ok()
 }
 
 #[cfg(test)]
@@ -104,6 +120,42 @@ mod tests {
         assert!(got.is_err());
         assert!(took >= total - Duration::from_millis(200), "gave up too early: {took:?}");
         assert!(took < total + Duration::from_secs(3), "did not time out: {took:?}");
+    }
+
+    /// Answer one request with `reply`, return what fetch_latest makes of it.
+    fn answer(reply: &'static str) -> io::Result<serde_json::Value> {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            conn.write_all(reply.as_bytes()).unwrap();
+        });
+        let agent = agent_with(Duration::from_secs(1), Duration::from_secs(5));
+        let got = fetch_latest_with(&agent, &format!("http://127.0.0.1:{port}/"), "1");
+        server.join().unwrap();
+        got
+    }
+
+    #[test]
+    fn a_failed_check_says_why() {
+        let ok = answer("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"version\":\"1.43.0\"}").unwrap();
+        assert_eq!(ok["version"], "1.43.0");
+        let e = answer("HTTP/1.1 500 Oops\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap_err();
+        assert!(e.to_string().contains("HTTP 500"), "{e}");
+        for page in ["<html>log in to the hotel Wi-Fi</html>", "{}", "{\"version\":\"\"}"] {
+            let reply: &'static str =
+                Box::leak(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{page}").into_boxed_str());
+            let e = answer(reply).unwrap_err();
+            assert!(e.to_string().contains("not a zyvon release"), "{page}: {e}");
+        }
+        // Nobody listens there.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let agent = agent_with(Duration::from_secs(1), Duration::from_secs(2));
+        let e = fetch_latest_with(&agent, &format!("http://127.0.0.1:{port}"), "1").unwrap_err();
+        assert!(e.to_string().contains("cannot reach"), "{e}");
     }
 
     #[test]

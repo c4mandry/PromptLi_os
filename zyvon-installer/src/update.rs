@@ -69,30 +69,57 @@ fn site_url(state: Option<&InstallState>) -> String {
     }
 }
 
-/// Look up the latest zyvon OS version from the website. Returns None when
-/// the endpoint is unreachable (offline → never blocks a plain apt update).
-fn latest_zyvon_version(state: Option<&InstallState>) -> Option<(String, String)> {
-    let current = crate::common::distro_version();
-    let edition = current.split('.').next().unwrap_or("1").to_string();
-    let manifest = crate::http_client::fetch_latest(&site_url(state), &edition)?;
-    let latest = manifest["version"].as_str().map(|s| s.to_string())?;
-    Some((latest, current))
+/// What the server's manifest means for this machine.
+#[derive(Debug, PartialEq)]
+enum Offer {
+    /// A newer release of this edition.
+    Newer(String),
+    /// Nothing newer.
+    Current,
+    /// Another edition's release: never applied. (The major version is the
+    /// edition, 1 Fun / 2 Server / 3 Stable / 4 Fast; it would replace the
+    /// shell and the config with another edition's.)
+    OtherEdition(String),
 }
 
-/// Check whether a newer zyvon release exists than the installed version.
-/// EDITION-SAFE: the major version is the edition (1 Fun / 2 Server /
-/// 3 Stable / 4 TikTok) — a manifest from a different major must NEVER be
-/// applied (it would replace the shell/config with another edition's).
-fn newer_release_available(state: Option<&InstallState>) -> Option<(String, String)> {
-    let (latest, current) = latest_zyvon_version(state)?;
-    if !same_edition(&latest, &current) {
-        return None; // different edition — never cross-update
-    }
-    if crate::common::compare_version(&latest, &current) == std::cmp::Ordering::Greater {
-        Some((latest, current))
+fn judge_offer(latest: &str, current: &str) -> Offer {
+    if !same_edition(latest, current) {
+        Offer::OtherEdition(latest.to_string())
+    } else if crate::common::compare_version(latest, current) == std::cmp::Ordering::Greater {
+        Offer::Newer(latest.to_string())
     } else {
-        None
+        Offer::Current
     }
+}
+
+/// Does os-release text say this is zyvon? (Debian's base-files can
+/// overwrite it.)
+fn is_zyvon_os_release(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == "ID=zyvon")
+}
+
+/// Is a kernel installed that is newer than this boot?
+fn new_kernel_waits() -> bool {
+    let up = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|t| t.split('.').next().and_then(|s| s.parse::<u64>().ok()));
+    let Some(up) = up else { return false };
+    let booted = std::time::SystemTime::now() - std::time::Duration::from_secs(up);
+    kernel_since(Path::new("/boot"), booted)
+}
+
+fn kernel_since(boot: &Path, booted: std::time::SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(boot) else { return false };
+    let booted = booted
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // The change time: a package's files keep the time they were built.
+    entries.flatten().any(|e| {
+        e.file_name().to_string_lossy().starts_with("vmlinuz-")
+            && e.metadata().is_ok_and(|m| m.ctime() > booted)
+    })
 }
 
 /// `zyvon-update --fix-identity` — repair a clobbered /etc/os-release.
@@ -107,7 +134,7 @@ pub fn run_fix_identity() -> io::Result<i32> {
 
     let osrel = "/etc/os-release";
     let broken = std::fs::read_to_string(osrel)
-        .map(|t| !t.lines().any(|l| l.trim() == "ID=zyvon"))
+        .map(|t| !is_zyvon_os_release(&t))
         .unwrap_or(true);
     if !broken {
         println!("✓ /etc/os-release is already the zyvon one — nothing to fix.");
@@ -174,20 +201,24 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
             "apt-get -s upgrade --with-new-pkgs 2>/dev/null | grep -c '^Inst ' || true",
         ],
     );
-    let count = out.trim();
-    if let Ok(n) = count.parse::<u32>() {
-        if n > 0 {
-            println!("{n} package(s) can be upgraded. Run `sudo pkx -Syu`.");
-        } else {
-            println!("zyvon OS is up to date.");
-        }
+    let packages = out.trim().parse::<u32>().unwrap_or(0);
+    if packages > 0 {
+        println!("{packages} package(s) can be upgraded. Run `sudo pkx -Syu`.");
     }
 
-    // Report a newer zyvon release, best-effort (offline → silent).
-    if let Some((latest, current)) = newer_release_available(state.as_ref()) {
-        println!();
-        println!("A newer zyvon OS release is available: {latest} (installed {current}).");
-        println!("Run `sudo pkx -Syu` to upgrade.");
+    let current = crate::common::distro_version();
+    let edition = current.split('.').next().unwrap_or("1");
+    match crate::http_client::fetch_latest(&site_url(state.as_ref()), edition) {
+        Ok(m) => match judge_offer(m["version"].as_str().unwrap_or(""), &current) {
+            Offer::Newer(latest) => {
+                println!("A newer zyvon OS release is available: {latest} (installed {current}).");
+                println!("Run `sudo pkx -Syu` to upgrade.");
+            }
+            Offer::Current if packages == 0 => println!("zyvon OS is up to date ({current})."),
+            _ => {}
+        },
+        // Offline is no failure of the check of the packages above.
+        Err(e) => println!("Could not check for a new zyvon release: {e}."),
     }
     Ok(0)
 }
@@ -207,34 +238,25 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     // The manifest is fetched once and reused for both the version check
     // and the payload download, so a manifest swap mid-update can't race.
     let site = site_url(state.as_ref());
-    let edition = crate::common::distro_version()
-        .split('.')
-        .next()
-        .unwrap_or("1")
-        .to_string();
-    let manifest = crate::http_client::fetch_latest(&site, &edition);
-
-    let newer = match manifest.as_ref().and_then(|m| m["version"].as_str()) {
-        Some(latest) => {
-            let current = crate::common::distro_version();
-            // Edition guard: never apply a manifest from another major.
-            if same_edition(latest, &current)
-                && crate::common::compare_version(latest, &current)
-                    == std::cmp::Ordering::Greater
-            {
-                Some((latest.to_string(), current))
-            } else {
-                None
+    let current = crate::common::distro_version();
+    let edition = current.split('.').next().unwrap_or("1").to_string();
+    let manifest = match crate::http_client::fetch_latest(&site, &edition) {
+        Ok(m) => m,
+        Err(e) => {
+            // Never "updated" over a check that did not happen.
+            eprintln!("Could not check for a new zyvon release: {e}.");
+            if code == 0 {
+                eprintln!("The Debian packages are up to date; run `sudo pkx -Syu` again later for zyvon itself.");
             }
+            return Ok(if code == 0 { 1 } else { code });
         }
-        None => None,
     };
 
-    match newer {
-        Some((latest, current)) => {
+    match judge_offer(manifest["version"].as_str().unwrap_or(""), &current) {
+        Offer::Newer(latest) => {
             println!();
             println!("Upgrading zyvon OS {current} -> {latest} ...");
-            let r = apply_release(&latest, &site, manifest.as_ref());
+            let r = apply_release(&latest, &site, &manifest);
             if code == 0 {
                 if let Err(e) = r {
                     eprintln!("warning: zyvon release upgrade failed: {e}");
@@ -248,25 +270,30 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
                 eprintln!("zyvon release upgrade failed: {e}");
             }
         }
-        None => {
-            // Distinguish "truly up to date" from "the edition guard blocked
-            // us because the installed version looks broken" — the latter
-            // happens when base-files clobbered /etc/os-release and must
-            // never be silent.
-            let current = crate::common::distro_version();
-            let manifest_ver = manifest
-                .as_ref()
-                .and_then(|m| m["version"].as_str())
-                .unwrap_or("");
-            if !manifest_ver.is_empty() && !same_edition(manifest_ver, &current) {
-                eprintln!();
+        Offer::Current => {
+            if code == 0 {
+                println!("✓ zyvon OS is up to date ({current}).");
+                if new_kernel_waits() {
+                    println!("  A new kernel is installed: reboot to use it.");
+                }
+            }
+        }
+        Offer::OtherEdition(offered) => {
+            eprintln!();
+            let ours = std::fs::read_to_string("/etc/os-release")
+                .map(|t| is_zyvon_os_release(&t))
+                .unwrap_or(false);
+            if ours {
+                eprintln!("! {site} offered zyvon OS {offered}, another edition than the installed {current}.");
+                eprintln!("   Nothing was changed. Run `sudo pkx -Syu` again later.");
+            } else {
+                // base-files clobbered /etc/os-release: must never be silent.
                 eprintln!("! The installed version reads '{current}', which doesn't match the");
-                eprintln!("   {manifest_ver} release edition. /etc/os-release was probably overwritten");
+                eprintln!("   {offered} release edition. /etc/os-release was probably overwritten");
                 eprintln!("   by a Debian package (base-files).");
                 eprintln!("   Fix it with:  sudo zyvon-update --fix-identity");
-            } else if code == 0 {
-                println!("✓ zyvon OS updated. Reboot if the kernel was upgraded.");
             }
+            return Ok(if code == 0 { 1 } else { code });
         }
     }
     Ok(code)
@@ -276,21 +303,16 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
 fn apply_release(
     version: &str,
     site: &str,
-    manifest: Option<&serde_json::Value>,
+    manifest: &serde_json::Value,
 ) -> io::Result<()> {
-    let has_payload = manifest
-        .and_then(|m| m["update_filename"].as_str())
-        .map(|f| !f.is_empty())
-        .unwrap_or(false);
-
-    match manifest {
-        Some(m) if has_payload => apply_update_payload(version, site, m),
-        // Releases before 1.32.0 had no payload; nothing that old is
-        // offered any more. Never fall back to downloading a whole ISO.
-        _ => Err(io::Error::other(format!(
+    // Releases before 1.32.0 had no payload; nothing that old is offered
+    // any more. Never fall back to downloading a whole ISO.
+    if manifest["update_filename"].as_str().is_none_or(str::is_empty) {
+        return Err(io::Error::other(format!(
             "zyvon OS {version} has no update payload; install it from its ISO"
-        ))),
+        )));
     }
+    apply_update_payload(version, site, manifest)
 }
 
 /// Files of a release payload that say which version is installed. They go
@@ -303,6 +325,10 @@ const VERSION_MARKERS: &[&str] = &[
     "etc/profile.d/zyvon-version.sh",
     "etc/zyvon/zyvon-os-release",
     "etc/os-release",
+    "etc/lsb-release",
+    "etc/issue",
+    "etc/issue.net",
+    "etc/motd",
 ];
 
 /// One entry of `tar -tv`: its type ('-' file, 'd' dir, 'l' symlink, …)
@@ -576,8 +602,10 @@ fn place(src: &Path, dst: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
 }
 
 /// Download `url` to `dest` through `dest.part`, so a failed or stopped
-/// download never leaves a file that looks complete. curl first (gives up
-/// on a stalled connection after a minute), wget as the fallback.
+/// download never leaves a file that looks complete. curl gives up on a
+/// connection that stands still for 45 s and tries three times; wget only
+/// when there is no curl (after curl it repeated the whole wait: a stalled
+/// server took 8 minutes to report).
 fn download(url: &str, dest: &Path) -> io::Result<()> {
     use std::process::Command;
     let part = PathBuf::from(format!("{}.part", dest.display()));
@@ -587,34 +615,54 @@ fn download(url: &str, dest: &Path) -> io::Result<()> {
         .args([
             "-fL",
             "--retry",
-            "3",
+            "2",
             "--connect-timeout",
             "20",
             "--speed-limit",
             "1024",
             "--speed-time",
-            "60",
+            "45",
             "--progress-bar",
             "-o",
         ])
         .arg(&part)
         .arg(url)
         .status();
-    let mut ok = matches!(curl, Ok(s) if s.success());
-    if !ok {
+    let why = match curl {
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(curl_reason(s.code())),
+        Err(_) => {
+            let wget = Command::new(proc::resolve_cmd("wget"))
+                .args(["-q", "--show-progress", "--timeout=45", "--tries=3", "-O"])
+                .arg(&part)
+                .arg(url)
+                .status();
+            match wget {
+                Ok(s) if s.success() => None,
+                Ok(_) => Some("wget failed".to_string()),
+                Err(_) => Some("there is no curl or wget".to_string()),
+            }
+        }
+    };
+    if let Some(why) = why {
         let _ = std::fs::remove_file(&part);
-        let wget = Command::new(proc::resolve_cmd("wget"))
-            .args(["-q", "--show-progress", "--timeout=60", "--tries=3", "-O"])
-            .arg(&part)
-            .arg(url)
-            .status();
-        ok = matches!(wget, Ok(s) if s.success());
-    }
-    if !ok {
-        let _ = std::fs::remove_file(&part);
-        return Err(io::Error::other(format!("downloading {url} failed")));
+        return Err(io::Error::other(format!("downloading {url} failed: {why}")));
     }
     std::fs::rename(&part, dest)
+}
+
+/// curl's exit status in words.
+fn curl_reason(code: Option<i32>) -> String {
+    match code {
+        Some(5..=7) => "the server cannot be reached".to_string(),
+        Some(18 | 52 | 56 | 92) => "the connection was cut".to_string(),
+        Some(22) => "the server answered with an error".to_string(),
+        Some(23) => "the file could not be written (disk full?)".to_string(),
+        Some(28) => "the connection stood still".to_string(),
+        Some(35 | 51 | 58 | 60) => "no secure connection to the server".to_string(),
+        Some(n) => format!("curl error {n}"),
+        None => "stopped".to_string(),
+    }
 }
 
 fn sha256_of(path: &Path) -> io::Result<String> {
@@ -1147,6 +1195,29 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
     }
 
     #[test]
+    fn offers() {
+        assert_eq!(judge_offer("1.43.0", "1.42.1"), Offer::Newer("1.43.0".to_string()));
+        assert_eq!(judge_offer("1.43.0", "1.43.0"), Offer::Current);
+        assert_eq!(judge_offer("1.42.1", "1.43.0"), Offer::Current);
+        assert_eq!(judge_offer("4.8.0", "1.43.0"), Offer::OtherEdition("4.8.0".to_string()));
+        assert!(is_zyvon_os_release("NAME=\"zyvon OS\"\nID=zyvon\n"));
+        assert!(!is_zyvon_os_release("ID=debian\nID_LIKE=zyvon\n"));
+    }
+
+    #[test]
+    fn a_kernel_installed_after_the_boot_is_noticed() {
+        let t = TestDir::new("kernel");
+        let now = std::time::SystemTime::now();
+        let hour = std::time::Duration::from_secs(3600);
+        assert!(!kernel_since(&t.0, now - hour));
+        write(&t.0.join("config-6.12"), "x");
+        assert!(!kernel_since(&t.0, now - hour));
+        write(&t.0.join("vmlinuz-6.12"), "x");
+        assert!(kernel_since(&t.0, now - hour));
+        assert!(!kernel_since(&t.0, now + hour));
+    }
+
+    #[test]
     fn payload_must_match_the_announced_release() {
         let sh = "export ZYVON_VERSION=4.7.2\n";
         let os4 = "VERSION_ID=\"4.7.2\"\nVARIANT_ID=edition-4\n";
@@ -1226,6 +1297,9 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
         write(&src.join("etc/profile.d/zyvon-version.sh"), NEW_SH);
         write(&src.join("etc/os-release"), NEW_OS);
         write(&src.join("etc/zyvon/zyvon-os-release"), NEW_OS);
+        for m in ["etc/lsb-release", "etc/issue", "etc/issue.net", "etc/motd"] {
+            write(&src.join(m), "zyvon OS 1.42.2\n");
+        }
         write(&src.join("boot/vmlinuz-7.3.8-zyvon"), &"new kernel\n".repeat(4096));
         write(&src.join("usr/local/bin/pkx"), "new pkx\n");
         write(&src.join("usr/lib/zyvon/new-dir/file"), "in a new directory\n");
