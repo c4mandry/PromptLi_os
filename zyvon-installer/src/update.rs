@@ -272,8 +272,7 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     Ok(code)
 }
 
-/// Apply the new release layer: prefer the small update payload; fall back
-/// to the full ISO for releases built before the payload existed.
+/// Apply the new release layer from the small update payload.
 fn apply_release(
     version: &str,
     site: &str,
@@ -284,10 +283,13 @@ fn apply_release(
         .map(|f| !f.is_empty())
         .unwrap_or(false);
 
-    if has_payload {
-        apply_update_payload(version, site, manifest.unwrap())
-    } else {
-        apply_from_iso(version, site)
+    match manifest {
+        Some(m) if has_payload => apply_update_payload(version, site, m),
+        // Releases before 1.32.0 had no payload; nothing that old is
+        // offered any more. Never fall back to downloading a whole ISO.
+        _ => Err(io::Error::other(format!(
+            "zyvon OS {version} has no update payload; install it from its ISO"
+        ))),
     }
 }
 
@@ -639,6 +641,43 @@ fn check_free_space(size: u64) -> io::Result<()> {
     }
 }
 
+/// A fresh private directory under *base* (mode 0700, new name each time),
+/// removed again when dropped. Downloads never go to a fixed name in
+/// world-writable /var/tmp: any local user could create that file first
+/// (root's download then fails and their file is used), or swap it between
+/// the sha256 check and the extraction.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new_in(base: &Path, prefix: &str) -> io::Result<WorkDir> {
+        use std::os::unix::fs::DirBuilderExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for i in 0..100u32 {
+            let dir = base.join(format!("{prefix}.{}.{stamp:x}.{i}", std::process::id()));
+            // mkdir fails on anything already there (a symlink too).
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(WorkDir(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("no private work directory could be created"))
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Fast path: download the small tar.zst payload and extract it over `/`.
 /// This is what makes a release update take seconds instead of ~18 minutes.
 fn apply_update_payload(
@@ -646,7 +685,6 @@ fn apply_update_payload(
     site: &str,
     manifest: &serde_json::Value,
 ) -> io::Result<()> {
-    let tarball = Path::new("/var/tmp/zyvon-update.tar.zst");
     // Never extract an unverified archive over / as root: a manifest with
     // no checksum is refused (every release manifest since 1.32 has one).
     let expected_sha = manifest["update_sha256"]
@@ -677,6 +715,9 @@ fn apply_update_payload(
         .unwrap_or("1")
         .to_string();
     let url = format!("{}/api/os/update?edition={edition}", site.trim_end_matches('/'));
+    let work = WorkDir::new_in(Path::new("/var/tmp"), "zyvon-update")?;
+    let tarball_path = work.path("update.tar.zst");
+    let tarball = tarball_path.as_path();
     download(&url, tarball)?;
 
     let got = sha256_of(tarball)?;
@@ -871,22 +912,31 @@ fn finish_release_layer() {
                if [ -f /etc/zyvon/bashrc ] && { [ "$ED" = 1 ] || [ "$ED" = 3 ]; }; then
                    for h in /root /home/*; do
                        [ -d "$h" ] || continue
-                       own=$(stat -c %U:%G "$h")
-                       if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
-                           if [ -f "$h/.bashrc" ]; then
-                               printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+                       # Everything in a home is read and written as its
+                       # owner, never as root: a symlink left in a home
+                       # would aim root's writes (and the old chown) at any
+                       # file, e.g. /etc/shadow or /etc/ld.so.preload.
+                       uid=$(stat -c %u "$h"); gid=$(stat -c %g "$h")
+                       if [ "$uid" = 0 ]; then
+                           [ "$h" = /root ] || continue
+                           as=""
+                       else
+                           as="setpriv --reuid=$uid --regid=$gid --clear-groups --"
+                       fi
+                       if ! $as grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+                           if $as test -f "$h/.bashrc"; then
+                               printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' \
+                                   | $as tee -a "$h/.bashrc" >/dev/null
                            else
-                               cp /etc/skel/.bashrc "$h/.bashrc"
+                               $as cp /etc/skel/.bashrc "$h/.bashrc"
                            fi
-                           chown "$own" "$h/.bashrc"
                        fi
-                       if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
-                           cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+                       if ! $as test -f "$h/.profile" && ! $as test -f "$h/.bash_profile" && [ -f /etc/skel/.profile ]; then
+                           $as cp /etc/skel/.profile "$h/.profile"
                        fi
-                       if [ -s "$h/.zsh_history" ] && [ ! -s "$h/.bash_history" ]; then
-                           tr -d '\000' < "$h/.zsh_history" | sed -E 's/^: [0-9]+:[0-9]+;//' \
-                               | awk 'length($0) < 4096' > "$h/.bash_history"
-                           chown "$own" "$h/.bash_history"
+                       if $as test -s "$h/.zsh_history" && ! $as test -s "$h/.bash_history"; then
+                           $as cat "$h/.zsh_history" | tr -d '\000' | sed -E 's/^: [0-9]+:[0-9]+;//' \
+                               | awk 'length($0) < 4096' | $as tee "$h/.bash_history" >/dev/null
                        fi
                    done
                    dpkg -s bash-completion >/dev/null 2>&1 || \
@@ -954,87 +1004,6 @@ fn finish_release_layer() {
     }
 }
 
-/// Legacy path: download the full ISO and unsquashfs the zyvon-owned
-/// paths. Used only when the manifest has no update payload (releases
-/// before 1.32.0).
-fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
-    let iso = "/var/tmp/zyvon-update.iso";
-    let mnt = "/var/tmp/zyvon-update-mnt";
-
-    println!("Downloading zyvon OS {version} ISO (no update payload for this release) ...");
-    let iso_path = format!("{}/api/os/iso", site);
-    let dl = proc::run_capture_combined(
-        "sh",
-        &["-c", &format!("curl -fL --retry 2 -o {iso} '{iso_path}' 2>&1 || wget -O {iso} '{iso_path}' 2>&1")],
-    );
-    if !dl.is_empty() {
-        eprintln!("{dl}");
-    }
-    if !std::path::Path::new(iso).is_file() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "ISO download failed"));
-    }
-
-    println!("Extracting zyvon layer from ISO ...");
-    proc::run_capture_combined("sh", &["-c", &format!("mkdir -p {mnt} && mount -o loop,ro {iso} {mnt} 2>/dev/null || true")]);
-    let sq = format!("{mnt}/live/filesystem.squashfs");
-    if !std::path::Path::new(&sq).is_file() {
-        proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvon-update-mnt 2>/dev/null || true"]);
-        return Err(io::Error::new(io::ErrorKind::NotFound, "filesystem.squashfs not found in ISO"));
-    }
-
-    // Unsquash the zyvon-owned paths into / (overwrites in place).
-    // /etc/os-release is handled separately below so the fast/norm mode
-    // suffix survives the upgrade.
-    let paths = "opt/zyvon etc/fastfetch etc/skel etc/zyvon/bashrc \
-                 etc/zyvon/autostart.d \
-                 etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh \
-                 etc/zyvon/zyvon-os-release \
-                 etc/apt/apt.conf.d/99zyvon-os-release \
-                 usr/lib/systemd/system/zyvon-os-release.service \
-                 etc/systemd/system/multi-user.target.wants/zyvon-os-release.service \
-                 usr/local/bin/pacman \
-                 usr/local/bin/zyvon usr/local/bin/zyvon-term usr/local/bin/zyvon-kb \
-                 usr/local/bin/zyvon-fast usr/local/bin/zyvon-norm \
-                 usr/local/bin/zyvon-v usr/local/bin/zyvon-os-release-restore \
-                 usr/local/bin/zyvon-install usr/local/bin/zyvon-update \
-                 usr/local/bin/zyvon-getty usr/local/bin/locakhost \
-                 usr/local/bin/pkx usr/local/bin/mist usr/share/makedeb/makedeb-rs \
-                 boot lib/modules";
-    let out = proc::run_capture_combined(
-        "sh",
-        &["-c", &format!("unsquashfs -f -no-progress -d / {sq} {paths} 2>&1")],
-    );
-    if !out.is_empty() {
-        eprintln!("{out}");
-    }
-
-    // Update the version in /etc/os-release while preserving the fast/norm
-    // mode suffix (zyvon-fast/norm append it INSIDE the quotes of
-    // PRETTY_NAME and VERSION).
-    let _ = proc::run_capture_combined(
-        "sh",
-        &[
-            "-c",
-            &format!(
-                "unsquashfs -f -no-progress -d /tmp/zyvon-osrel {sq} etc/os-release 2>/dev/null && \
-                 MODE=$(sed -n 's/^PRETTY_NAME=\".* \\(fast\\|norm\\)\"$/\\1/p' /etc/os-release | tail -1); \
-                 cp -f /tmp/zyvon-osrel/etc/os-release /etc/os-release; \
-                 if [ -n \"$MODE\" ]; then \
-                   sed -i -E 's|^(PRETTY_NAME=\"[^\"]*)|\\1 '\"$MODE\"'|; s|^(VERSION=\"[^\"]*)|\\1 '\"$MODE\"'|' /etc/os-release; \
-                 fi; \
-                 rm -rf /tmp/zyvon-osrel"
-            ),
-        ],
-    );
-
-    finish_release_layer();
-
-    proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvon-update-mnt 2>/dev/null || true"]);
-    let _ = std::fs::remove_file(iso);
-    let _ = std::fs::remove_dir(mnt);
-    Ok(())
-}
-
 /// Do two version strings belong to the same edition? The major version IS
 /// the edition — releases must never cross this boundary.
 fn same_edition(a: &str, b: &str) -> bool {
@@ -1044,6 +1013,38 @@ fn same_edition(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workdir_is_private_fresh_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir();
+        let a = WorkDir::new_in(&base, "zyvon-wd-test").unwrap();
+        let b = WorkDir::new_in(&base, "zyvon-wd-test").unwrap();
+        assert_ne!(a.0, b.0);
+        let meta = std::fs::symlink_metadata(&a.0).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        std::fs::write(a.path("payload"), "x").unwrap();
+        let p = a.0.clone();
+        drop(a);
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn failed_download_is_an_error_even_if_the_file_exists() {
+        let w = WorkDir::new_in(&std::env::temp_dir(), "zyvon-dl-test").unwrap();
+        let src = w.path("src");
+        std::fs::write(&src, "payload").unwrap();
+        let dest = w.path("dest");
+        // A file already at the destination (planted, or an old one) must
+        // not count as a download.
+        std::fs::write(&dest, "planted").unwrap();
+        let missing = format!("file://{}", w.path("missing").display());
+        assert!(download(&missing, &dest).is_err());
+        let ok = format!("file://{}", src.display());
+        assert!(download(&ok, &dest).is_ok());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload");
+    }
 
     #[test]
     fn edition_guard() {

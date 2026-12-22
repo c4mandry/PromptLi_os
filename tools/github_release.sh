@@ -33,10 +33,13 @@ fi
 
 REPO="${ZYVON_GITHUB_REPO:-c4mandry/PromptLi_os}"
 
-python3 - "$TOKEN" "$REPO" "$OUT" "$MANIFEST" << 'PY'
+# The token goes in the environment, not on the command line (where any
+# local user could read it with ps).
+ZYVON_GH_TOKEN="$TOKEN" python3 - "$REPO" "$OUT" "$MANIFEST" << 'PY'
 import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
-token, repo, out, manifest = sys.argv[1:5]
+token = os.environ.pop("ZYVON_GH_TOKEN")
+repo, out, manifest = sys.argv[1:4]
 m = json.load(open(manifest))
 version, edition, ename = m["version"], m.get("edition", 1), m.get("edition_name", "")
 tag = f"v{version}"

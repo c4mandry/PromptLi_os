@@ -83,7 +83,7 @@ static MENU: &[MenuItem] = &[
     MenuItem { label: "Drivers", desc: "Hardware driver groups: wifi, bluetooth, audio. Deselected groups are removed at install time (offline).", target: Screen::Drivers, action: MenuAction::Open },
     MenuItem { label: "Hostname", desc: "The machine's network name.", target: Screen::Hostname, action: MenuAction::Open },
     MenuItem { label: "Username", desc: "Primary user account (gets sudo).", target: Screen::Username, action: MenuAction::Open },
-    MenuItem { label: "Password", desc: "Password for the primary user.", target: Screen::Password, action: MenuAction::Open },
+    MenuItem { label: "Password", desc: "Password for the primary user. With SSH on (Server edition) it must be your own: not zyvon, not the user name.", target: Screen::Password, action: MenuAction::Open },
     MenuItem { label: "Root password", desc: "Empty locks the root account — sudo only.", target: Screen::RootPassword, action: MenuAction::Open },
     MenuItem { label: "Keyboard", desc: "Console keymap (et, us, fi, de, …) — pick from the list or type your own.", target: Screen::Keymap, action: MenuAction::Open },
     MenuItem { label: "Timezone", desc: "System timezone — pick from common zones or type one.", target: Screen::Timezone, action: MenuAction::Open },
@@ -251,6 +251,8 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
                     if item.action == MenuAction::Install {
                         if cfg.disk.is_empty() {
                             screen = Screen::Disk; // no disk chosen yet — go pick one
+                        } else if password_blocks_install(&cfg) {
+                            screen = Screen::Password; // SSH is on: set your own first
                         } else if needs_review(&disks, &cfg.disk) {
                             // Data on the disk, or more than one disk to pick
                             // from: show what gets erased first.
@@ -408,6 +410,8 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
                 KeyCode::Enter | KeyCode::Char('y') => {
                     if cfg.disk.is_empty() {
                         screen = Screen::Disk; // nothing chosen yet
+                    } else if password_blocks_install(&cfg) {
+                        screen = Screen::Password; // SSH is on: set your own first
                     } else {
                         start_install(terminal, &mut cfg, &mut progress_lines);
                         screen = Screen::Done;
@@ -531,6 +535,12 @@ fn field_hint(screen: Screen, ed: &EditState) -> Option<(&'static str, bool)> {
         }
         _ => None,
     }
+}
+
+/// SSH will be on and the password is one anyone can guess: the install
+/// does not start, the Password step opens instead.
+fn password_blocks_install(cfg: &Config) -> bool {
+    cfg.ssh && crate::install::weak_password(&cfg.password, &cfg.username).is_some()
 }
 
 fn current_value(screen: Screen, cfg: &Config) -> String {
@@ -964,6 +974,12 @@ fn draw_text_prompt(
         Input::Text(b) => (b.clone(), true),
         Input::None => (current_value(screen, cfg), false),
     };
+    // With SSH on, the Password step says what is not allowed (red while
+    // the password would be refused).
+    let ssh_pw_hint = (matches!(screen, Screen::Password) && cfg.ssh).then(|| {
+        let candidate = if editing && !buf.is_empty() { buf.as_str() } else { cfg.password.as_str() };
+        crate::install::weak_password(candidate, &cfg.username).is_some()
+    });
     let password = matches!(screen, Screen::Password | Screen::RootPassword);
     let label = if password && ed.first.is_some() {
         format!("{label}: type it again")
@@ -986,6 +1002,13 @@ fn draw_text_prompt(
         text.push(Line::from(Span::styled(
             format!("  {hint}"),
             Style::default().fg(if bad { Color::Red } else { Color::Gray }),
+        )));
+    }
+    if let Some(weak) = ssh_pw_hint {
+        text.push(Line::from(""));
+        text.push(Line::from(Span::styled(
+            "  SSH is on: use your own password (not zyvon, not the user name)",
+            Style::default().fg(if weak { Color::Red } else { Color::Gray }),
         )));
     }
     f.render_widget(

@@ -126,7 +126,13 @@ if findmnt -rn -o TARGET 2>/dev/null | grep -q "^$BUILD_DIR/"; then
     exit 1
 fi
 rm -rf --one-file-system "$BUILD_DIR" "$OUTPUT_DIR"
-mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
+# Plain mkdir, not -p: /var/tmp is writable by every user, and one who
+# re-creates the directory right after the rm would own the build (or the
+# output, before it is published). mkdir fails if anything is there.
+mkdir -p "$(dirname "$BUILD_DIR")" "$(dirname "$OUTPUT_DIR")"
+for d in "$BUILD_DIR" "$OUTPUT_DIR"; do
+    mkdir -m 755 "$d" || { echo "ERROR: $d still exists after rm -rf — refusing to build in it." >&2; exit 1; }
+done
 cd "$BUILD_DIR"
 
 echo "[*] Configuring live-build..."
@@ -468,15 +474,20 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 # 2. Restore tools: live ISO first, else download the ISO.
 SQS=""
 [ -f /run/live/medium/live/filesystem.squashfs ] && SQS=/run/live/medium/live/filesystem.squashfs
+W=""
 if [ -z "$SQS" ]; then
-    ISO=/var/tmp/zyvon-restore.iso
-    MNT=/var/tmp/pl-iso-mnt
+    # A private work dir: under a fixed name in /var/tmp any local user
+    # could put their own ISO first, and it was mounted and unpacked over /.
+    W=$(mktemp -d /var/tmp/zyvon-norm.XXXXXX)
+    trap 'umount "$W/mnt" 2>/dev/null; rm -rf "$W"' EXIT
+    ISO="$W/zyvon.iso"
+    MNT="$W/mnt"
     echo "Downloading zyvon OS ISO to restore tools ..."
     # This machine's own edition — never another edition's ISO.
     ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/os-release 2>/dev/null)
     URL="https://zyvon.download/api/os/iso?edition=${ED:-1}"
-    curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL" || true
-    if [ -s "$ISO" ]; then
+    # Only a download that succeeded is used.
+    if curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL"; then
         mkdir -p "$MNT"
         mount -o loop,ro "$ISO" "$MNT" 2>/dev/null || true
         [ -f "$MNT/live/filesystem.squashfs" ] && SQS="$MNT/live/filesystem.squashfs"
@@ -491,8 +502,10 @@ if [ -n "$SQS" ]; then
         /usr/local/bin/zyvon /usr/local/bin/zyvon-term \
         /usr/local/bin/zyvon-kb 2>/dev/null || true
 fi
-umount /var/tmp/pl-iso-mnt 2>/dev/null || true
-rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
+if [ -n "$W" ]; then
+    umount "$W/mnt" 2>/dev/null || true
+    rm -rf "$W"
+fi
 
 # 3. The login shell is never changed here (bash on 1/2/3, fish on 4 —
 #    FAST mode leaves it alone too).
@@ -593,6 +606,22 @@ cat > "$INCLUDES/etc/systemd/system/ssh.service.d/zyvon-hostkeys.conf" << 'X'
 ExecStartPre=
 ExecStartPre=/usr/bin/ssh-keygen -A
 ExecStartPre=/usr/sbin/sshd -t
+X
+
+# ── sshd on the live ISO: no password logins for the live account ──
+# Its password (zyvon) is published and it is in sudo: with sshd running
+# (Debian enables it in every edition), anyone on the network could log in
+# and become root. Live session only: the installer deletes this file, and
+# the update payload never carries it.
+mkdir -p "$INCLUDES/etc/ssh/sshd_config.d"
+cat > "$INCLUDES/etc/ssh/sshd_config.d/zyvon-live.conf" << 'X'
+# zyvon OS live session only (the installer deletes this file).
+# The live account's password is published, so sshd takes no password for
+# it. To log in over SSH: set your own with passwd, delete this file, then
+# run: sudo systemctl reload ssh
+Match User zyvon
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
 X
 
 # ── Fast boot on installed systems (every edition) ──
@@ -963,11 +992,13 @@ X
 # the last one ended (the "staircase" an AUR build's errors turned into).
 mkdir -p "$INCLUDES/etc/sudoers.d"
 cat > "$INCLUDES/etc/sudoers.d/zyvon-tty" << 'X'
-# zyvon OS: sudo runs commands directly on your terminal, not in a pty of
-# its own (with one, lines printed around it lose their carriage returns
-# and drift right). Keystroke injection (TIOCSTI), the attack that pty
-# guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
-Defaults !use_pty
+# zyvon OS: sudo runs commands as root directly on your terminal, not in a
+# pty of its own (with one, lines printed around it lose their carriage
+# returns and drift right). Keystroke injection (TIOCSTI), the attack that
+# pty guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
+# Only for root: a command run as another, less trusted user (sudo -u) keeps
+# sudo's pty, so it cannot keep your terminal open after it ends.
+Defaults>root !use_pty
 X
 chmod 440 "$INCLUDES/etc/sudoers.d/zyvon-tty"
 
@@ -1032,6 +1063,20 @@ SYSTEMD_CHANGED=0
 # Real user homes (root + regular accounts), from /etc/passwd.
 homes() {
     awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 != "" && $6 != "/" && $6 != "/nonexistent" {print $1 ":" $6}' /etc/passwd
+}
+# as_owner HOME CMD...: run CMD as the owner of HOME (root only in /root).
+# Root never writes into a user's home itself: it would follow any symlink
+# the user left there (to /etc/shadow, /etc/profile.d, ...).
+as_owner() {
+    _h=$1; shift
+    _u=$(stat -c %u "$_h" 2>/dev/null) || return 1
+    _g=$(stat -c %g "$_h") || return 1
+    if [ "$_u" = 0 ]; then
+        [ "$_h" = /root ] || return 1
+        "$@"
+    else
+        setpriv --reuid="$_u" --regid="$_g" --clear-groups -- "$@"
+    fi
 }
 
 # At boot this runs before the login prompt. Steps 1-3 search /etc,
@@ -1132,13 +1177,13 @@ if [ -d /var/lib/promptli ]; then
     cp -an /var/lib/promptli/. /var/lib/zyvon/ 2>/dev/null; rm -rf /var/lib/promptli && say "/var/lib/promptli merged into /var/lib/zyvon"
 fi
 rm -f /etc/zyvon/promptli-os-release /etc/zyvon/zyvun-os-release
-# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon.
+# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon
+# (as the user, see as_owner).
 homes | while IFS=: read -r u h; do
     for o in "$h/.config/zyvun" "$h/.config/promptli"; do
         [ -d "$o" ] && [ ! -L "$o" ] || continue
-        mkdir -p "$h/.config/zyvon" && cp -an "$o/." "$h/.config/zyvon/" 2>/dev/null \
-            && chown -R "$(stat -c %u:%g "$h")" "$h/.config/zyvon" && rm -rf "$o" \
-            && say "$o merged into $h/.config/zyvon"
+        as_owner "$h" sh -c 'mkdir -p "$1/.config/zyvon" && cp -an "$2/." "$1/.config/zyvon/" 2>/dev/null && rm -rf "$2"' \
+            sh "$h" "$o" && say "$o merged into $h/.config/zyvon"
     done
 done
 
@@ -1188,17 +1233,18 @@ if [ "$ED" != 4 ] && [ ! -e "$M/shell-bash-1" ] && [ -x /bin/bash ]; then
             *) continue ;;
         esac
         [ -d "$h" ] || continue
-        own=$(stat -c %u:%g "$h")
-        if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
-            if [ -f "$h/.bashrc" ]; then
-                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+        # (as the user, see as_owner)
+        if ! as_owner "$h" grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+            if as_owner "$h" test -f "$h/.bashrc"; then
+                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' \
+                    | as_owner "$h" tee -a "$h/.bashrc" >/dev/null
             else
-                cp /etc/skel/.bashrc "$h/.bashrc"
+                as_owner "$h" cp /etc/skel/.bashrc "$h/.bashrc"
             fi
-            chown "$own" "$h/.bashrc"
         fi
-        if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
-            cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+        if ! as_owner "$h" test -f "$h/.profile" && ! as_owner "$h" test -f "$h/.bash_profile" \
+           && [ -f /etc/skel/.profile ]; then
+            as_owner "$h" cp /etc/skel/.profile "$h/.profile"
         fi
     done
     sed -i -E 's|^SHELL=(/usr)?/bin/(dash|sh)$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null
@@ -1212,14 +1258,13 @@ fi
 if [ ! -e "$M/logo-1" ] && [ -f /etc/fastfetch/config.jsonc ]; then
     homes | while IFS=: read -r u h; do
         [ -d "$h" ] || continue
-        own=$(stat -c %u:%g "$h")
-        c="$h/.config/fastfetch/config.jsonc"
-        if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
-            cp -f "$c" "$c.old"
-        fi
-        mkdir -p "$h/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
-        chown -R "$own" "$h/.config/fastfetch"
-        rm -f "$h/.config/zyvon/logo-off"
+        # (as the user, see as_owner)
+        as_owner "$h" sh -c 'c="$1/.config/fastfetch/config.jsonc"
+            if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
+                cp -f "$c" "$c.old"
+            fi
+            mkdir -p "$1/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
+            rm -f "$1/.config/zyvon/logo-off"' sh "$h"
     done
     : > "$M/logo-1"
     say "new zyvon logo on for every user"
@@ -3314,6 +3359,16 @@ if [ "$EDITION" = 2 ]; then
         [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
     echo "[✓] Edition 2 sshd enabled"
+else
+    # Editions 1, 3, 4: sshd off (the installer's --ssh turns it on).
+    # Debian's postinst enabled it while installing openssh-server. This
+    # must be systemctl disable: it keeps deb-systemd-helper's state files,
+    # so openssh-server upgrades see the unit as disabled and leave it off
+    # (deb-systemd-helper purge would make the next upgrade enable it again).
+    for u in ssh.service ssh.socket ssh-keygen.service sshd-keygen.service; do
+        [ -f /usr/lib/systemd/system/\$u ] && systemctl disable --quiet \$u 2>/dev/null || true
+    done
+    echo "[✓] Edition $EDITION: sshd off"
 fi
 
 # No SSH host keys in the image: every machine (live or installed) makes its

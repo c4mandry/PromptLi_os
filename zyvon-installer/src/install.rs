@@ -208,6 +208,7 @@ fn install_steps(
 
     // ── Basic system configuration ───────────────────────
     progress("Writing configuration");
+    remove_live_only_files(target_dir);
     write_hostname(target_dir, &opts.hostname)?;
     write_fstab(target_dir, &parts)?;
     write_keymap(target_dir, &opts.keymap)?;
@@ -225,9 +226,14 @@ fn install_steps(
     apply_drivers(target_dir, &opts.drivers);
 
     // ── sshd (--ssh / server edition): reachable out of the box ──
+    // Without --ssh it is off, as the summary says, even when the image
+    // has it enabled (the images up to 1.42.1/2.6.1/3.6.1/4.7.1 do:
+    // Debian's postinst enables it in every edition).
     if opts.ssh {
         progress("Enabling sshd");
         enable_sshd(target_dir);
+    } else {
+        disable_sshd(target_dir);
     }
 
     // ── Fresh installs are NORM mode (fastfetch shows it) ──
@@ -436,6 +442,34 @@ fn enable_sshd(root: &Path) {
     );
 }
 
+/// Files that belong to the live session only. zyvon-live.conf stops SSH
+/// password logins for the live account (its password is published); the
+/// installed system has the user's own account and password instead.
+const LIVE_ONLY_FILES: &[&str] = &["etc/ssh/sshd_config.d/zyvon-live.conf"];
+
+fn remove_live_only_files(root: &Path) {
+    for f in LIVE_ONLY_FILES {
+        let _ = std::fs::remove_file(root.join(f));
+    }
+}
+
+/// Turn sshd off on the target the way `systemctl disable ssh` does: remove
+/// the links that start it. (Debian's upgrade scripts see the missing links
+/// and keep it off.)
+fn disable_sshd(root: &Path) {
+    let sys = root.join("etc/systemd/system");
+    for link in [
+        "multi-user.target.wants/ssh.service",
+        "sockets.target.wants/ssh.socket",
+        "sshd.service",
+    ] {
+        let p = sys.join(link);
+        if p.is_symlink() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Is there a real serial chip at ttyS0 (servers, IPMI, VMs)? On most PCs
 /// the kernel lists the port as "uart:unknown": nothing is there.
 fn has_serial_port() -> bool {
@@ -548,6 +582,15 @@ fn check_options(opts: &InstallOptions, live_root: &Path) -> io::Result<()> {
     if opts.password.is_empty() {
         return bad("the user password must not be empty".to_string());
     }
+    // A password anyone can guess must never sit behind sshd: with SSH on
+    // (Server edition, --ssh) refuse it, also BEFORE the disk is wiped.
+    if opts.ssh
+        && let Some(why) = weak_password(&opts.password, &opts.username)
+    {
+        return bad(format!(
+            "SSH is on, so the password must be your own ({why}): set one with --password or in the Password step"
+        ));
+    }
     let keymap = opts.keymap.trim();
     if !keymap.is_empty() && !valid_keymap(keymap) {
         return bad(format!("invalid keymap {keymap:?}: a name such as us, de, fi or et"));
@@ -612,6 +655,24 @@ pub fn valid_username(u: &str) -> bool {
         && u.len() <= 32
         && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
         && u != "root"
+}
+
+/// Passwords of the live accounts, current and older. They are published,
+/// so they count as known to everyone.
+const PRESET_PASSWORDS: &[&str] = &["zyvon", "zyvun", "promptli"];
+
+/// Why *password* is one anyone can guess (empty, a published preset, or
+/// the user name), or None when it is the user's own.
+pub fn weak_password(password: &str, username: &str) -> Option<&'static str> {
+    if password.is_empty() {
+        Some("it is empty")
+    } else if PRESET_PASSWORDS.iter().any(|p| password.eq_ignore_ascii_case(p)) {
+        Some("it is the published preset")
+    } else if password.eq_ignore_ascii_case(username) {
+        Some("it is the user name")
+    } else {
+        None
+    }
 }
 
 /// `chpasswd` inside the target, with "name:password" on stdin (never on a
@@ -956,5 +1017,72 @@ mod username_tests {
         for u in ["", "root", "Ufi", "1abc", "-abc", "a b", "a'b", "a;rm", "$(x)", "ü", "abcdefghijklmnopqrstuvwxyz0123456"] {
             assert!(!valid_username(u), "{u:?} should be rejected");
         }
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::{disable_sshd, weak_password};
+
+    #[test]
+    fn guessable_passwords_are_weak() {
+        for (pw, user) in [
+            ("", "ufi"),
+            ("zyvon", "zyvon"),
+            ("zyvon", "ufi"),
+            ("ZyVoN", "ufi"),
+            ("zyvun", "ufi"),
+            ("promptli", "ufi"),
+            ("ufi", "ufi"),
+            ("UFI", "ufi"),
+        ] {
+            assert!(weak_password(pw, user).is_some(), "{pw:?} for {user} should be weak");
+        }
+    }
+
+    #[test]
+    fn own_passwords_are_accepted() {
+        for (pw, user) in [("correct horse", "zyvon"), ("zyvon2026!", "ufi"), ("ufi", "zyvon"), (" zyvon ", "ufi")] {
+            assert_eq!(weak_password(pw, user), None, "{pw:?} for {user} should be accepted");
+        }
+    }
+
+    #[test]
+    fn disable_sshd_removes_only_the_ssh_links() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("zyvon-sshd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sys = root.join("etc/systemd/system");
+        std::fs::create_dir_all(sys.join("multi-user.target.wants")).unwrap();
+        std::fs::create_dir_all(sys.join("sockets.target.wants")).unwrap();
+        symlink("/usr/lib/systemd/system/ssh.service", sys.join("multi-user.target.wants/ssh.service")).unwrap();
+        symlink("/usr/lib/systemd/system/ssh.socket", sys.join("sockets.target.wants/ssh.socket")).unwrap();
+        symlink("/usr/lib/systemd/system/ssh.service", sys.join("sshd.service")).unwrap();
+        symlink("/usr/lib/systemd/system/gpm.service", sys.join("multi-user.target.wants/gpm.service")).unwrap();
+
+        disable_sshd(&root);
+
+        assert!(!sys.join("multi-user.target.wants/ssh.service").is_symlink());
+        assert!(!sys.join("sockets.target.wants/ssh.socket").is_symlink());
+        assert!(!sys.join("sshd.service").is_symlink());
+        assert!(sys.join("multi-user.target.wants/gpm.service").is_symlink());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn live_only_sshd_dropin_is_removed() {
+        use super::remove_live_only_files;
+        let root = std::env::temp_dir().join(format!("zyvon-live-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = root.join("etc/ssh/sshd_config.d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("zyvon-live.conf"), "Match User zyvon\n").unwrap();
+        std::fs::write(d.join("50-local.conf"), "Port 2222\n").unwrap();
+
+        remove_live_only_files(&root);
+
+        assert!(!d.join("zyvon-live.conf").exists());
+        assert!(d.join("50-local.conf").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
