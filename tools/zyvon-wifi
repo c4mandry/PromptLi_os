@@ -15,6 +15,8 @@
 # wpa_supplicant joins the networks and systemd-networkd gets the address:
 # both are on every zyvon system that has Wi-Fi tools. Where NetworkManager
 # runs, it is asked instead (nmcli), so the two never fight over the card.
+# When it is installed later (GNOME and KDE bring it), its service runs
+# `zyvon-wifi handover` first: it gets the saved networks and the card.
 #
 # POSIX sh. Passwords: only in /etc/wpa_supplicant (root, 0600), never on a
 # command line, never printed.
@@ -176,30 +178,57 @@ X
 }
 address() { ip -4 -o addr show dev "$IF" scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }'; }
 
+# NetworkManager's saved connections for this network
+nm_saved() {
+    nmcli -t -f UUID,TYPE connection show 2>/dev/null | sed -n 's/:802-11-wireless$//p' | while read -r _u; do
+        [ "$(nmcli -e no -g 802-11-wireless.ssid connection show "$_u" 2>/dev/null)" = "$1" ] && say "$_u"
+    done
+}
+nm_join() {   # <name> <password>
+    # nmcli keeps a password that is saved and ignores the new one: a known
+    # network is set up afresh, and is put back when that fails.
+    _dir=/etc/NetworkManager/system-connections; _keep=$(mktemp -d) || return 1
+    if [ -n "$2" ]; then
+        for _id in $(nm_saved "$1"); do
+            _file=$(nmcli -e no -t -f UUID,FILENAME connection show | sed -n "s/^$_id://p")
+            case "$_file" in "$_dir"/*) cp -p "$_file" "$_keep/" && nmcli connection delete uuid "$_id" >/dev/null 2>&1 ;; esac
+        done
+        # (--ask reads the password from standard input, not the command line)
+        printf '%s\n' "$2" | nmcli --ask device wifi connect "$1" >/dev/null 2>&1
+    else nmcli device wifi connect "$1" >/dev/null 2>&1; fi
+    _rc=$?
+    if [ "$_rc" = 0 ]; then say "Connected to $1 ($(address)). It is joined again at every start."
+    else
+        warn "could not join $1 (wrong password?)"
+        # The failed one stays saved otherwise, with the wrong password.
+        [ -z "$2" ] || for _id in $(nm_saved "$1"); do nmcli connection delete uuid "$_id" >/dev/null 2>&1; done
+        for _file in "$_keep"/*; do
+            [ -e "$_file" ] && cp -p "$_file" "$_dir/" && nmcli connection load "$_dir/${_file##*/}" >/dev/null 2>&1
+        done
+    fi
+    rm -rf "$_keep"
+    [ "$_rc" = 0 ]
+}
 join() {   # <name> <password>
     if [ -n "$2" ] && { [ ${#2} -lt 8 ] || [ ${#2} -gt 64 ]; }; then
         warn "a Wi-Fi password has 8 to 63 characters"; return 1
     fi
-    if nm; then
-        # (--ask reads the password from standard input, not the command line)
-        if [ -n "$2" ]; then printf '%s\n' "$2" | nmcli --ask device wifi connect "$1" >/dev/null 2>&1
-        else nmcli device wifi connect "$1" >/dev/null 2>&1; fi && { say "Connected to $1."; return 0; }
-        warn "could not join $1 (wrong password?)"; return 1
-    fi
+    if nm; then nm_join "$1" "$2"; return; fi
     command -v wpa_supplicant >/dev/null 2>&1 || die "wpa_supplicant is missing: sudo pkx -i wpasupplicant iw (with a cable)"
     wake
     _c=$(conf_of "$IF"); [ ! -e "$_c" ] || cp -p "$_c" "$_c.before"
     write_conf "$1" "$2"; write_network
     networkctl reload 2>/dev/null
-    _since=$(date '+%F %T')
     systemctl enable --quiet "wpa_supplicant@$IF.service" 2>/dev/null
     systemctl restart "wpa_supplicant@$IF.service" || { warn "wpa_supplicant did not start"; back_out; return 1; }
+    # (this run's messages only: the try before may have had the wrong password)
+    _run=$(systemctl show -p InvocationID --value "wpa_supplicant@$IF.service")
     _w=0; _st=""
     while [ "$_w" -lt 40 ]; do      # 20 seconds to join
         _st=$(state wpa_state)
         [ "$_st" = COMPLETED ] && [ "$(state ssid | real_names)" = "$1" ] && break
         _st=""      # (not yet, or still the network from before)
-        journalctl -q -u "wpa_supplicant@$IF" --since "$_since" 2>/dev/null | grep -qE 'WRONG_KEY|pre-shared key may be incorrect|SAE.*(mismatch|failed)' && { _st=KEY; break; }
+        journalctl -q "_SYSTEMD_INVOCATION_ID=$_run" 2>/dev/null | grep -qE 'WRONG_KEY|pre-shared key may be incorrect|SAE.*(mismatch|failed)' && { _st=KEY; break; }
         sleep 0.5; _w=$((_w + 1))
     done
     case "$_st" in
@@ -245,6 +274,79 @@ cmd_choose() {
     join "$_name" "$_p"
 }
 
+# ── To NetworkManager ───────────────────────────────────────────────
+# Networks nearby that take WPA3 only: one name (hex) a line.
+wpa3_only() {   # <card>
+    ip link set "$1" up 2>/dev/null
+    for _t in 1 2 3; do _o=$(iw dev "$1" scan 2>/dev/null) && break; sleep 2; done
+    printf '%s\n' "$_o" | awk '
+        function out() { if (name != "") { if (sae && !psk) only[name] = 1; if (psk) both[name] = 1 } }
+        /^BSS / { out(); name = ""; sae = 0; psk = 0 }
+        /^\tSSID: / { name = substr($0, 8) }
+        /Authentication suites: / { if (/SAE/) sae = 1; if (/PSK/) psk = 1 }
+        END { out(); for (n in only) if (!(n in both)) print n }' | real_names |
+    while IFS= read -r _o; do hex "$_o"; printf '\n'; done
+}
+handover() {
+    _d=/etc/NetworkManager/system-connections; _tab=$(printf '\t')
+    for _c in /etc/wpa_supplicant/wpa_supplicant-*.conf; do
+        # (only files of this tool: one you wrote yourself stays in charge)
+        head -n 1 "$_c" 2>/dev/null | grep -q '(zyvon-wifi)$' || continue
+        _if=$(basename "$_c" .conf); _if=${_if#wpa_supplicant-}
+        mkdir -p "$_d"
+        # (NetworkManager only joins those by itself when it is told so)
+        _w3=$(wpa3_only "$_if")
+        # Each network: name (hex), priority, name (bytes), name, password.
+        # The last two as a key file writes them; "-" is no password.
+        LC_ALL=C awk '
+            BEGIN { for (i = 0; i < 256; i++) { x = sprintf("%02x", i); num[x] = i; chr[x] = sprintf("%c", i) } }
+            function esc(s,   o, i, k) {
+                o = ""
+                for (i = 1; i <= length(s); i++) {
+                    k = substr(s, i, 1)
+                    o = o (k == "\\" ? "\\\\" : k == " " ? "\\s" : k == "\t" ? "\\t" : k == "\n" ? "\\n" : k == "\r" ? "\\r" : k)
+                }
+                return o
+            }
+            { sub(/^[ \t]+/, "") }
+            /^network=\{/ { h = ""; p = "-"; r = 0 }
+            /^ssid=/ { h = substr($0, 6) }
+            /^priority=/ { r = substr($0, 10) + 0 }
+            /^psk=/ { p = substr($0, 5); if (p ~ /^".*"$/) p = substr(p, 2, length(p) - 2); p = esc(p) }
+            /^\}/ {
+                b = ""; t = ""
+                for (i = 1; i < length(h); i += 2) { x = substr(h, i, 2); b = b num[x] ";"; t = t chr[x] }
+                if (h != "") printf "%s\t%d\t%s\t%s\t%s\n", h, r, b, esc(t), p
+            }' "$_c" |
+        while IFS="$_tab" read -r _h _r _b _t _p; do
+            _f="$_d/zyvon-$_h.nmconnection"
+            [ ! -e "$_f" ] || continue
+            # A key file is UTF-8 or it is not read at all; a name need not be.
+            printf '%s' "$_t" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || _t="Wi-Fi $_h"
+            (
+                umask 077
+                exec > "$_f"
+                say "[connection]"; say "id=$_t"; say "uuid=$(cat /proc/sys/kernel/random/uuid)"
+                say "type=wifi"; say "autoconnect-priority=$_r"; say ""
+                say "[wifi]"; say "mode=infrastructure"; say "ssid=$_b"; say ""
+                _k=wpa-psk; printf '%s\n' "$_w3" | grep -qx "$_h" && _k=sae
+                [ "$_p" = - ] || { say "[wifi-security]"; say "key-mgmt=$_k"; say "psk=$_p"; say ""; }
+                say "[ipv4]"; say "method=auto"; say ""; say "[ipv6]"; say "method=auto"
+            ) || exit 1
+        done || { warn "could not hand the Wi-Fi networks of $_if to NetworkManager (disk full?)"; continue; }
+        say "NetworkManager has the saved Wi-Fi networks of $_if now."
+        rm -f "$_c" "$NET"
+        systemctl disable --quiet --now "wpa_supplicant@$_if.service" 2>/dev/null
+        networkctl reload 2>/dev/null
+        ip addr flush dev "$_if" 2>/dev/null; ip link set "$_if" down 2>/dev/null
+    done
+    # The image keeps wpa_supplicant's shared service off (nothing used it);
+    # NetworkManager cannot use a Wi-Fi card without it.
+    _m=/etc/systemd/system/wpa_supplicant.service
+    if [ "$(readlink "$_m" 2>/dev/null)" = /dev/null ]; then rm -f "$_m"; systemctl daemon-reload 2>/dev/null; fi
+    return 0
+}
+
 # ── Commands ────────────────────────────────────────────────────────
 CMD=${1:-}
 case "$CMD" in
@@ -261,6 +363,9 @@ case "$CMD" in
             install -D -m 644 "$NET" "$2$NET"
         done
         exit 0 ;;
+    handover)
+        [ "$(id -u)" = 0 ] || die "NetworkManager's service runs this"
+        handover; exit 0 ;;
 esac
 IF=$(card) || { [ "$CMD" = status ] && { say "No Wi-Fi card."; exit 1; }; die "this computer has no Wi-Fi card, or it has no driver (zyvon-driver)"; }
 command -v iw >/dev/null 2>&1 || nm || die "iw is missing: sudo pkx -i wpasupplicant iw (with a cable)"
@@ -297,7 +402,11 @@ case "$CMD" in
         [ -s "$(conf_of "$IF")" ] || die "no network saved yet: zyvon-wifi"
         wake; systemctl enable --quiet --now "wpa_supplicant@$IF.service" && say "Wi-Fi is on." ;;
     status)
-        if nm; then nmcli -t -f NAME,DEVICE connection show --active | sed -n "s/:$IF\$//p" | sed 's/^/Connected to /'; exit 0; fi
+        if nm; then
+            _s=$(nmcli -t -f NAME,DEVICE connection show --active | sed -n "s/:$IF\$//p" | sed 's/\\\([:\\]\)/\1/g' | head -1)
+            if [ -n "$_s" ]; then say "Connected to $_s ($(address))."; exit 0; fi
+            say "Not connected ($IF)."; exit 1
+        fi
         _s=$(iw dev "$IF" link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p' | real_names)
         if [ -n "$_s" ]; then say "Connected to $_s ($(address))."
         else say "Not connected ($IF)."; exit 1; fi ;;

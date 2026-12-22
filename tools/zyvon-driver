@@ -99,6 +99,8 @@ pci_name() {
     _d=$(printf '%s' "$_l" | cut -d'"' -f6)
     case "$_d" in *"["*"]"*) _d=${_d##*"["}; _d=${_d%%"]"*} ;; esac
     _d=$(printf '%s' "$_d" | sed -E 's# / .*##; s/ Rev\. .*//')
+    # (QEMU's own card has no name in the list of devices)
+    [ "$_v $_d" != "Vendor 1234 Device 1111" ] || { _v=QEMU; _d="virtual graphics"; }
     if [ -n "$_d" ]; then printf '%s %s\n' "$_v" "$_d" | cut -c1-44; else printf 'device %s\n' "$1"; fi
 }
 bound() { [ -e "$1/driver" ] && basename "$(readlink -f "$1/driver")"; }
@@ -450,11 +452,13 @@ apt_do() {
             case "$_k" in
                 rc) echo "$_a" > "$T/rc" ;;
                 dlstatus) bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_tx: downloading" ;;
-                pmstatus) case "$_a" in
-                        *dkms*) bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_tx: building it for your kernel (minutes)" ;;
-                        *) case "$_tx" in removing*) _m=$_tx ;; *) _m="$_tx: installing" ;; esac
-                            bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_m" ;;
-                    esac ;;
+                pmstatus)
+                    case "$_tx:$_a" in
+                        removing*) _m=$_tx ;;
+                        *dkms*) _m="$_tx: building it for your kernel (minutes)" ;;
+                        *) _m="$_tx: installing" ;;
+                    esac
+                    bar "$(printf '%.0f' "$_p" 2>/dev/null || echo 0)" "$_m" ;;
             esac
         done
     [ "$(cat "$T/rc")" = 0 ]
@@ -607,7 +611,7 @@ nv_check() {
 nv_remove() {
     _old=$(nv_packages)
     # shellcheck disable=SC2086
-    [ -z "$_old" ] || { nv_only purge $_old && apt_do "the NVIDIA driver" purge $_old; } || return 1
+    [ -z "$_old" ] || { nv_only purge $_old && apt_do "removing the NVIDIA driver" purge $_old; } || return 1
     nv_drop_repo
 }
 
@@ -869,9 +873,11 @@ cmd_pending() {
     elif [ "$_t" -ge 3 ]; then
         rm -f "$STATE/pending" "$STATE/tries"
         echo "Some drivers could not be installed. See: sudo zyvon-driver" | wall 2>/dev/null
-        return 1
+        _gave_up=1
     fi
-    return 0
+    # Nothing left to wait for: the timer need not look again every minute.
+    [ -e "$STATE/pending" ] || systemctl stop --no-block zyvon-driver-pending.timer 2>/dev/null
+    return "${_gave_up:-0}"
 }
 cmd_list() { detect; awk -F'|' '{ printf "%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $6 }' "$T/list"; }
 
