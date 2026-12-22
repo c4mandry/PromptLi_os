@@ -131,13 +131,18 @@ chk zyvon-session "[ -x /usr/local/bin/zyvon-session ] && sh -n /usr/local/bin/z
 chk console-font-24 "[ -f /usr/share/consolefonts/zyvon24.psf.gz ] && grep -q \"WANT=24\" /usr/local/bin/zyvon-console-font"
 case "$ED" in
   2)
-    # Server: the letters fonts (Cyrillic, Greek, all European Latin), and a UTF-8 locale that exists.
-    chk console-letters "( for s in 16 24 32; do f=/usr/share/consolefonts/zyvon\$s.psf.gz; zcat \$f | grep -aq Ж && zcat \$f | grep -aq λ && zcat \$f | grep -aq ł || exit 1; done )"
-    chk locale-utf8 "grep -qx LANG=C.UTF-8 /etc/locale.conf && sh -n /etc/profile.d/zyvon-locale.sh"
-    chk locale-ssh-fallback "env -i LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 /bin/sh -c \". /etc/profile.d/zyvon-locale.sh; /usr/bin/env\" > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl" ;;
+    # Server: the letters fonts (Cyrillic, Greek, all European Latin).
+    chk console-letters "( for s in 16 24 32; do f=/usr/share/consolefonts/zyvon\$s.psf.gz; zcat \$f | grep -aq Ж && zcat \$f | grep -aq λ && zcat \$f | grep -aq ł || exit 1; done )" ;;
   *)
     chk console-braille "zcat /usr/share/consolefonts/zyvon16.psf.gz | grep -aq ⣿" ;;
 esac
+# A UTF-8 locale that exists (only C.UTF-8 is built in), also for an SSH
+# client that sends its own LANG/LC_*.
+chk locale-utf8 "grep -qx LANG=C.UTF-8 /etc/locale.conf && sh -n /etc/profile.d/zyvon-locale.sh"
+chk locale-ssh-fallback "env -i LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 /bin/sh -c \". /etc/profile.d/zyvon-locale.sh; /usr/bin/env\" > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl"
+if [ "$ED" = 4 ]; then
+    chk locale-fish-fallback "env -i HOME=/root PATH=/usr/bin:/bin LANG=et_EE.UTF-8 LC_ALL=et_EE.UTF-8 fish -c /usr/bin/env > /tmp/zl && grep -qx LANG=C.UTF-8 /tmp/zl && ! grep -q ^LC_ALL= /tmp/zl"
+fi
 chk mouse-setup "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service ] && grep -qF \"ConditionPathExists=!/usr/sbin/gpm\" /etc/systemd/system/zyvon-mouse-setup.service && [ -x /usr/sbin/gpm ]"
 echo ===DUXDM; pkx install duxdm >/tmp/t.log 2>&1; chk pkx-duxdm "command -v duxdm && dpkg -s duxdm" || tail -5 /tmp/t.log
 chk duxdm-ctrl-keys "duxdm --help | grep -q Ctrl+Q"
@@ -159,6 +164,15 @@ chk term-not-here "! zyvon-term auto </dev/null"
 chk term-hook-bash "grep -q \"zyvon-term auto && exit\" /etc/zyvon/bashrc && bash -n /etc/zyvon/bashrc"
 # A console login is the plain TTY; the modern terminal opens only on request.
 chk term-default-plain "zyvon-term status | grep -q \"At console login: off\" && zyvon-term status | grep -q \"plain TTY\""
+# Console keyboard: US at the login prompt, the chosen layout after login
+# (PAM runs zyvon-kb; no /dev/ttyN in this chroot, so nothing is loaded).
+chk kb-pam "grep -q \"^session.*pam_exec.so quiet /usr/local/bin/zyvon-kb --pam\" /etc/pam.d/login && ! test -e /etc/zyvon/autostart.d/15-keymap.sh"
+chk kb-help "sh -n /usr/local/bin/zyvon-kb && zyvon-kb --help | grep -q \"login prompt is always US\" && ! zyvon-kb --bogus 2>/dev/null && ! zyvon-kb xx 2>/dev/null && grep -qx XKBLAYOUT=.us. /etc/default/keyboard"
+chk kb-layout "zyvon-kb et && grep -qx ee /etc/zyvon/keymap && zcat /var/lib/zyvon/kb-user.kmap.gz | grep -q U+00f5 && grep -qx XKBLAYOUT=.us. /etc/default/keyboard && zyvon-kb | grep -q Estonian && zyvon-kb us && ! test -e /var/lib/zyvon/kb-user.kmap.gz"
+chk kb-pam-run "PAM_TYPE=open_session PAM_TTY=tty1 zyvon-kb --pam && PAM_TYPE=close_session PAM_TTY=tty1 zyvon-kb --pam"
+# -h/--help answers before any sudo; unknown arguments exit 2 (zyvon-fast
+# --help used to purge the packages).
+chk help-first "(for c in zyvon-fast zyvon-norm zyvon-mouse zyvon-migrate zyvon-console-font zyvon-tips zyvon-logo zyvon-kb zyvon-term; do \$c --help | grep -q . || exit 1; \$c --bogus >/dev/null 2>&1; [ \$? = 2 ] || exit 1; done)"
 case "$ED" in
   2)
     chk term-plain-server "! dpkg -s foot && ! dpkg -s cage" ;;
