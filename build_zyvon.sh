@@ -6,10 +6,11 @@
 # ================================================================
 set -euo pipefail
 
-# Versioning: major is set by hand and is the EDITION — 1 = fun (bash, beta
-# kernels), 2 = server (bash, sshd, nothing else), 3 = stable user (stable
-# kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
-# features/big changes; patch counts every bug fix, however small.
+# Versioning: major is set by hand and is the EDITION — 1 = Fun (bash, the
+# zyvon kernel), 2 = Server (bash, Debian kernel, sshd, no console terminal),
+# 3 = Stable (bash, Debian kernel, all drivers), 4 = Fast (fish, the zyvon
+# kernel, direct EFI-stub boot). Minor counts features/big changes; patch
+# counts every bug fix, however small.
 # VERSION: env wins; otherwise the VERSION file of the checked-out edition
 # branch (1.x … 4.x each carry one). main has none on purpose.
 if [ -z "${VERSION:-}" ] && [ -f "$(dirname "$0")/VERSION" ]; then
@@ -17,6 +18,13 @@ if [ -z "${VERSION:-}" ] && [ -f "$(dirname "$0")/VERSION" ]; then
 fi
 if [ -z "${VERSION:-}" ]; then
     echo "error: set VERSION=<edition>.<minor>.<patch> or build from an edition branch (1.x, 2.x, 3.x, 4.x)" >&2
+    exit 2
+fi
+# The major number is the edition and only 1-4 exist; the version also names
+# the build dir that is wiped below. Anything else (5.0.0, 1.42, a stray
+# space or slash) would build a mislabelled image or touch the wrong path.
+if ! [[ "$VERSION" =~ ^[1-4]\.[0-9]+\.[0-9]+([-+~][0-9A-Za-z.]+)?$ ]]; then
+    echo "error: VERSION=$VERSION: use <edition>.<minor>.<patch> with edition 1-4 (e.g. 1.42.1)" >&2
     exit 2
 fi
 EDITION="${VERSION%%.*}"
@@ -44,11 +52,15 @@ if [ -z "${ZYVON_KERNEL_DEB+set}" ]; then
             # The baseline (-march=x86-64) build; other .debs there are older
             # or CPU-specific experiments.
             _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.8-zyvon_7.3.8-2_amd64.deb}"
-            [ -f "$_kdeb" ] || _kdeb=""
-            if [ -n "$_kdeb" ]; then
-                ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
-                echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")"
-            fi ;;
+            if [ ! -f "$_kdeb" ]; then
+                # Going on would quietly give this edition Debian's kernel.
+                echo "error: edition $EDITION ships the zyvon kernel, but $_kdeb is missing." >&2
+                echo "       Set ZYVON_KERNEL_DEB=/path/to/linux-image-*-zyvon_*.deb," >&2
+                echo "       or ZYVON_KERNEL_DEB= to build with Debian's kernel." >&2
+                exit 2
+            fi
+            ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
+            echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")" ;;
     esac
 fi
 # Set to 1 when ZYVON_KERNEL_DEB bundles a custom kernel — the update
@@ -73,6 +85,8 @@ echo ""
 # /dev/pts, etc.). Build under a real filesystem (/ is ext4) instead.
 BUILD_DIR="/var/tmp/zyvon-build-${VERSION}"
 OUTPUT_DIR="${ZYVON_OUTPUT_DIR:-$HOME/zyvon-os-output}"
+# Absolute: the build cd's into BUILD_DIR before it writes the ISO here.
+OUTPUT_DIR=$(realpath -m -s -- "$OUTPUT_DIR")
 
 # Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
 # when OUTPUT_DIR points at the directory the live website serves (its
@@ -90,6 +104,27 @@ esac
 # Absolute path of this repo — captured BEFORE any `cd` so the build can
 # find sibling sources (the Rust installer binary) from anywhere.
 SCRIPT_DIR_REPO="$(cd "$(dirname "$0")" && pwd)"
+
+# The same wipe must never hit a directory that holds anything else: a
+# top-level dir, or one that is (or contains) a home, this repo or its
+# output/ (kernel .debs; the live site on the main checkout), the build dir,
+# or an input of this build.
+_out=$(realpath -m -- "$OUTPUT_DIR")
+if [ "$(dirname "$_out")" = / ]; then
+    echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR is a top-level directory; the build wipes it." >&2
+    exit 1
+fi
+_sudo_home=$(getent passwd "${SUDO_USER:-}" 2>/dev/null | cut -d: -f6 || true)
+for _keep in "$HOME" "$_sudo_home" "$SCRIPT_DIR_REPO/output" "$BUILD_DIR" "${ZYVON_KERNEL_DEB:-}" \
+             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_BOOTKEY_BIN:-}"; do
+    [ -n "$_keep" ] || continue
+    case "$(realpath -m -- "$_keep")/" in
+        "$_out"/*)
+            echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR holds $_keep; the build wipes it." >&2
+            echo "       Use a staging dir (e.g. ZYVON_OUTPUT_DIR=/var/tmp/output-$EDITION)." >&2
+            exit 1 ;;
+    esac
+done
 
 # ── Check that we are on x86_64 ──────────────────────────
 ARCH=$(uname -m)
@@ -234,7 +269,8 @@ case "$EDITION" in
         ;;
     4)
         # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
-        # minimal), zyvon-fast pre-applied for a 2-second boot.
+        # minimal). The fast boot comes from the boot profile in the hook
+        # below and zyvon-boot (direct EFI boot); zyvon-fast is NOT applied.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
@@ -389,7 +425,7 @@ apt-get purge -y -qq \
 apt-get autoremove -y --purge -qq 2>/dev/null || true
 apt-get clean -qq 2>/dev/null || true
 
-# 2. Remove the AI assistant + python-based extras.
+# 2. Remove the python-based extras (and leftovers of older releases).
 rm -rf /opt/zyvon/tools /opt/zyvon/zyvon-wallpaper.py
 rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
 rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost
@@ -415,7 +451,8 @@ done
 if dpkg -s wpasupplicant >/dev/null 2>&1; then
     rm -f /etc/systemd/system/wpa_supplicant.service
 fi
-# Plain Debian getty on tty1 (no zyvon-getty drop-in), no fbterm.
+# Six consoles as in the image; tty1 gets Debian's own agetty (the
+# zyvon-getty drop-in goes; zyvon-norm puts it back).
 mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 rm -rf /etc/systemd/system/getty@tty1.service.d
@@ -581,7 +618,10 @@ if [ -f "$INSTALLER_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/zyvon-install" "$INCLUDES/usr/local/bin/zyvon-update"
     echo "[✓] Bundled Rust installer from $INSTALLER_SRC"
 else
-    echo "[!] Warning: installer binary not found at $INSTALLER_SRC (run cargo build --release first)"
+    # Every image and update payload needs it (the payload tar would fail
+    # only after the whole ISO is built).
+    echo "ERROR: installer binary not found at $INSTALLER_SRC (run cargo build --release in zyvon-installer/ first)" >&2
+    exit 1
 fi
 
 # ── pkx: one fast package installer (apt + AUR + more) ──────
@@ -592,7 +632,8 @@ if [ -f "$PKX_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/pkx"
     echo "[✓] Bundled pkx package installer from $PKX_SRC"
 else
-    echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
+    echo "ERROR: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)" >&2
+    exit 1
 fi
 
 # ── sshd: create missing host keys right before it starts ──
@@ -684,7 +725,7 @@ if [ -n "${ZYVON_KERNEL_DEB:-}" ]; then
 fi
 
 # ── OS identity: zyvon OS, not "Debian" ────────────────
-mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib/os-release"
+mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib"
 cat > "$INCLUDES/etc/os-release" << X
 PRETTY_NAME="zyvon OS ${VERSION} (${EDITION_NAME})"
 NAME="zyvon OS"
@@ -704,7 +745,10 @@ VENDOR_URL="https://zyvon.download"
 LOGO=zyvon
 ANSI_COLOR="38;2;215;10;83"
 X
-ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
+# /usr/lib/os-release is the fallback copy readers try when /etc has none;
+# point it at ours. (It was mkdir'ed before, so every image had a
+# directory there with the link inside it.)
+ln -sfn ../../etc/os-release "$INCLUDES/usr/lib/os-release"
 
 # Everything else that names the system: lsb_release/screenfetch-style
 # tools (/etc/lsb-release), remote logins (/etc/issue.net) and dpkg's
@@ -1665,7 +1709,7 @@ cat > "$INCLUDES/usr/local/bin/zyvon-fetch" << 'X'; chmod +x "$INCLUDES/usr/loca
 LOGO=/usr/share/zyvon/logo.txt
 [ -r "$LOGO" ] || exit 0
 E=$(printf '\033')
-W="$E[97m"; P="$E[38;2;215;10;108m"; R="$E[0m"
+W="${E}[97m"; P="${E}[38;2;215;10;108m"; R="${E}[0m"
 # Only PRETTY_NAME, read in a subshell: os-release also sets LOGO=zyvon,
 # which would replace the logo path above.
 PRETTY_NAME=$(. /etc/os-release 2>/dev/null; printf '%s' "$PRETTY_NAME")
@@ -2130,12 +2174,13 @@ mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/zyvon-mouse-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service"
 
 # ── zyvon-term: the modern terminal on the local console ──
-# A console login (tty1-tty12) starts foot full screen in cage: a real
-# font, true colour, emoji, mouse selection and scrollback. The plain
-# Linux console has had no scrollback since kernel 5.9 and draws only 512
-# glyphs. fbterm is NOT used anywhere: its keyboard input is broken on
-# modern kernels. foot is CPU-rendered (pixman), so no GPU driver can stop
-# it; anything that does fail leaves the plain console, once per boot.
+# On request (`zyvon-term`, or at every console login after `zyvon-term
+# on`) it starts foot full screen in cage: a real font, true colour, emoji,
+# mouse selection and scrollback. A console login itself is the plain TTY.
+# The plain Linux console has had no scrollback since kernel 5.9 and draws
+# only 512 glyphs. fbterm is NOT used anywhere: its keyboard input is
+# broken on modern kernels. foot is CPU-rendered (pixman), so no GPU driver
+# can stop it; anything that does fail leaves the plain console, once per boot.
 cat > "$INCLUDES/usr/local/bin/zyvon-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-term"
 #!/bin/sh
 # zyvon OS — the modern terminal on the local console, on request.
@@ -3159,9 +3204,9 @@ echo "  [*] Removing live-config tty autologin generator..."
 rm -f /lib/systemd/system-generators/live-config-getty-generator
 
 # ── Serial console: use the same TERM as the VGA console ──
-# serial-getty@.service defaults to TERM=vt220, which makes zsh's prompt
-# rendering unreliable (glitched prompts / wedged line editor on some
-# clients). TERM=linux gives the plain ASCII prompt everywhere.
+# serial-getty@.service defaults to TERM=vt220, which made the shell's
+# prompt rendering unreliable (glitched prompts / wedged line editor on
+# some clients). TERM=linux gives the plain ASCII prompt everywhere.
 mkdir -p /etc/systemd/system/serial-getty@.service.d
 printf '[Service]\nEnvironment=TERM=linux\n' > /etc/systemd/system/serial-getty@.service.d/term.conf
 # Installed systems boot with console=ttyS0, so systemd starts a serial login
@@ -3243,13 +3288,13 @@ ln -sf /etc/systemd/system/zyvon-cursor.service \
 
 # ── Default user: created at build time (not first boot) ──
 echo "  [*] Creating default user 'zyvon'..."
+# (Its shell and root's are set at the end of this hook, from the edition.)
 if ! id zyvon >/dev/null 2>&1; then
-    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video zyvon
+    useradd -m -G sudo,netdev,video zyvon
     echo 'zyvon:zyvon' | chpasswd
     cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
     chown -R zyvon:zyvon /home/zyvon
 fi
-chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
 # ── Optional custom kernel (opt-in via ZYVON_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
@@ -3285,7 +3330,8 @@ fi
 # ── Permissions ─────────────────────────────────────────
 echo "  [*] Fixing permissions..."
 chown -R root:root /opt/zyvon
-chmod +x /usr/local/bin/zyvon /usr/local/bin/locakhost
+chmod +x /usr/local/bin/zyvon
+[ ! -e /usr/local/bin/locakhost ] || chmod +x /usr/local/bin/locakhost
 chmod +x /usr/local/bin/pacman /usr/local/bin/zyvon-term
 # Native AUR integration: makepkg shim, apt hooks that keep the libalpm
 # databases (local + zyvon-debian sync repo) in sync, the Debian makepkg
@@ -3322,9 +3368,9 @@ usermod -s "\$DEFAULT_SHELL" zyvon 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
 # Edition 4 (Fast): fast boot profile — short systemd timeouts.
-# fish stays the shell; zyvon-fast is NOT pre-applied (it would replace
-# fish with bash). Nothing is masked: bluez ships in this edition and only
-# starts on demand anyway, so masking would break bluetooth for no boot gain.
+# zyvon-fast is NOT pre-applied (it purges the tool stack this edition
+# ships). Nothing is masked: bluez ships in this edition and only starts on
+# demand anyway, so masking would break bluetooth for no boot gain.
 if [ "$EDITION" = 4 ]; then
     mkdir -p /etc/systemd/system.conf.d
     cat > /etc/systemd/system.conf.d/10-fastboot.conf << 'FB'
@@ -3427,14 +3473,29 @@ echo ""
 
 lb build 2>&1 | tee "$BUILD_DIR/build.log"
 
+ISO_OUTPUT=$(find . -maxdepth 2 -name '*.iso' -print -quit)
+if [ -z "$ISO_OUTPUT" ]; then
+    echo "ERROR: lb build made no ISO (see $BUILD_DIR/build.log)." >&2
+    exit 1
+fi
+# The hook only warns when the bundled kernel does not install, and keeps
+# Debian's: that image is not the edition, and its payload would hand out
+# Debian's kernel files as the new kernel. The release is the one the .deb
+# installs (linux-image-<release>), as the hook reads it.
+KERNEL_RELEASE=""
+if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
+    _kpkg=$(dpkg-deb -f "$ZYVON_KERNEL_DEB" Package 2>/dev/null || true)
+    KERNEL_RELEASE=${_kpkg#linux-image-}
+    if [ -z "$KERNEL_RELEASE" ] || [ ! -f "$BUILD_DIR/chroot/boot/vmlinuz-$KERNEL_RELEASE" ] \
+        || [ ! -d "$BUILD_DIR/chroot/lib/modules/$KERNEL_RELEASE" ]; then
+        echo "ERROR: the bundled kernel (${_kpkg:-unreadable .deb}) is not in the image; see \"Custom kernel\" in $BUILD_DIR/build.log." >&2
+        exit 1
+    fi
+fi
+
 # Copy output
 mkdir -p "$OUTPUT_DIR"
-ISO_OUTPUT=$(find . -maxdepth 2 -name '*.iso' -print -quit)
-if [ -n "$ISO_OUTPUT" ]; then
-    cp "$ISO_OUTPUT" "$OUTPUT_DIR/$ISO_NAME.iso"
-else
-    echo "WARNING: no ISO found in build tree."
-fi
+cp "$ISO_OUTPUT" "$OUTPUT_DIR/$ISO_NAME.iso"
 
 # ── Update payload ──────────────────────────────────────
 # The self-updater (zyvon-update --apply) downloads this SMALL tarball
@@ -3447,7 +3508,7 @@ UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
-# the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
+# the chroot (edition 2 has no locakhost: it ships without python3).
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/zram-generator.conf etc/systemd/system/earlyoom.service.d etc/tmpfiles.d/zyvon-memory.conf \
@@ -3489,7 +3550,7 @@ case "$EDITION" in
         UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost"
         ;;
     4)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fish \
+        UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost etc/fish \
           usr/local/bin/zyvon-boot usr/local/bin/zyvon-bootkey usr/local/bin/zyvon-recovery \
           etc/systemd/system/zyvon-bootkey.service etc/systemd/system/zyvon-recovery.service \
           etc/systemd/system/zyvon-boot-sync.service etc/grub.d/01_zyvon \
@@ -3501,11 +3562,8 @@ esac
 # kernel out when it is "unchanged since the last release" stranded every
 # machine that skipped the release which brought it: e.g. 1.40.0 -> 1.41.1
 # would keep the old promptli kernel forever. ~230 MB more per update.
+# (KERNEL_RELEASE was checked right after lb build.)
 KERNEL_IN_PAYLOAD="$ZYVON_KERNEL_SHIPPED"
-KERNEL_RELEASE=""
-if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E -- '-zyvon' | head -1 || true)
-fi
 if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
     UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
 fi
@@ -3555,10 +3613,13 @@ fi
 # matches the freshly built ISO + update payload (sha256 + size recomputed).
 ISO_PATH="$OUTPUT_DIR/$ISO_NAME.iso"
 if [ -f "$ISO_PATH" ]; then
-    case "$EDITION" in
-        1|4) KERNEL_NOTE="Kernel ${KERNEL_RELEASE:-7.x} (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU" ;;
-        *)   KERNEL_NOTE="Debian 13 stable kernel (${KERNEL_RELEASE:-linux-image-amd64}) with the full driver set" ;;
-    esac
+    # What this image really ships (KERNEL_RELEASE is set only when the
+    # zyvon kernel made it into the image), not what the edition usually has.
+    if [ -n "$KERNEL_RELEASE" ]; then
+        KERNEL_NOTE="Kernel $KERNEL_RELEASE (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU"
+    else
+        KERNEL_NOTE="Debian 13 stable kernel (linux-image-amd64) with the full driver set"
+    fi
     ISO_SHA=$(sha256sum "$ISO_PATH" | cut -d' ' -f1)
     ISO_SIZE=$(stat -c %s "$ISO_PATH")
     ISO_DATE=$(date -u +%Y-%m-%d)
@@ -3590,11 +3651,11 @@ if [ -f "$ISO_PATH" ]; then
     "AUR upgrades for real: pacman -Syu / pkx -Syu compare installed vs AUR versions and rebuild only outdated packages (pacman -Sua, -Qua; --devel for -git packages)",
     "Fixed Debian 13's makepkg git source bug (git clone ---mirror) — every -git AUR package failed before",
     "Go and Rust AUR packages build: Go fetches the toolchain a module needs, Rust uses rustup when no toolchain is installed; Python packages install where Debian's python3 finds them",
-    "pacman -Ss / -Si search and show Debian AND the AUR; pkx 0.7.0 routes Arch names (python-foo, gtk3, …) through the same resolver",
+    "pacman -Ss / -Si search and show Debian AND the AUR; pkx routes Arch names (python-foo, gtk3, …) through the same resolver",
     "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (bash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
     "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
-    "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; kernel files only ship when the kernel changed",
+    "FAST UPDATES: pkx -Syu downloads a small update payload (tar.zst) instead of the full ISO; on the editions with the zyvon kernel, the kernel always comes with it",
     "$KERNEL_NOTE",
     "Minimal, bloat-free base — no window manager, no desktop environment; Rust TUI installer (zyvon-install)",
     "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)"
@@ -3621,8 +3682,10 @@ fi
 
 # The web server (running as the invoking user, not root) must be able to
 # write enrollments.jsonl + latest.json into this directory.
+# Everything in it is this build's (it was wiped at the start), and the
+# manifests are latest-N.json / latest-VERSION.json on editions 2-4.
 OUT_OWNER="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
-chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DIR" "$OUTPUT_DIR/$ISO_NAME.iso" "$OUTPUT_DIR/latest.json" "$UPDATE_PATH" 2>/dev/null || true
+chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DIR" "$OUTPUT_DIR"/* 2>/dev/null || true
 
 echo ""
 echo "================================================"

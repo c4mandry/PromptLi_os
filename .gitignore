@@ -12,9 +12,9 @@ output/
 
 # Compiled Rust binaries (build from zyvon-installer/ and pkx/; releases
 # carry the binaries — they never go into git)
-zyvon-install
-zyvon-install
+/zyvon-install
 zyvon-installer/target/
+zyvon-bootkey/target/
 pkx/target
 
 # local screenshots / scratch
@@ -29,4 +29,3 @@ __pycache__/
 .DS_Store
 # pytest cache
 .pytest_cache/
-zyvon-bootkey/target/

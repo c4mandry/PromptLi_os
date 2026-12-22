@@ -84,12 +84,14 @@ fn run_update(args: &[String]) -> i32 {
     // Plain `zyvon-update` is the whole update, exactly `pkx -Syu`, so it
     // does not matter which of the two people type. pkx itself runs
     // `zyvon-update --apply` for the release part (no loop).
-    if !check && !fix_identity && !apply {
-        if let Some(pkx) = find_in_path("pkx") {
-            use std::os::unix::process::CommandExt;
-            let err = std::process::Command::new(&pkx).arg("-Syu").exec();
-            eprintln!("zyvon-update: could not start pkx ({err}); updating without it");
-        }
+    if !check
+        && !fix_identity
+        && !apply
+        && let Some(pkx) = find_in_path("pkx")
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&pkx).arg("-Syu").exec();
+        eprintln!("zyvon-update: could not start pkx ({err}); updating without it");
     }
     // Machine state from install time (site URL used for the release layer).
     let state: Option<crate::common::InstallState> =

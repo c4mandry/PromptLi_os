@@ -22,20 +22,6 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
 /// Default website base URL used for enrollment.
 pub const DEFAULT_SITE_URL: &str = "https://zyvon.download";
 
-// The running OS version. Looked up in order of authority:
-//   1. /etc/profile.d/zyvon-version.sh — written at install time and
-//      refreshed by every release payload. Survives a base-files-clobbered
-//      os-release and works under sudo.
-//   2. /etc/zyvon/zyvon-os-release — the branded guard copy.
-//   3. ZYVON_VERSION env (set at login from file 1). Only a fallback: it
-//      keeps the version of the moment you logged in, so after an update
-//      it is stale until the next login (`--check` then reported the
-//      release just installed as new, and a root shell re-applied it).
-//   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
-// Without this chain, a clobbered os-release made the updater compute an
-// edition like "13" from the Debian version — the edition guard then
-// blocked ALL updates silently ("pacman -Syu does nothing").
-
 /// Parse `ZYVON_VERSION=<ver>` from a profile.d-style shell file.
 pub fn version_from_profile_sh(content: &str) -> Option<String> {
     for line in content.lines() {
@@ -49,6 +35,20 @@ pub fn version_from_profile_sh(content: &str) -> Option<String> {
     None
 }
 
+/// The running OS version. Looked up in order of authority:
+///
+/// 1. /etc/profile.d/zyvon-version.sh — written at install time and
+///    refreshed by every release payload. Survives a base-files-clobbered
+///    os-release and works under sudo.
+/// 2. /etc/zyvon/zyvon-os-release — the branded guard copy.
+/// 3. ZYVON_VERSION env (set at login from file 1). Only a fallback: it
+///    keeps the version of the moment you logged in, so after an update
+///    it is stale until the next login.
+/// 4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
+///
+/// Without this chain, a clobbered os-release made the updater compute an
+/// edition like "13" from the Debian version — the edition guard then
+/// blocked ALL updates silently ("pacman -Syu does nothing").
 pub fn distro_version() -> String {
     let read = |p: &str| std::fs::read_to_string(p).ok();
     version_from_sources(

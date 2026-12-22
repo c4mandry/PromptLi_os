@@ -115,11 +115,11 @@ pub fn run_fix_identity() -> io::Result<i32> {
     }
 
     // Preferred: the branded guard copy shipped since 1.35.0.
-    if std::path::Path::new("/etc/zyvon/zyvon-os-release").is_file() {
-        if proc::run("/usr/local/bin/zyvon-os-release-restore", &[]).is_ok() {
-            println!("✓ Restored /etc/os-release from the zyvon guard copy.");
-            return Ok(0);
-        }
+    if std::path::Path::new("/etc/zyvon/zyvon-os-release").is_file()
+        && proc::run("/usr/local/bin/zyvon-os-release-restore", &[]).is_ok()
+    {
+        println!("✓ Restored /etc/os-release from the zyvon guard copy.");
+        return Ok(0);
     }
 
     // Fallback for older installs: rebuild the key fields from the version

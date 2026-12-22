@@ -334,10 +334,10 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     // /etc/default/keyboard; replace it with a real file or the keyboard
     // write below would clobber the KEYMAP we just set.
     let vconsole = root.join("etc/vconsole.conf");
-    if let Ok(meta) = std::fs::symlink_metadata(&vconsole) {
-        if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&vconsole);
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(&vconsole)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&vconsole);
     }
     // The LOGIN console stays on US/POSIX (predictable, dead-key-free) so the
     // password prompt can never be scrambled by a regional layout. The user's
@@ -383,7 +383,7 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
              d /run/lock 1777 root root -\n\
              L+ /etc/mtab - - - - ../proc/self/mounts\n\
              L+ /etc/default/locale - - - - ../locale.conf\n\
-             f /etc/vconsole.conf 0644 root root - KEYMAP=us\\nFONT=zyvon16\\n\n".to_string(),
+             f /etc/vconsole.conf 0644 root root - KEYMAP=us\\nFONT=zyvon16\\n\n",
     )?;
     Ok(())
 }
@@ -849,26 +849,23 @@ fn install_log(msg: &str) {
 }
 
 fn install_updater_files(root: &Path) -> io::Result<()> {
-    // zyvon OS updates through the Debian package managers: `apt upgrade`
-    // and `pacman -Syu` (which the pacman wrapper maps to apt). We do NOT ship
-    // a separate ISO-download updater — instead we make sure the standard apt
-    // update timers are in place so the system self-updates like any Debian.
-
-    // apt-daily + apt-daily-upgrade are enabled by default in Debian; just
-    // ensure they aren't masked (in case an earlier build masked them).
+    // Updates are `pkx -Syu` (= pacman -Syu = zyvon-update): apt for the
+    // Debian packages, then the zyvon release payload. Debian's own apt
+    // timers stay as on any Debian: apt-daily + apt-daily-upgrade are
+    // enabled by default; just make sure they aren't masked (in case an
+    // earlier build masked them).
     for masked in ["apt-daily.timer", "apt-daily-upgrade.timer"] {
         let p = root.join("etc/systemd/system").join(masked);
         // If it's a symlink to /dev/null (mask), remove it to unmask.
-        if let Ok(meta) = std::fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                let dst = std::fs::read_link(&p).unwrap_or_default();
-                if dst == std::path::Path::new("/dev/null") {
-                    let _ = std::fs::remove_file(&p);
-                }
+        if let Ok(meta) = std::fs::symlink_metadata(&p)
+            && meta.file_type().is_symlink()
+        {
+            let dst = std::fs::read_link(&p).unwrap_or_default();
+            if dst == std::path::Path::new("/dev/null") {
+                let _ = std::fs::remove_file(&p);
             }
         }
     }
-    let _ = root;
     Ok(())
 }
 

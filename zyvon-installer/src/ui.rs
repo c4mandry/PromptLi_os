@@ -618,6 +618,7 @@ fn menu_prev(s: &mut ListState, len: usize) {
 
 // ── Drawing ──────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn draw_menu(
     f: &mut ratatui::Frame,
     screen: Screen,

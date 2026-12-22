@@ -145,7 +145,7 @@ make olddefconfig >/dev/null
 # Sanity check the headline options actually took.
 for opt in CONFIG_SCHED_BORE=y CONFIG_HZ=1000 CONFIG_PREEMPT=y CONFIG_DEFAULT_BBR=y \
            CONFIG_LRU_GEN=y CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y CONFIG_ZERO_CALL_USED_REGS=y \
-           CONFIG_KMALLOC_PARTITION_RANDOM=y CONFIG_INPUT_MOUSEDEV=y 'CONFIG_LOCALVERSION="-zyvon"'; do
+           CONFIG_KMALLOC_PARTITION_RANDOM=y CONFIG_INPUT_MOUSEDEV=y "CONFIG_LOCALVERSION=\"$ZYVON_LOCALVERSION\""; do
     grep -qx "$opt" .config || die "config option missing after olddefconfig: $opt"
 done
 log "config OK (BORE, PREEMPT, HZ=1000, BBR, hardening)"
