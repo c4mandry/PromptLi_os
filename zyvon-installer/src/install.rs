@@ -1069,7 +1069,7 @@ mod password_tests {
     #[test]
     fn live_only_sshd_dropin_is_removed() {
         use super::remove_live_only_files;
-        let root = std::env::temp_dir().join(format!("zyvon-live-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("zyvon-live-sshd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let d = root.join("etc/ssh/sshd_config.d");
         std::fs::create_dir_all(&d).unwrap();
