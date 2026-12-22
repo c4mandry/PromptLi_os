@@ -107,6 +107,9 @@ printf 'wrong-password\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1 &&
 [ "$(nmcli -s -g 802-11-wireless-security.psk connection show 'Kodu võrk: 2.4')" = not-the-password ] && ok "and what was saved before is back" || bad "after a failed join: $(nmcli -t -f NAME connection show | tr '\n' ' ')"
 printf 'õige-parool "1" \\x\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1; rc=$?
 { [ $rc = 0 ] && ip -4 addr show "$ME" | grep -q '10\.9\.1\.'; } && ok "join with a new password" || bad "join: rc=$rc $(cat "$D/o"); $(nmcli -t -f NAME connection show | tr '\n' ' ')"
+"$W" off >/dev/null; "$W" list 2>&1 | grep -q 'Wi-Fi is off' && ok "off, through NetworkManager" || bad "off: $("$W" list 2>&1)"
+"$W" on >/dev/null; for _ in $(seq 30); do "$W" status 2>/dev/null | grep -q '10\.9' && break; sleep 1; done
+"$W" status | grep -q '10\.9' && ok "on, through NetworkManager" || bad "on: $("$W" status)"
 "$W" forget 'Kodu võrk: 2.4' >/dev/null && ! nmcli -t -f NAME connection show | grep -q '^Kodu' && ok "forget, through NetworkManager" || bad "forget: $(nmcli -t -f NAME connection show | tr '\n' ' ')"
 
 [ "$fails" -eq 0 ] && echo "all Wi-Fi checks passed" || { echo "$fails FAILED"; exit 1; }
