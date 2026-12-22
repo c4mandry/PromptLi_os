@@ -1741,8 +1741,10 @@ end
 
 # Useful aliases (the same as the bash config).
 alias ..='cd ..'
-alias ll='ls -l'
-alias la='ls -la'
+alias ...='cd ../..'
+alias ....='cd ../../..'
+alias ll='ls -lh'
+alias la='ls -lah'
 alias reload='exec fish'
 X
 fi
