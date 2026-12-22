@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.6.0"
+PACMAN_WRAPPER_VERSION="3.7.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -2361,6 +2361,10 @@ install_pkgs() {
         case "$_pkg" in */*) _repo="${_pkg%%/*}"; _pkg="${_pkg#*/}" ;; esac
         _pkg="${_pkg%%[<>=]*}"
         [ -n "$_pkg" ] || continue
+        # Arch's names for NVIDIA's driver (zyvon-driver installs it).
+        if [ -z "$_repo" ] && [ "$PACMAN_ASDEPS" -eq 0 ]; then
+            case "$_pkg" in nvidia|nvidia-open|nvidia-dkms|nvidia-open-dkms|nvidia-lts|nvidia-open-lts) _pkg=nvidia-driver ;; esac
+        fi
 
         if pkg_installed "$_pkg"; then
             if grep -qx "$_pkg" "$AUR_LIST" 2>/dev/null && [ "$PACMAN_NEEDED" -eq 0 ]; then
@@ -2378,9 +2382,10 @@ install_pkgs() {
             *)
                 if [ -z "$_repo" ] && [ "$_dlonly" -eq 0 ] && [ -f "/usr/share/zyvon/extras/$_pkg.sh" ]; then
                     log ":: installing $_pkg with the zyvon install script"
-                    if sh "/usr/share/zyvon/extras/$_pkg.sh" && pkg_installed "$_pkg"; then
-                        continue
-                    fi
+                    sh "/usr/share/zyvon/extras/$_pkg.sh"; _rc=$?
+                    [ "$_rc" -eq 0 ] && pkg_installed "$_pkg" && continue
+                    # (4: that script is the only good source)
+                    [ "$_rc" -eq 4 ] && { warn "could not install '$_pkg'"; _failed=1; continue; }
                     warn "the zyvon install script for $_pkg failed — trying other sources"
                 fi ;;
         esac

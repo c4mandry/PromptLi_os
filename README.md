@@ -43,6 +43,23 @@ GitHub release assets.
 `pkx` (`pkx/`) is the single front door: apt, then the AUR, then deb-get, then
 Chaotic-AUR.
 
+## Drivers and Wi-Fi
+
+`zyvon-driver` (`tools/zyvon-driver`) lists the hardware and what it is missing,
+and installs that after asking. The installer's Drivers step uses it too.
+
+- NVIDIA's driver comes from NVIDIA's repositories: branch 620 (open modules)
+  for Turing and newer, 580 for Maxwell to Volta; older cards stay on nouveau.
+- What the user set is left alone: a driver in use, NVIDIA's `.run` installer, a
+  `Driver` line in the X configuration, modules switched off in `modprobe.d`,
+  held packages, and `/etc/zyvon/driver.conf` (`GPU=keep`, `GPU=open`, `SKIP="…"`).
+- `zyvon-driver rebuild` runs after every zyvon update (`zyvon-migrate`): module
+  lists and DKMS modules for the kernels installed. `zyvon-driver.service` starts
+  the open driver when a kernel has no NVIDIA module.
+
+`zyvon-wifi` (`tools/zyvon-wifi`) joins Wi-Fi networks with wpa_supplicant and
+systemd-networkd, or asks NetworkManager where that runs.
+
 ## Build
 
 ```sh
@@ -68,3 +85,7 @@ dependency chain, a C++ build that needs headers, a `-git` package, yay as a
 normal user, upgrade detection, deb-get and removal. Always use
 `tests/safe-chroot.sh` and `tests/safe-rm.sh`; never bind-mount the host
 `/dev` into a test root.
+
+`tests/zyvon-driver.sh` and `tests/pacman-wrapper-*.sh` run anywhere, offline.
+`tests/zyvon-wifi-hwsim.sh` joins real access points on simulated radios: only in
+a throw-away VM.

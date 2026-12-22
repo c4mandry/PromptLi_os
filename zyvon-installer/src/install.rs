@@ -27,7 +27,8 @@ pub struct InstallOptions {
 }
 
 /// Hardware driver groups and the packages they own. All groups ship in the
-/// base image; the installer purges the ones the user deselected (offline).
+/// base image (not on the Server edition); the installer purges the ones the
+/// user deselected (offline). What is downloaded: see drivers.rs.
 pub const DRIVER_GROUPS: &[(&str, &[&str])] = &[
     ("wifi", &["wpasupplicant", "iw", "wireless-tools"]),
     ("bluetooth", &["bluez"]),
@@ -223,7 +224,15 @@ fn install_steps(
 
     // ── Hardware drivers (offline; purge deselected groups) ──
     progress("Applying driver selection");
-    apply_drivers(target_dir, &opts.drivers);
+    // The Wi-Fi network joined here comes along, with its tools.
+    let mut chosen = opts.drivers.clone();
+    if crate::drivers::wifi_in_use() {
+        if !chosen.iter().any(|d| d == "wifi") {
+            chosen.push("wifi".to_string());
+        }
+        crate::drivers::copy_wifi(target_dir);
+    }
+    apply_drivers(target_dir, &chosen);
 
     // ── sshd (--ssh / server edition): reachable out of the box ──
     // Without --ssh it is off, as the summary says, even when the image
@@ -247,6 +256,21 @@ fn install_steps(
     // ── Enable the update daemon/service on the target ────
     progress("Enabling updater");
     install_updater_files(target_dir)?;
+
+    // ── Drivers from the internet (NVIDIA, …) ─────────────
+    // After the bootloader: the system starts whatever happens here.
+    let downloads = crate::drivers::downloads(&chosen);
+    if !downloads.is_empty() {
+        progress(&format!("Installing drivers: {}", downloads.join(", ")));
+        let said = crate::drivers::install_into(
+            target_dir,
+            &downloads,
+            // (\r: the line before this one is replaced)
+            |p| progress(&format!("\r{p}")),
+            install_log,
+        );
+        progress(&format!("\r{said}"));
+    }
 
     // ── Enrollment callback to the website (best-effort) ──
     progress("Registering with server");

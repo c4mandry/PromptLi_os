@@ -1,0 +1,17 @@
+# Only where kernel modules are built on this PC (NVIDIA's driver): it keeps
+# nouveau off, so when its module is missing for the kernel that started,
+# nothing would drive the screen. zyvon-driver boot repairs that or starts
+# the open driver. Everywhere else this unit does not run at all.
+[Unit]
+Description=zyvon: a graphics driver for this kernel
+Documentation=https://zyvon.download/info#drivers
+ConditionPathIsDirectory=/var/lib/dkms
+After=systemd-udev-trigger.service systemd-modules-load.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/zyvon-driver boot
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
