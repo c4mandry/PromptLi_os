@@ -57,6 +57,7 @@ enum Screen {
     RootPassword,
     Keymap,
     Timezone,
+    Ssh,
     Review,
     Done,
 }
@@ -83,10 +84,11 @@ static MENU: &[MenuItem] = &[
     MenuItem { label: "Drivers", desc: "Hardware driver groups: wifi, bluetooth, audio. Deselected groups are removed at install time (offline).", target: Screen::Drivers, action: MenuAction::Open },
     MenuItem { label: "Hostname", desc: "The machine's network name.", target: Screen::Hostname, action: MenuAction::Open },
     MenuItem { label: "Username", desc: "Primary user account (gets sudo).", target: Screen::Username, action: MenuAction::Open },
-    MenuItem { label: "Password", desc: "Password for the primary user.", target: Screen::Password, action: MenuAction::Open },
+    MenuItem { label: "Password", desc: "Password for the primary user. With SSH on (Server edition) it must be your own: not zyvon, not the user name.", target: Screen::Password, action: MenuAction::Open },
     MenuItem { label: "Root password", desc: "Empty locks the root account — sudo only.", target: Screen::RootPassword, action: MenuAction::Open },
     MenuItem { label: "Keyboard", desc: "Console keymap (et, us, fi, de, …) — pick from the list or type your own.", target: Screen::Keymap, action: MenuAction::Open },
     MenuItem { label: "Timezone", desc: "System timezone — pick from common zones or type one.", target: Screen::Timezone, action: MenuAction::Open },
+    MenuItem { label: "SSH", desc: "Log in to this machine over the network. Off by default, except on the Server edition.", target: Screen::Ssh, action: MenuAction::Open },
     MenuItem { label: "Review & install", desc: "Show the final configuration before anything is written.", target: Screen::Review, action: MenuAction::Open },
     MenuItem { label: "Install now", desc: "Start installing with the current settings. The target disk is erased!", target: Screen::Review, action: MenuAction::Install },
 ];
@@ -130,9 +132,20 @@ enum Edit {
     Cancel,
 }
 
-pub fn run(disks: Vec<Disk>) -> io::Result<Option<Config>> {
+/// State of the open text field beyond its text.
+#[derive(Default)]
+struct EditState {
+    /// The first entry of a new password, while it is typed a second time.
+    first: Option<String>,
+    /// The two password entries differed.
+    mismatch: bool,
+    /// The last Enter was refused: the value breaks the rule shown.
+    refused: bool,
+}
+
+pub fn run(disks: Vec<Disk>, cfg: Config) -> io::Result<Option<Config>> {
     let mut terminal = init_terminal()?;
-    let result = run_loop(&mut terminal, disks);
+    let result = run_loop(&mut terminal, disks, cfg);
     cleanup_terminal(&mut terminal)?;
     result
 }
@@ -158,15 +171,16 @@ fn cleanup_terminal(_t: &mut Term) -> io::Result<()> {
     Ok(())
 }
 
-fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>> {
-    let mut cfg = Config::default();
+fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Result<Option<Config>> {
     let mut screen = Screen::Menu;
     let mut menu_state = ListState::default();
     menu_state.select(Some(0));
-    let mut disk_sel = 0usize;
+    // The cursor starts on the first disk that can be installed to.
+    let mut disk_sel = disks.iter().position(|d| d.usable()).unwrap_or(0);
     let mut picker_sel = 0usize;
     let mut driver_sel = 0usize;
     let mut input = Input::None;
+    let mut ed = EditState::default();
     let mut progress_lines: Vec<String> = Vec::new();
     let mut frames: u64 = 0;
     tui_debug("run_loop started");
@@ -174,7 +188,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
     loop {
         terminal.draw(|f| match screen {
             Screen::Done => draw_done(f, &progress_lines),
-            _ => draw_menu(f, screen, &menu_state, &cfg, &disks, &input, disk_sel, picker_sel, driver_sel),
+            _ => draw_menu(f, screen, &menu_state, &cfg, &disks, &input, &ed, disk_sel, picker_sel, driver_sel),
         })?;
         frames += 1;
 
@@ -201,53 +215,22 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
         }
 
         // ── Text input routing (before generic navigation) ──
-        let mut consumed = false;
         if let Input::Text(buf) = &mut input {
-            let mut edit = edit_text(buf, key);
-            // An invalid username is not accepted: the box stays open and
-            // shows the rule (see draw_text_prompt).
-            if matches!(edit, Edit::Commit)
-                && matches!(screen, Screen::Username)
-                && !crate::install::valid_username(buf.trim())
-            {
-                edit = Edit::Keep;
-            }
-            match edit {
-                Edit::Keep => consumed = true,
-                Edit::Commit | Edit::Cancel => {
-                    if let Edit::Commit = edit {
-                        match screen {
-                            Screen::Hostname => cfg.hostname = buf.trim().to_string(),
-                            Screen::Username => cfg.username = buf.trim().to_string(),
-                            Screen::Password => {
-                                let v = buf.trim().to_string();
-                                if !v.is_empty() {
-                                    cfg.password = v;
-                                }
-                            }
-                            Screen::RootPassword => cfg.root_password = buf.trim().to_string(),
-                            Screen::Keymap => {
-                                let v = buf.trim().to_ascii_lowercase();
-                                if !v.is_empty() {
-                                    cfg.keymap = v;
-                                }
-                            }
-                            Screen::Timezone => {
-                                let v = buf.trim().to_string();
-                                if !v.is_empty() {
-                                    cfg.timezone = v;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+            match edit_text(buf, key) {
+                Edit::Keep => ed.refused = false,
+                Edit::Cancel => {
                     input = Input::None;
+                    ed = EditState::default();
                     screen = Screen::Menu;
-                    consumed = true;
+                }
+                Edit::Commit => {
+                    if commit_text(screen, buf, &mut cfg, &mut ed) {
+                        input = Input::None;
+                        ed = EditState::default();
+                        screen = Screen::Menu;
+                    }
                 }
             }
-        }
-        if consumed {
             continue;
         }
 
@@ -270,12 +253,20 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     if item.action == MenuAction::Install {
                         if cfg.disk.is_empty() {
                             screen = Screen::Disk; // no disk chosen yet — go pick one
+                        } else if password_blocks_install(&cfg) {
+                            screen = Screen::Password; // SSH is on: set your own first
+                        } else if needs_review(&disks, &cfg.disk) {
+                            // Data on the disk, or more than one disk to pick
+                            // from: show what gets erased first.
+                            screen = Screen::Review;
                         } else {
                             start_install(terminal, &mut cfg, &mut progress_lines);
                             screen = Screen::Done;
                         }
                     } else {
                         screen = item.target;
+                        input = editor_for(screen, &cfg);
+                        picker_sel = picker_start(screen, &cfg);
                     }
                 }
                 _ => {}
@@ -292,8 +283,11 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     }
                 }
                 KeyCode::Enter => {
-                    if let Some(d) = disks.get(disk_sel) {
+                    // A disk in use (the live medium, mounted, …) cannot be
+                    // chosen; the screen says why.
+                    if let Some(d) = disks.get(disk_sel).filter(|d| d.usable()) {
                         cfg.disk = d.name.clone();
+                        cfg.disk_info = d.describe();
                         screen = Screen::Menu;
                     }
                 }
@@ -317,8 +311,23 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                 KeyCode::Char('q') => return Ok(None),
                 KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
                 KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k')
-                | KeyCode::Char('y') | KeyCode::Char('n') => cfg.swap = !cfg.swap,
+                | KeyCode::Char(' ') => cfg.swap = !cfg.swap,
+                KeyCode::Char('y') => cfg.swap = true,
+                KeyCode::Char('n') => cfg.swap = false,
                 KeyCode::Enter => screen = Screen::Menu,
+                _ => {}
+            },
+            Screen::Ssh => match key.code {
+                KeyCode::Char('q') => return Ok(None),
+                KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
+                KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k')
+                | KeyCode::Char(' ') => cfg.ssh = !cfg.ssh,
+                KeyCode::Char('y') => cfg.ssh = true,
+                KeyCode::Char('n') => cfg.ssh = false,
+                KeyCode::Enter => {
+                    // SSH on needs a password of your own: ask for it now.
+                    screen = if password_blocks_install(&cfg) { Screen::Password } else { Screen::Menu };
+                }
                 _ => {}
             },
             Screen::Drivers => {
@@ -346,15 +355,20 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
             Screen::Hostname
             | Screen::Username
             | Screen::Password
-            | Screen::RootPassword => {
-                // These screens activate text input on any printable key.
-                if let KeyCode::Char(c) = key.code {
-                    let initial = current_value(screen, &cfg);
-                    let mut buf = initial;
+            | Screen::RootPassword => match key.code {
+                // (These screens normally open straight into the editor.)
+                KeyCode::Esc | KeyCode::Left => screen = Screen::Menu,
+                KeyCode::Enter => input = editor_for(screen, &cfg),
+                KeyCode::Char(c) => {
+                    let mut buf = match editor_for(screen, &cfg) {
+                        Input::Text(b) => b,
+                        Input::None => String::new(),
+                    };
                     buf.push(c);
                     input = Input::Text(buf);
                 }
-            }
+                _ => {}
+            },
             Screen::Keymap => {
                 match key.code {
                     KeyCode::Char('q') => return Ok(None),
@@ -375,10 +389,8 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                         }
                     }
                     KeyCode::Char(c) => {
-                        // Typing anything switches to the custom editor.
-                        let mut buf = cfg.keymap.clone();
-                        buf.push(c);
-                        input = Input::Text(buf);
+                        // Typing anything starts a custom value.
+                        input = Input::Text(c.to_string());
                     }
                     _ => {}
                 }
@@ -402,9 +414,7 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                         }
                     }
                     KeyCode::Char(c) => {
-                        let mut buf = cfg.timezone.clone();
-                        buf.push(c);
-                        input = Input::Text(buf);
+                        input = Input::Text(c.to_string());
                     }
                     _ => {}
                 }
@@ -415,8 +425,14 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     screen = Screen::Menu;
                 }
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    start_install(terminal, &mut cfg, &mut progress_lines);
-                    screen = Screen::Done;
+                    if cfg.disk.is_empty() {
+                        screen = Screen::Disk; // nothing chosen yet
+                    } else if password_blocks_install(&cfg) {
+                        screen = Screen::Password; // SSH is on: set your own first
+                    } else {
+                        start_install(terminal, &mut cfg, &mut progress_lines);
+                        screen = Screen::Done;
+                    }
                 }
                 _ => {}
             },
@@ -426,6 +442,122 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
             },
         }
     }
+}
+
+/// "Install now" starts at once only on a machine with one usable disk
+/// that holds nothing; otherwise the review screen shows the disk first.
+fn needs_review(disks: &[Disk], chosen: &str) -> bool {
+    let usable = disks.iter().filter(|d| d.usable()).count();
+    let blank = disks
+        .iter()
+        .any(|d| d.name == chosen && d.contents == "no partitions");
+    usable != 1 || !blank
+}
+
+/// Text screens open straight into their editor: names with the current
+/// value to change, passwords empty (never shown, never appended to).
+fn editor_for(screen: Screen, cfg: &Config) -> Input {
+    match screen {
+        Screen::Hostname => Input::Text(cfg.hostname.clone()),
+        Screen::Username => Input::Text(cfg.username.clone()),
+        Screen::Password | Screen::RootPassword => Input::Text(String::new()),
+        _ => Input::None,
+    }
+}
+
+/// The keymap and time zone lists open on the current value ("custom…"
+/// when it is not in the list).
+fn picker_start(screen: Screen, cfg: &Config) -> usize {
+    let (presets, current) = match screen {
+        Screen::Keymap => (KEYMAP_PRESETS, cfg.keymap.as_str()),
+        Screen::Timezone => (TIMEZONE_PRESETS, cfg.timezone.as_str()),
+        _ => return 0,
+    };
+    presets.iter().position(|p| *p == current).unwrap_or(presets.len())
+}
+
+/// Take the text typed on a settings screen. Returns false while the field
+/// stays open: the value breaks the screen's rule, or a new password still
+/// has to be typed a second time.
+fn commit_text(screen: Screen, buf: &mut String, cfg: &mut Config, ed: &mut EditState) -> bool {
+    use crate::install::{timezone_exists, valid_hostname, valid_keymap, valid_username};
+    if matches!(screen, Screen::Password | Screen::RootPassword) {
+        // Passwords are taken as typed (no trimming) and typed twice.
+        let typed = std::mem::take(buf);
+        return match ed.first.take() {
+            None if typed.is_empty() => {
+                // Nothing typed: the user password stays as it is; an empty
+                // root password leaves root login disabled.
+                if screen == Screen::RootPassword {
+                    cfg.root_password.clear();
+                }
+                true
+            }
+            None => {
+                ed.first = Some(typed);
+                ed.mismatch = false;
+                false
+            }
+            Some(first) if first == typed => {
+                if screen == Screen::Password {
+                    cfg.password = typed;
+                } else {
+                    cfg.root_password = typed;
+                }
+                true
+            }
+            Some(_) => {
+                ed.mismatch = true;
+                false
+            }
+        };
+    }
+    let v = buf.trim().to_string();
+    let ok = match screen {
+        Screen::Hostname => valid_hostname(&v),
+        Screen::Username => valid_username(&v),
+        Screen::Keymap => v.is_empty() || valid_keymap(&v.to_ascii_lowercase()),
+        Screen::Timezone => v.is_empty() || timezone_exists(std::path::Path::new("/"), &v),
+        _ => true,
+    };
+    if !ok {
+        ed.refused = true;
+        return false;
+    }
+    match screen {
+        Screen::Hostname => cfg.hostname = v,
+        Screen::Username => cfg.username = v,
+        Screen::Keymap if !v.is_empty() => cfg.keymap = v.to_ascii_lowercase(),
+        Screen::Timezone if !v.is_empty() => cfg.timezone = v,
+        _ => {}
+    }
+    true
+}
+
+/// The rule shown under a text field, and whether to show it as an error.
+fn field_hint(screen: Screen, ed: &EditState) -> Option<(&'static str, bool)> {
+    match screen {
+        Screen::Username => Some(("lowercase letters, digits, _ or -, starting with a letter", ed.refused)),
+        Screen::Hostname => Some(("letters, digits and -, at most 63 characters", ed.refused)),
+        Screen::Keymap => Some(("a keymap name such as us, de, fi or et", ed.refused)),
+        Screen::Timezone => Some(("a time zone such as Europe/Tallinn or UTC", ed.refused)),
+        Screen::Password | Screen::RootPassword if ed.mismatch => {
+            Some(("the two entries did not match: type the password again", true))
+        }
+        Screen::Password if ed.first.is_none() => {
+            Some(("Enter with nothing typed keeps the current password", false))
+        }
+        Screen::RootPassword if ed.first.is_none() => {
+            Some(("Enter with nothing typed leaves root login disabled", false))
+        }
+        _ => None,
+    }
+}
+
+/// SSH will be on and the password is one anyone can guess: the install
+/// does not start, the Password step opens instead.
+fn password_blocks_install(cfg: &Config) -> bool {
+    cfg.ssh && crate::install::weak_password(&cfg.password, &cfg.username).is_some()
 }
 
 fn current_value(screen: Screen, cfg: &Config) -> String {
@@ -464,10 +596,25 @@ fn start_install(terminal: &mut Term, cfg: &mut Config, lines: &mut Vec<String>)
         let _ = terminal.draw(|f| draw_progress(f, lines));
     });
     match result {
-        Ok(_) => lines.push("✓ Done. Remove the install medium and reboot.".to_string()),
-        Err(e) => lines.push(format!("✗ ERROR: {e}")),
+        Ok(_) => {
+            lines.push("✓ Done. Remove the install medium and reboot.".to_string());
+            cfg.installed = true;
+        }
+        Err(e) => {
+            lines.push(format!("✗ ERROR: {e}"));
+            cfg.install_error = Some(e.to_string());
+        }
     }
-    cfg.installed = true;
+    // Keys pressed while it ran must not dismiss the result unread.
+    drain_input();
+}
+
+fn drain_input() {
+    while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+        if event::read().is_err() {
+            break;
+        }
+    }
 }
 
 fn menu_next(s: &mut ListState, len: usize) {
@@ -488,6 +635,7 @@ fn menu_prev(s: &mut ListState, len: usize) {
 
 // ── Drawing ──────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn draw_menu(
     f: &mut ratatui::Frame,
     screen: Screen,
@@ -495,6 +643,7 @@ fn draw_menu(
     cfg: &Config,
     disks: &[Disk],
     input: &Input,
+    ed: &EditState,
     disk_sel: usize,
     picker_sel: usize,
     driver_sel: usize,
@@ -520,16 +669,23 @@ fn draw_menu(
         Screen::Disk => draw_disk_select(f, chunks[1], disks, cfg, disk_sel),
         Screen::Layout => draw_layout(f, chunks[1], cfg),
         Screen::Swap => draw_swap(f, chunks[1], cfg),
+        Screen::Ssh => draw_ssh(f, chunks[1], cfg),
         Screen::Drivers => draw_drivers(f, chunks[1], cfg, driver_sel),
-        Screen::Hostname => draw_text_prompt(f, chunks[1], "Hostname", cfg, input),
-        Screen::Username => draw_text_prompt(f, chunks[1], "Username", cfg, input),
-        Screen::Password => draw_text_prompt(f, chunks[1], "Password", cfg, input),
-        Screen::RootPassword => {
-            draw_text_prompt(f, chunks[1], "Root password (empty = root login disabled)", cfg, input)
-        }
+        Screen::Hostname => draw_text_prompt(f, chunks[1], screen, "Hostname", cfg, input, ed),
+        Screen::Username => draw_text_prompt(f, chunks[1], screen, "Username", cfg, input, ed),
+        Screen::Password => draw_text_prompt(f, chunks[1], screen, "Password", cfg, input, ed),
+        Screen::RootPassword => draw_text_prompt(
+            f,
+            chunks[1],
+            screen,
+            "Root password (empty = root login disabled)",
+            cfg,
+            input,
+            ed,
+        ),
         Screen::Keymap => {
             if matches!(input, Input::Text(_)) {
-                draw_text_prompt(f, chunks[1], "Console keymap (et, us, fi, …)", cfg, input)
+                draw_text_prompt(f, chunks[1], screen, "Console keymap (et, us, fi, …)", cfg, input, ed)
             } else {
                 draw_picker(
                     f,
@@ -543,7 +699,7 @@ fn draw_menu(
         }
         Screen::Timezone => {
             if matches!(input, Input::Text(_)) {
-                draw_text_prompt(f, chunks[1], "Timezone (e.g. Europe/Tallinn)", cfg, input)
+                draw_text_prompt(f, chunks[1], screen, "Timezone (e.g. Europe/Tallinn)", cfg, input, ed)
             } else {
                 draw_picker(
                     f,
@@ -576,8 +732,8 @@ fn footer_hint(screen: Screen) -> Line<'static> {
             key("↑/↓"), Span::raw(" toggle   "), key("e"), Span::raw(" EFI   "),
             key("b"), Span::raw(" BIOS   "), key("Enter"), Span::raw(" confirm"),
         ]),
-        Screen::Swap => Line::from(vec![
-            key("y/n"), Span::raw(" toggle   "), key("Enter"), Span::raw(" confirm"),
+        Screen::Swap | Screen::Ssh => Line::from(vec![
+            key("y/n"), Span::raw(" on/off   "), key("Enter"), Span::raw(" confirm"),
         ]),
         Screen::Drivers => Line::from(vec![
             key("↑/↓"), Span::raw(" select   "), key("y/n"), Span::raw(" toggle   "),
@@ -646,7 +802,7 @@ fn draw_menu_list(f: &mut ratatui::Frame, area: Rect, state: &ListState, cfg: &C
     let list = List::new(items)
         .block(list_block(" Steps (type a number to jump) "))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▶ ");
     let mut st = state.clone();
     f.render_stateful_widget(list, chunks[0], &mut st);
 
@@ -704,7 +860,7 @@ fn draw_picker(
     let list = List::new(items)
         .block(list_block(title))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▶ ");
     let mut state = ListState::default();
     state.select(Some(sel.min(presets.len())));
     let chunks = Layout::default()
@@ -726,33 +882,53 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
         .iter()
         .map(|d| {
             let chosen = if d.name == cfg.disk { "  ●" } else { "" };
-            let mut label = format!("  {:<10} {:>8}  {}{}", d.name, d.size_human(), d.model, chosen);
-            if d.removable {
-                label.push_str("  (removable)");
+            let label = format!("{:<10} {:>9}  {}{}", d.name, d.size_human(), d.kind(), chosen);
+            match &d.unusable {
+                None => ListItem::new(Line::from(Span::raw(label))),
+                // Short here ("in use"); the line below the list says why.
+                Some(why) => ListItem::new(Line::from(vec![
+                    Span::styled(label, Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("  [{}]", why.split(':').next().unwrap_or(why)), Style::default().fg(DANGER)),
+                ])),
             }
-            ListItem::new(Line::from(Span::raw(label)))
         })
         .collect();
 
-    let warning = if disks.is_empty() {
-        "No usable disks found (need ≥1 GB, non-loop)."
-    } else {
-        "WARNING: the chosen disk is completely erased."
+    // The highlighted disk: what is on it, and whether it can be chosen.
+    let sel = sel.min(disks.len().saturating_sub(1));
+    let (detail, warning) = match disks.get(sel) {
+        None => (String::new(), "No disks found.".to_string()),
+        Some(d) => match &d.unusable {
+            Some(why) => (
+                format!(" {}: {}", d.name, d.contents),
+                format!(" Cannot install to {}: {why}.", d.name),
+            ),
+            None => (
+                format!(" {}: {}", d.name, d.contents),
+                format!(" WARNING: everything on {} is erased.", d.name),
+            ),
+        },
     };
 
     let list = List::new(items)
         .block(list_block(" Select target disk "))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▶ ");
     let mut state = ListState::default();
-    state.select(Some(sel.min(disks.len().saturating_sub(1))));
+    state.select(Some(sel));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(2)])
         .split(area);
     f.render_stateful_widget(list, chunks[0], &mut state);
-    f.render_widget(Paragraph::new(Span::styled(warning, Style::default().fg(DANGER))), chunks[1]);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::raw(detail)),
+            Line::from(Span::styled(warning, Style::default().fg(DANGER))),
+        ]),
+        chunks[1],
+    );
 }
 
 fn draw_layout(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
@@ -780,6 +956,28 @@ fn draw_swap(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
     f.render_widget(Paragraph::new(text).block(list_block(" Swap ")), area);
 }
 
+fn draw_ssh(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
+    let mark = if cfg.ssh { "●" } else { "○" };
+    let mut text = vec![
+        Line::from(format!(" {mark} SSH on: log in over the network (ssh {}@{})", cfg.username, cfg.hostname)),
+        Line::from(""),
+    ];
+    if !cfg.ssh {
+        text.push(Line::from(" Leave it off if you only use this computer directly."));
+        text.push(Line::from(" To turn it on later: sudo systemctl enable --now ssh"));
+    } else {
+        let weak = password_blocks_install(cfg);
+        text.push(Line::from(Span::styled(
+            " Needs a password of your own (not zyvon, not the user name).",
+            Style::default().fg(if weak { Color::Red } else { Color::Gray }),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(text).block(list_block(" SSH ")).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 /// Driver groups selectable at install time (all shipped in the base image;
 /// deselected groups are purged offline in the chroot).
 const DRIVER_OPTIONS: &[&str] = &["wifi", "bluetooth", "audio"];
@@ -804,28 +1002,32 @@ fn draw_drivers(f: &mut ratatui::Frame, area: Rect, cfg: &Config, sel: usize) {
     f.render_widget(Paragraph::new(lines).block(list_block(" Drivers ")), area);
 }
 
-fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Config, input: &Input) {
+fn draw_text_prompt(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    screen: Screen,
+    label: &str,
+    cfg: &Config,
+    input: &Input,
+    ed: &EditState,
+) {
     let (buf, editing) = match input {
         Input::Text(b) => (b.clone(), true),
-        Input::None => {
-            let v = match label {
-                "Hostname" => cfg.hostname.clone(),
-                "Username" => cfg.username.clone(),
-                "Password" => cfg.password.clone(),
-                "Root password (empty = root login disabled)" => cfg.root_password.clone(),
-                "Console keymap (et, us, fi, …)" => cfg.keymap.clone(),
-                "Timezone (e.g. Europe/Tallinn)" => cfg.timezone.clone(),
-                _ => String::new(),
-            };
-            (v, false)
-        }
+        Input::None => (current_value(screen, cfg), false),
     };
-    let bad_user = label == "Username"
-        && editing
-        && !buf.trim().is_empty()
-        && !crate::install::valid_username(buf.trim());
-    let masked = screen_label_mask(label) && !buf.is_empty();
-    let shown = if masked { "*".repeat(buf.chars().count()) } else { buf };
+    // With SSH on, the Password step says what is not allowed (red while
+    // the password would be refused).
+    let ssh_pw_hint = (matches!(screen, Screen::Password) && cfg.ssh).then(|| {
+        let candidate = if editing && !buf.is_empty() { buf.as_str() } else { cfg.password.as_str() };
+        crate::install::weak_password(candidate, &cfg.username).is_some()
+    });
+    let password = matches!(screen, Screen::Password | Screen::RootPassword);
+    let label = if password && ed.first.is_some() {
+        format!("{label}: type it again")
+    } else {
+        label.to_string()
+    };
+    let shown = if password { "*".repeat(buf.chars().count()) } else { buf.clone() };
     let mut text = vec![
         Line::from(Span::styled(format!(" {label}"), Style::default().fg(AMBER).add_modifier(Modifier::BOLD))),
         Line::from(""),
@@ -833,22 +1035,27 @@ fn draw_text_prompt(f: &mut ratatui::Frame, area: Rect, label: &str, cfg: &Confi
         Line::from(""),
         Line::from(Span::styled("  Enter to confirm, Esc to cancel", Style::default().fg(Color::Gray))),
     ];
-    if label == "Username" && editing {
-        let bad = bad_user;
+    if password && !editing && !buf.is_empty() {
+        text[2] = Line::from(Span::styled("  •••••••• (set)", Style::default().fg(Color::Green)));
+    }
+    if editing && let Some((hint, bad)) = field_hint(screen, ed) {
         text.push(Line::from(""));
         text.push(Line::from(Span::styled(
-            "  lowercase letters, digits, _ or -, starting with a letter",
+            format!("  {hint}"),
             Style::default().fg(if bad { Color::Red } else { Color::Gray }),
         )));
     }
-    if masked && !editing {
-        text[2] = Line::from(Span::styled("  •••••••• (set)", Style::default().fg(Color::Green)));
+    if let Some(weak) = ssh_pw_hint {
+        text.push(Line::from(""));
+        text.push(Line::from(Span::styled(
+            "  SSH is on: use your own password (not zyvon, not the user name)",
+            Style::default().fg(if weak { Color::Red } else { Color::Gray }),
+        )));
     }
-    f.render_widget(Paragraph::new(text).block(list_block(" Settings ")), area);
-}
-
-fn screen_label_mask(label: &str) -> bool {
-    label.starts_with("Password") || label.starts_with("Root password")
+    f.render_widget(
+        Paragraph::new(text).block(list_block(" Settings ")).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
@@ -863,8 +1070,9 @@ fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
         })
         .collect();
     text.push(Line::from(""));
+    let target = if cfg.disk.is_empty() { "THE TARGET DISK".to_string() } else { cfg.disk.clone() };
     text.push(Line::from(Span::styled(
-        " ⚠ ALL DATA ON THE TARGET DISK WILL BE DESTROYED.",
+        format!(" ! ALL DATA ON {target} WILL BE DESTROYED."),
         Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
     )));
     text.push(Line::from(""));
@@ -924,13 +1132,19 @@ fn draw_done(f: &mut ratatui::Frame, lines: &[String]) {
     };
     let mut text: Vec<Line> = vec![header, Line::from("")];
     text.extend(lines.iter().map(|l| Line::from(Span::raw(sanitize_line(l)))));
-    if !failed {
-        text.push(Line::from(""));
+    text.push(Line::from(""));
+    if failed {
+        text.push(Line::from(" Details: /tmp/zyvon-install.log"));
+    } else {
         text.push(Line::from(" Remove the install medium and reboot."));
     }
     text.push(Line::from(""));
     text.push(Line::from(" Press Enter to exit."));
-    f.render_widget(Paragraph::new(text).block(list_block(" Done ")), f.area());
+    // Wrapped: an error message is longer than one line.
+    f.render_widget(
+        Paragraph::new(text).block(list_block(" Done ")).wrap(Wrap { trim: false }),
+        f.area(),
+    );
 }
 
 /// Handle a single key while editing text. Esc cancels (discards) the edit.
@@ -952,5 +1166,195 @@ fn edit_text(buf: &mut String, key: crossterm::event::KeyEvent) -> Edit {
 
 /// Non-interactive step printer (used by the `--disk` unattended path).
 pub fn print_step(s: &str) {
-    eprintln!("\x1b[1;38;2;217;72;0m  ▸ {}\x1b[0m", s);
+    eprintln!("\x1b[1;38;2;217;72;0m  ▶ {}\x1b[0m", s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(name: &str, contents: &str, unusable: Option<&str>) -> Disk {
+        Disk {
+            name: name.to_string(),
+            size_bytes: 64 << 30,
+            model: String::new(),
+            removable: false,
+            tran: String::new(),
+            contents: contents.to_string(),
+            unusable: unusable.map(str::to_string),
+        }
+    }
+
+    /// Type `text` and press Enter on `screen`; true when the field closed.
+    fn enter(screen: Screen, text: &str, cfg: &mut Config, ed: &mut EditState) -> bool {
+        let mut buf = text.to_string();
+        commit_text(screen, &mut buf, cfg, ed)
+    }
+
+    #[test]
+    fn a_new_password_is_typed_twice_and_replaces_the_old_one() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::Password, "s3cret pass ", &mut cfg, &mut ed));
+        assert_eq!(cfg.password, "zyvon", "set only after the second entry");
+        assert!(enter(Screen::Password, "s3cret pass ", &mut cfg, &mut ed));
+        // Exactly what was typed: not appended to the default, not trimmed.
+        assert_eq!(cfg.password, "s3cret pass ");
+    }
+
+    #[test]
+    fn mistyped_passwords_are_not_taken() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::Password, "secret", &mut cfg, &mut ed));
+        assert!(!enter(Screen::Password, "secert", &mut cfg, &mut ed));
+        assert!(ed.mismatch);
+        assert_eq!(cfg.password, "zyvon");
+        // Start over: two matching entries.
+        assert!(!enter(Screen::Password, "secret", &mut cfg, &mut ed));
+        assert!(enter(Screen::Password, "secret", &mut cfg, &mut ed));
+        assert_eq!(cfg.password, "secret");
+        // Enter alone keeps it.
+        let mut ed = EditState::default();
+        assert!(enter(Screen::Password, "", &mut cfg, &mut ed));
+        assert_eq!(cfg.password, "secret");
+    }
+
+    #[test]
+    fn root_password() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::RootPassword, "r00t", &mut cfg, &mut ed));
+        assert!(enter(Screen::RootPassword, "r00t", &mut cfg, &mut ed));
+        assert_eq!(cfg.root_password, "r00t");
+        let mut ed = EditState::default();
+        assert!(enter(Screen::RootPassword, "", &mut cfg, &mut ed));
+        assert_eq!(cfg.root_password, "", "empty = root login disabled");
+    }
+
+    #[test]
+    fn names_are_checked_on_enter() {
+        let mut cfg = Config::default();
+        let mut ed = EditState::default();
+        assert!(!enter(Screen::Hostname, "my host", &mut cfg, &mut ed));
+        assert!(ed.refused);
+        assert_eq!(cfg.hostname, "zyvon");
+        assert!(enter(Screen::Hostname, " web-01 ", &mut cfg, &mut ed));
+        assert_eq!(cfg.hostname, "web-01");
+        assert!(!enter(Screen::Username, "Admin", &mut cfg, &mut ed));
+        assert!(!enter(Screen::Keymap, "us de", &mut cfg, &mut ed));
+        assert!(enter(Screen::Keymap, "DE", &mut cfg, &mut ed));
+        assert_eq!(cfg.keymap, "de");
+        assert!(!enter(Screen::Timezone, "../../etc/passwd", &mut cfg, &mut ed));
+        assert!(enter(Screen::Timezone, "", &mut cfg, &mut ed), "empty keeps the zone");
+        assert_eq!(cfg.timezone, "UTC");
+    }
+
+    #[test]
+    fn pickers_open_on_the_current_value() {
+        let cfg = Config {
+            keymap: "fi".to_string(),
+            timezone: "Europe/Riga".to_string(),
+            ..Config::default()
+        };
+        assert_eq!(KEYMAP_PRESETS[picker_start(Screen::Keymap, &cfg)], "fi");
+        assert_eq!(TIMEZONE_PRESETS[picker_start(Screen::Timezone, &cfg)], "Europe/Riga");
+        let custom = Config { keymap: "de-latin1".to_string(), ..cfg };
+        assert_eq!(picker_start(Screen::Keymap, &custom), KEYMAP_PRESETS.len(), "custom…");
+    }
+
+    /// Draw one screen on an 80x24 console and return its text.
+    fn render(screen: Screen, disks: &[Disk], cfg: &Config, disk_sel: usize) -> String {
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let menu = ListState::default();
+        term.draw(|f| {
+            draw_menu(f, screen, &menu, cfg, disks, &Input::None, &EditState::default(), disk_sel, 0, 0)
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn disk_screen_on_an_80x24_console() {
+        let mut stick = disk(
+            "sda",
+            r#"2 partitions: iso9660 "ZYVON_1_42_1", vfat"#,
+            Some("in use: the zyvon install medium (live system)"),
+        );
+        stick.model = "SanDisk 3.2Gen1".to_string();
+        stick.tran = "usb".to_string();
+        let mut nvme = disk("nvme0n1", r#"4 partitions: vfat "SYSTEM", unformatted, ntfs "Windows", …"#, None);
+        nvme.model = "Samsung SSD 980 PRO 500GB".to_string();
+        nvme.tran = "nvme".to_string();
+        let disks = [stick, nvme];
+        let cfg = Config::default();
+        let out = render(Screen::Disk, &disks, &cfg, 1);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}");
+        }
+        assert!(out.contains("▶ nvme0n1"), "{out}");
+        assert!(out.contains("SanDisk 3.2Gen1, USB  [in use]"), "{out}");
+        assert!(out.contains("WARNING: everything on nvme0n1 is erased."), "{out}");
+        let out = render(Screen::Disk, &disks, &cfg, 0);
+        assert!(out.contains("Cannot install to sda: in use: the zyvon install medium"), "{out}");
+
+        let cfg = Config { disk: "nvme0n1".to_string(), disk_info: disks[1].describe(), ..Config::default() };
+        let out = render(Screen::Review, &disks, &cfg, 1);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}");
+        }
+        assert!(out.contains("! ALL DATA ON nvme0n1 WILL BE DESTROYED."), "{out}");
+        assert!(out.contains("Samsung SSD 980"), "{out}");
+    }
+
+    #[test]
+    fn ssh_step_on_an_80x24_console() {
+        assert!(MENU.iter().any(|m| matches!(m.target, Screen::Ssh)));
+        // The number keys reach the first ten steps: those keep their places.
+        assert!(matches!(MENU[6].target, Screen::Password));
+        assert!(matches!(MENU[9].target, Screen::Timezone));
+
+        let off = Config { ssh: false, ..Config::default() };
+        let out = render(Screen::Ssh, &[], &off, 0);
+        assert!(out.contains("○ SSH on"), "{out}");
+        assert!(!out.contains("password of your own"), "{out}");
+        assert!(!password_blocks_install(&off));
+
+        let on = Config { ssh: true, ..Config::default() };
+        let out = render(Screen::Ssh, &[], &on, 0);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}\n{}", render(Screen::Menu, &[], &on, 0));
+        }
+        assert!(out.contains("● SSH on"), "{out}");
+        assert!(out.contains("password of your own"), "{out}");
+        assert!(password_blocks_install(&on), "zyvon/zyvon behind SSH");
+        assert!(!password_blocks_install(&Config { password: "my-own-1".to_string(), ..on }));
+
+        // Every step is visible at once.
+        let out = render(Screen::Menu, &[], &off, 0);
+        for m in MENU {
+            assert!(out.contains(m.label), "{} is not on the screen:\n{out}", m.label);
+        }
+    }
+
+    #[test]
+    fn install_now_shows_the_disk_unless_it_is_the_only_blank_one() {
+        let stick = disk("sda", "2 partitions: iso9660, vfat", Some("in use: live medium"));
+        let blank = disk("vda", "no partitions", None);
+        let windows = disk("nvme0n1", "4 partitions: vfat, ntfs, …", None);
+        // A VM with one empty disk (and the stick): straight to the install.
+        assert!(!needs_review(&[stick.clone(), blank.clone()], "vda"));
+        // Data on the disk: review first.
+        assert!(needs_review(&[stick.clone(), windows.clone()], "nvme0n1"));
+        // Two disks to choose from: review first, even for the blank one.
+        assert!(needs_review(&[blank, windows, stick], "vda"));
+    }
 }

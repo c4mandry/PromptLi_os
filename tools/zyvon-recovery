@@ -35,8 +35,12 @@ check() {
 
 repair() {
     printf '\n  -- repairing packages --\n'
-    dpkg --configure -a
-    apt-get -o DPkg::Lock::Timeout=60 -y -f install
+    # No questions: this menu opens without a password, and a conffile
+    # prompt offers a root shell (Z) or a pager. Changed config files are
+    # kept, new defaults go next to them as *.dpkg-dist.
+    DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y -f install
     [ -x /usr/local/bin/pacman ] && /usr/local/bin/pacman --zyvon-selfheal
     printf '\n  done.\n'
 }

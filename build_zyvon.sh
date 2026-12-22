@@ -6,10 +6,11 @@
 # ================================================================
 set -euo pipefail
 
-# Versioning: major is set by hand and is the EDITION — 1 = fun (bash, beta
-# kernels), 2 = server (bash, sshd, nothing else), 3 = stable user (stable
-# kernel, all drivers), 4 = tiktok (fish, fast boot). Minor counts
-# features/big changes; patch counts every bug fix, however small.
+# Versioning: major is set by hand and is the EDITION — 1 = Fun (bash, the
+# zyvon kernel), 2 = Server (bash, Debian kernel, sshd, no console terminal),
+# 3 = Stable (bash, Debian kernel, all drivers), 4 = Fast (fish, the zyvon
+# kernel, direct EFI-stub boot). Minor counts features/big changes; patch
+# counts every bug fix, however small.
 # VERSION: env wins; otherwise the VERSION file of the checked-out edition
 # branch (1.x … 4.x each carry one). main has none on purpose.
 if [ -z "${VERSION:-}" ] && [ -f "$(dirname "$0")/VERSION" ]; then
@@ -17,6 +18,13 @@ if [ -z "${VERSION:-}" ] && [ -f "$(dirname "$0")/VERSION" ]; then
 fi
 if [ -z "${VERSION:-}" ]; then
     echo "error: set VERSION=<edition>.<minor>.<patch> or build from an edition branch (1.x, 2.x, 3.x, 4.x)" >&2
+    exit 2
+fi
+# The major number is the edition and only 1-4 exist; the version also names
+# the build dir that is wiped below. Anything else (5.0.0, 1.42, a stray
+# space or slash) would build a mislabelled image or touch the wrong path.
+if ! [[ "$VERSION" =~ ^[1-4]\.[0-9]+\.[0-9]+([-+~][0-9A-Za-z.]+)?$ ]]; then
+    echo "error: VERSION=$VERSION: use <edition>.<minor>.<patch> with edition 1-4 (e.g. 1.42.1)" >&2
     exit 2
 fi
 EDITION="${VERSION%%.*}"
@@ -44,11 +52,15 @@ if [ -z "${ZYVON_KERNEL_DEB+set}" ]; then
             # The baseline (-march=x86-64) build; other .debs there are older
             # or CPU-specific experiments.
             _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.8-zyvon_7.3.8-2_amd64.deb}"
-            [ -f "$_kdeb" ] || _kdeb=""
-            if [ -n "$_kdeb" ]; then
-                ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
-                echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")"
-            fi ;;
+            if [ ! -f "$_kdeb" ]; then
+                # Going on would quietly give this edition Debian's kernel.
+                echo "error: edition $EDITION ships the zyvon kernel, but $_kdeb is missing." >&2
+                echo "       Set ZYVON_KERNEL_DEB=/path/to/linux-image-*-zyvon_*.deb," >&2
+                echo "       or ZYVON_KERNEL_DEB= to build with Debian's kernel." >&2
+                exit 2
+            fi
+            ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
+            echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")" ;;
     esac
 fi
 # Set to 1 when ZYVON_KERNEL_DEB bundles a custom kernel — the update
@@ -73,6 +85,8 @@ echo ""
 # /dev/pts, etc.). Build under a real filesystem (/ is ext4) instead.
 BUILD_DIR="/var/tmp/zyvon-build-${VERSION}"
 OUTPUT_DIR="${ZYVON_OUTPUT_DIR:-$HOME/zyvon-os-output}"
+# Absolute: the build cd's into BUILD_DIR before it writes the ISO here.
+OUTPUT_DIR=$(realpath -m -s -- "$OUTPUT_DIR")
 
 # Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
 # when OUTPUT_DIR points at the directory the live website serves (its
@@ -90,6 +104,27 @@ esac
 # Absolute path of this repo — captured BEFORE any `cd` so the build can
 # find sibling sources (the Rust installer binary) from anywhere.
 SCRIPT_DIR_REPO="$(cd "$(dirname "$0")" && pwd)"
+
+# The same wipe must never hit a directory that holds anything else: a
+# top-level dir, or one that is (or contains) a home, this repo or its
+# output/ (kernel .debs; the live site on the main checkout), the build dir,
+# or an input of this build.
+_out=$(realpath -m -- "$OUTPUT_DIR")
+if [ "$(dirname "$_out")" = / ]; then
+    echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR is a top-level directory; the build wipes it." >&2
+    exit 1
+fi
+_sudo_home=$(getent passwd "${SUDO_USER:-}" 2>/dev/null | cut -d: -f6 || true)
+for _keep in "$HOME" "$_sudo_home" "$SCRIPT_DIR_REPO/output" "$BUILD_DIR" "${ZYVON_KERNEL_DEB:-}" \
+             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_BOOTKEY_BIN:-}"; do
+    [ -n "$_keep" ] || continue
+    case "$(realpath -m -- "$_keep")/" in
+        "$_out"/*)
+            echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR holds $_keep; the build wipes it." >&2
+            echo "       Use a staging dir (e.g. ZYVON_OUTPUT_DIR=/var/tmp/output-$EDITION)." >&2
+            exit 1 ;;
+    esac
+done
 
 # ── Check that we are on x86_64 ──────────────────────────
 ARCH=$(uname -m)
@@ -126,7 +161,13 @@ if findmnt -rn -o TARGET 2>/dev/null | grep -q "^$BUILD_DIR/"; then
     exit 1
 fi
 rm -rf --one-file-system "$BUILD_DIR" "$OUTPUT_DIR"
-mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
+# Plain mkdir, not -p: /var/tmp is writable by every user, and one who
+# re-creates the directory right after the rm would own the build (or the
+# output, before it is published). mkdir fails if anything is there.
+mkdir -p "$(dirname "$BUILD_DIR")" "$(dirname "$OUTPUT_DIR")"
+for d in "$BUILD_DIR" "$OUTPUT_DIR"; do
+    mkdir -m 755 "$d" || { echo "ERROR: $d still exists after rm -rf — refusing to build in it." >&2; exit 1; }
+done
 cd "$BUILD_DIR"
 
 echo "[*] Configuring live-build..."
@@ -228,7 +269,8 @@ case "$EDITION" in
         ;;
     4)
         # Fast: fish + the fun tools, lean drivers (keep firmware + wifi
-        # minimal), zyvon-fast pre-applied for a 2-second boot.
+        # minimal). The fast boot comes from the boot profile in the hook
+        # below and zyvon-boot (direct EFI boot); zyvon-fast is NOT applied.
         PKG_EXTRA="fish fastfetch fzf eza bat ripgrep fd-find zoxide btop tmux
 gpm p7zip-full $PKG_TERM
 wpasupplicant iw wireless-tools
@@ -346,6 +388,17 @@ cat > "$INCLUDES/usr/local/bin/zyvon-fast" << 'X'; chmod +x "$INCLUDES/usr/local
 # Keeps: kernel, bootloader, pacman/AUR (makedeb, mist), installer/updater,
 # networking, fastfetch, the login shell.
 set -eu
+case "${1:-}" in
+    '') ;;
+    -h|--help)
+        echo "Usage: zyvon-fast"
+        echo "FAST mode: removes the python tools, fzf, eza, bat, ripgrep, fd, zoxide,"
+        echo "btop, tmux, htop, man pages and docs, and masks optional timers."
+        echo "pacman/AUR, the installer, networking and your shell stay."
+        echo "zyvon-norm brings everything back."
+        exit 0 ;;
+    *) echo "zyvon-fast: unknown argument: $1 (zyvon-fast --help)" >&2; exit 2 ;;
+esac
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
 if [ -e /etc/zyvon/fast ]; then
@@ -372,7 +425,7 @@ apt-get purge -y -qq \
 apt-get autoremove -y --purge -qq 2>/dev/null || true
 apt-get clean -qq 2>/dev/null || true
 
-# 2. Remove the AI assistant + python-based extras.
+# 2. Remove the python-based extras (and leftovers of older releases).
 rm -rf /opt/zyvon/tools /opt/zyvon/zyvon-wallpaper.py
 rm -rf /usr/share/oh-my-zsh /usr/local/bin/starship
 rm -f /usr/local/bin/zyvon /usr/local/bin/locakhost
@@ -398,7 +451,8 @@ done
 if dpkg -s wpasupplicant >/dev/null 2>&1; then
     rm -f /etc/systemd/system/wpa_supplicant.service
 fi
-# One getty only (tty1), no fbterm — plain console login.
+# Six consoles as in the image; tty1 gets Debian's own agetty (the
+# zyvon-getty drop-in goes; zyvon-norm puts it back).
 mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 rm -rf /etc/systemd/system/getty@tty1.service.d
@@ -417,9 +471,8 @@ touch /etc/zyvon/fast
 rm -f /etc/zyvon/norm
 
 echo ""
-echo "✅ FAST mode active — python tools, docs removed;"
-echo "   pacman/AUR kept; systemd services masked; one plain getty."
-echo "   Reboot for full effect. Restore with: zyvon-norm"
+echo "FAST mode active: python tools and docs removed, optional timers masked;"
+echo "pacman/AUR kept. Reboot for full effect. Restore with: zyvon-norm"
 X
 
 cat > "$INCLUDES/usr/local/bin/zyvon-norm" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-norm"
@@ -429,6 +482,15 @@ cat > "$INCLUDES/usr/local/bin/zyvon-norm" << 'X'; chmod +x "$INCLUDES/usr/local
 # ISO when booted from it, otherwise a fresh ISO is downloaded from the
 # website.
 set -eu
+case "${1:-}" in
+    '') ;;
+    -h|--help)
+        echo "Usage: zyvon-norm"
+        echo "NORM mode: puts back what zyvon-fast removed (packages from the"
+        echo "internet, zyvon tools from the live ISO or a fresh ISO download)."
+        exit 0 ;;
+    *) echo "zyvon-norm: unknown argument: $1 (zyvon-norm --help)" >&2; exit 2 ;;
+esac
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
 if [ ! -e /etc/zyvon/fast ]; then
@@ -449,15 +511,20 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 # 2. Restore tools: live ISO first, else download the ISO.
 SQS=""
 [ -f /run/live/medium/live/filesystem.squashfs ] && SQS=/run/live/medium/live/filesystem.squashfs
+W=""
 if [ -z "$SQS" ]; then
-    ISO=/var/tmp/zyvon-restore.iso
-    MNT=/var/tmp/pl-iso-mnt
+    # A private work dir: under a fixed name in /var/tmp any local user
+    # could put their own ISO first, and it was mounted and unpacked over /.
+    W=$(mktemp -d /var/tmp/zyvon-norm.XXXXXX)
+    trap 'umount "$W/mnt" 2>/dev/null; rm -rf "$W"' EXIT
+    ISO="$W/zyvon.iso"
+    MNT="$W/mnt"
     echo "Downloading zyvon OS ISO to restore tools ..."
     # This machine's own edition — never another edition's ISO.
     ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/os-release 2>/dev/null)
     URL="https://zyvon.download/api/os/iso?edition=${ED:-1}"
-    curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL" || true
-    if [ -s "$ISO" ]; then
+    # Only a download that succeeded is used.
+    if curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL"; then
         mkdir -p "$MNT"
         mount -o loop,ro "$ISO" "$MNT" 2>/dev/null || true
         [ -f "$MNT/live/filesystem.squashfs" ] && SQS="$MNT/live/filesystem.squashfs"
@@ -472,8 +539,10 @@ if [ -n "$SQS" ]; then
         /usr/local/bin/zyvon /usr/local/bin/zyvon-term \
         /usr/local/bin/zyvon-kb 2>/dev/null || true
 fi
-umount /var/tmp/pl-iso-mnt 2>/dev/null || true
-rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
+if [ -n "$W" ]; then
+    umount "$W/mnt" 2>/dev/null || true
+    rm -rf "$W"
+fi
 
 # 3. The login shell is never changed here (bash on 1/2/3, fish on 4 —
 #    FAST mode leaves it alone too).
@@ -518,8 +587,8 @@ for KEY in PRETTY_NAME VERSION; do
 done
 
 echo ""
-echo "✅ NORM mode restored — tools back; apt timers re-enabled."
-echo "   fastfetch now shows '(norm)'. Reboot for full effect."
+echo "NORM mode restored: tools back, apt timers on."
+echo "fastfetch now shows '(norm)'. Reboot for full effect."
 X
 
 # pacman: translation wrapper — Debian packages via apt, AUR packages built
@@ -549,7 +618,10 @@ if [ -f "$INSTALLER_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/zyvon-install" "$INCLUDES/usr/local/bin/zyvon-update"
     echo "[✓] Bundled Rust installer from $INSTALLER_SRC"
 else
-    echo "[!] Warning: installer binary not found at $INSTALLER_SRC (run cargo build --release first)"
+    # Every image and update payload needs it (the payload tar would fail
+    # only after the whole ISO is built).
+    echo "ERROR: installer binary not found at $INSTALLER_SRC (run cargo build --release in zyvon-installer/ first)" >&2
+    exit 1
 fi
 
 # ── pkx: one fast package installer (apt + AUR + more) ──────
@@ -560,7 +632,8 @@ if [ -f "$PKX_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/pkx"
     echo "[✓] Bundled pkx package installer from $PKX_SRC"
 else
-    echo "[!] Warning: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)"
+    echo "ERROR: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)" >&2
+    exit 1
 fi
 
 # ── sshd: create missing host keys right before it starts ──
@@ -574,6 +647,22 @@ cat > "$INCLUDES/etc/systemd/system/ssh.service.d/zyvon-hostkeys.conf" << 'X'
 ExecStartPre=
 ExecStartPre=/usr/bin/ssh-keygen -A
 ExecStartPre=/usr/sbin/sshd -t
+X
+
+# ── sshd on the live ISO: no password logins for the live account ──
+# Its password (zyvon) is published and it is in sudo: with sshd running
+# (Debian enables it in every edition), anyone on the network could log in
+# and become root. Live session only: the installer deletes this file, and
+# the update payload never carries it.
+mkdir -p "$INCLUDES/etc/ssh/sshd_config.d"
+cat > "$INCLUDES/etc/ssh/sshd_config.d/zyvon-live.conf" << 'X'
+# zyvon OS live session only (the installer deletes this file).
+# The live account's password is published, so sshd takes no password for
+# it. To log in over SSH: set your own with passwd, delete this file, then
+# run: sudo systemctl reload ssh
+Match User zyvon
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
 X
 
 # ── Fast boot on installed systems (every edition) ──
@@ -636,7 +725,7 @@ if [ -n "${ZYVON_KERNEL_DEB:-}" ]; then
 fi
 
 # ── OS identity: zyvon OS, not "Debian" ────────────────
-mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib/os-release"
+mkdir -p "$INCLUDES/etc" "$INCLUDES/usr/lib"
 cat > "$INCLUDES/etc/os-release" << X
 PRETTY_NAME="zyvon OS ${VERSION} (${EDITION_NAME})"
 NAME="zyvon OS"
@@ -656,7 +745,10 @@ VENDOR_URL="https://zyvon.download"
 LOGO=zyvon
 ANSI_COLOR="38;2;215;10;83"
 X
-ln -sf /etc/os-release "$INCLUDES/usr/lib/os-release"
+# /usr/lib/os-release is the fallback copy readers try when /etc has none;
+# point it at ours. (It was mkdir'ed before, so every image had a
+# directory there with the link inside it.)
+ln -sfn ../../etc/os-release "$INCLUDES/usr/lib/os-release"
 
 # Everything else that names the system: lsb_release/screenfetch-style
 # tools (/etc/lsb-release), remote logins (/etc/issue.net) and dpkg's
@@ -758,12 +850,12 @@ case ":$PATH:" in
 esac
 export PATH
 X
-if [ "$EDITION" = 2 ]; then
-# The Server edition has only the built-in C.UTF-8 locale (no `locales`).
+# Every edition has only the built-in C.UTF-8 locale (none is generated).
 # SSH hands the client's own LANG/LC_* on (sshd AcceptEnv), and a locale
 # this machine does not have drops every program to plain ASCII: letters
 # like õ ä ж λ come out as ? or \303\265. Swap those for C.UTF-8. Only
-# shell builtins: no process is started (bash startup stays fast).
+# shell builtins: no process is started (bash startup stays fast). fish
+# (edition 4) does the same in /etc/fish/conf.d/zyvon.fish.
 cat > "$INCLUDES/etc/profile.d/zyvon-locale.sh" << 'X'
 # zyvon OS — keep text UTF-8, so every letter shows (also over SSH).
 for __zl in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
@@ -783,7 +875,6 @@ for __zl in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
 done
 unset __zl __zv
 X
-fi
 cat > "$INCLUDES/etc/issue" << 'X'
 \S{PRETTY_NAME} \n \l
 
@@ -910,11 +1001,16 @@ swap-priority = 100
 X
 cat > "$INCLUDES/etc/systemd/system/earlyoom.service.d/zyvon.conf" << 'X'
 [Service]
-# zyvon: at 4 % free RAM and 10 % free swap, end the biggest process
-# (browsers and compilers first) instead of letting the system freeze.
-# Never systemd, a login, SSH, sudo or the display.
+# zyvon: at 4 % free RAM, end the biggest process (browsers and compilers
+# first) instead of letting the system freeze. Never systemd, a login, SSH,
+# sudo or the display. Free swap does not count (-s 100): zram and the disk
+# swap partition together are several times the RAM, so "10 % swap free"
+# came only after minutes of swapping to disk; until then the kernel
+# thrashed (logins and SSH frozen for 20-40 s, journald killed by its
+# watchdog). zram still takes what it can compress: RAM only runs below
+# 4 % once that is no longer enough.
 ExecStart=
-ExecStart=/usr/bin/earlyoom -r 0 -m 4 -s 10 --avoid "^(systemd.*|sshd.*|login|agetty|sudo|Xorg|Xwayland|cage|foot|duxdm|dbus-broker.*|zyvon-.*)$$" --prefer "^(Web Content|Isolated Web Co|chromium|chrome|firefox.*|electron|node|rustc|cc1plus|java)$$"
+ExecStart=/usr/bin/earlyoom -r 0 -m 4 -s 100 --avoid "^(systemd.*|sshd.*|login|agetty|sudo|Xorg|Xwayland|cage|foot|duxdm|dbus-broker.*|zyvon-.*)$$" --prefer "^(Web Content|Isolated Web Co|chromium|chrome|firefox.*|electron|node|rustc|cc1plus|java)$$"
 X
 cat > "$INCLUDES/etc/tmpfiles.d/zyvon-memory.conf" << 'X'
 # zyvon OS: zram already compresses swapped memory; zswap in front of it
@@ -945,11 +1041,13 @@ X
 # the last one ended (the "staircase" an AUR build's errors turned into).
 mkdir -p "$INCLUDES/etc/sudoers.d"
 cat > "$INCLUDES/etc/sudoers.d/zyvon-tty" << 'X'
-# zyvon OS: sudo runs commands directly on your terminal, not in a pty of
-# its own (with one, lines printed around it lose their carriage returns
-# and drift right). Keystroke injection (TIOCSTI), the attack that pty
-# guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
-Defaults !use_pty
+# zyvon OS: sudo runs commands as root directly on your terminal, not in a
+# pty of its own (with one, lines printed around it lose their carriage
+# returns and drift right). Keystroke injection (TIOCSTI), the attack that
+# pty guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
+# Only for root: a command run as another, less trusted user (sudo -u) keeps
+# sudo's pty, so it cannot keep your terminal open after it ends.
+Defaults>root !use_pty
 X
 chmod 440 "$INCLUDES/etc/sudoers.d/zyvon-tty"
 
@@ -989,6 +1087,16 @@ cat > "$INCLUDES/usr/local/sbin/zyvon-migrate" << 'X'; chmod 755 "$INCLUDES/usr/
 # promptLi release to the current names and defaults. Safe to run again.
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+case "${1:-}" in
+    '') ;;
+    -h|--help)
+        echo "Usage: zyvon-migrate"
+        echo "Brings a machine installed from an older release in line with this one"
+        echo "(names, settings, services). pkx -Syu and every boot run it; running it"
+        echo "again is safe."
+        exit 0 ;;
+    *) echo "zyvon-migrate: unknown argument: $1 (zyvon-migrate --help)" >&2; exit 2 ;;
+esac
 [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
 M=/var/lib/zyvon/migrate
 mkdir -p "$M" /etc/zyvon /var/lib/zyvon
@@ -1004,6 +1112,20 @@ SYSTEMD_CHANGED=0
 # Real user homes (root + regular accounts), from /etc/passwd.
 homes() {
     awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 != "" && $6 != "/" && $6 != "/nonexistent" {print $1 ":" $6}' /etc/passwd
+}
+# as_owner HOME CMD...: run CMD as the owner of HOME (root only in /root).
+# Root never writes into a user's home itself: it would follow any symlink
+# the user left there (to /etc/shadow, /etc/profile.d, ...).
+as_owner() {
+    _h=$1; shift
+    _u=$(stat -c %u "$_h" 2>/dev/null) || return 1
+    _g=$(stat -c %g "$_h") || return 1
+    if [ "$_u" = 0 ]; then
+        [ "$_h" = /root ] || return 1
+        "$@"
+    else
+        setpriv --reuid="$_u" --regid="$_g" --clear-groups -- "$@"
+    fi
 }
 
 # At boot this runs before the login prompt. Steps 1-3 search /etc,
@@ -1104,13 +1226,13 @@ if [ -d /var/lib/promptli ]; then
     cp -an /var/lib/promptli/. /var/lib/zyvon/ 2>/dev/null; rm -rf /var/lib/promptli && say "/var/lib/promptli merged into /var/lib/zyvon"
 fi
 rm -f /etc/zyvon/promptli-os-release /etc/zyvon/zyvun-os-release
-# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon.
+# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon
+# (as the user, see as_owner).
 homes | while IFS=: read -r u h; do
     for o in "$h/.config/zyvun" "$h/.config/promptli"; do
         [ -d "$o" ] && [ ! -L "$o" ] || continue
-        mkdir -p "$h/.config/zyvon" && cp -an "$o/." "$h/.config/zyvon/" 2>/dev/null \
-            && chown -R "$(stat -c %u:%g "$h")" "$h/.config/zyvon" && rm -rf "$o" \
-            && say "$o merged into $h/.config/zyvon"
+        as_owner "$h" sh -c 'mkdir -p "$1/.config/zyvon" && cp -an "$2/." "$1/.config/zyvon/" 2>/dev/null && rm -rf "$2"' \
+            sh "$h" "$o" && say "$o merged into $h/.config/zyvon"
     done
 done
 
@@ -1160,17 +1282,18 @@ if [ "$ED" != 4 ] && [ ! -e "$M/shell-bash-1" ] && [ -x /bin/bash ]; then
             *) continue ;;
         esac
         [ -d "$h" ] || continue
-        own=$(stat -c %u:%g "$h")
-        if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
-            if [ -f "$h/.bashrc" ]; then
-                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+        # (as the user, see as_owner)
+        if ! as_owner "$h" grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+            if as_owner "$h" test -f "$h/.bashrc"; then
+                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' \
+                    | as_owner "$h" tee -a "$h/.bashrc" >/dev/null
             else
-                cp /etc/skel/.bashrc "$h/.bashrc"
+                as_owner "$h" cp /etc/skel/.bashrc "$h/.bashrc"
             fi
-            chown "$own" "$h/.bashrc"
         fi
-        if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
-            cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+        if ! as_owner "$h" test -f "$h/.profile" && ! as_owner "$h" test -f "$h/.bash_profile" \
+           && [ -f /etc/skel/.profile ]; then
+            as_owner "$h" cp /etc/skel/.profile "$h/.profile"
         fi
     done
     sed -i -E 's|^SHELL=(/usr)?/bin/(dash|sh)$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null
@@ -1184,14 +1307,13 @@ fi
 if [ ! -e "$M/logo-1" ] && [ -f /etc/fastfetch/config.jsonc ]; then
     homes | while IFS=: read -r u h; do
         [ -d "$h" ] || continue
-        own=$(stat -c %u:%g "$h")
-        c="$h/.config/fastfetch/config.jsonc"
-        if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
-            cp -f "$c" "$c.old"
-        fi
-        mkdir -p "$h/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
-        chown -R "$own" "$h/.config/fastfetch"
-        rm -f "$h/.config/zyvon/logo-off"
+        # (as the user, see as_owner)
+        as_owner "$h" sh -c 'c="$1/.config/fastfetch/config.jsonc"
+            if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
+                cp -f "$c" "$c.old"
+            fi
+            mkdir -p "$1/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
+            rm -f "$1/.config/zyvon/logo-off"' sh "$h"
     done
     : > "$M/logo-1"
     say "new zyvon logo on for every user"
@@ -1232,7 +1354,7 @@ esac
 # boot, and a recreated vconsole.conf would lose the font). Only our own
 # file (zyvon/zyvun/promptli marker on line 1) is rewritten.
 TF=/etc/tmpfiles.d/debian.conf
-if head -n1 "$TF" 2>/dev/null | grep -qE '^# (zyvon|zyvun|promptli):' && grep -qE '^(FONT|KEYMAP)=' "$TF"; then
+if head -n1 "$TF" 2>/dev/null | grep -qiE '^# (zyvon|zyvun|promptli):' && grep -qE '^(FONT|KEYMAP)=' "$TF"; then
     cat > "$TF" << 'TCF'
 # zyvon: shadows Debian's debian.conf — keeps the console keymap instead
 # of re-symlinking /etc/vconsole.conf to /etc/default/keyboard.
@@ -1246,15 +1368,32 @@ TCF
     say "repaired /etc/tmpfiles.d/debian.conf"
 fi
 
-# ── 10. The live image's default account ──────────────────────
+# ── 10. The live image's default account (once) ───────────────
 # Older installers copied the live account (zyvon/zyvon, zyvun/zyvun,
 # promptli/promptli — all in sudo, reachable over SSH) onto the installed
 # system next to the user's own account. Remove it only when it is
 # clearly that leftover: another real user exists, its password is still
 # the factory default (its own name), and nobody is logged in as it.
 # Not by process: Docker containers often run as uid 1000 too.
+# Installers since 1.41.2 / 2.5.2 / 3.5.1 / 4.6.1 remove it themselves:
+# there an account called zyvon is the user's OWN (the installer's default
+# name and password) and must never go when a second user is added. So
+# this runs once per machine, and never on machines those installers made.
+LIVE_ACCOUNT_CHECK=0
+if [ ! -e "$M/live-account-1" ]; then
+    IV=$(sed -n 's/.*"version": *"\([0-9.]*\)".*/\1/p' /etc/zyvon/install.json 2>/dev/null | head -1)
+    case "$IV" in
+        1.*) IV_FIXED=1.41.2 ;; 2.*) IV_FIXED=2.5.2 ;;
+        3.*) IV_FIXED=3.5.1 ;; 4.*) IV_FIXED=4.6.1 ;; *) IV_FIXED= ;;
+    esac
+    if [ -z "$IV_FIXED" ] || ! dpkg --compare-versions "$IV" ge "$IV_FIXED" 2>/dev/null; then
+        LIVE_ACCOUNT_CHECK=1
+    fi
+    : > "$M/live-account-1"
+fi
 REAL_USERS=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 {print $1}')
 for lu in zyvon zyvun promptli; do
+    [ "$LIVE_ACCOUNT_CHECK" = 1 ] || break
     id "$lu" >/dev/null 2>&1 || continue
     printf '%s\n' $REAL_USERS | grep -qvx "$lu" || continue
     h=$(getent shadow "$lu" | cut -d: -f2)
@@ -1274,23 +1413,22 @@ for lu in zyvon zyvun promptli; do
     fi
 done
 
-# ── 11. Locale: UTF-8 that this machine really has (edition 2) ─
-# The Server edition has only the built-in C.UTF-8 locale. A missing
+# ── 11. Locale: UTF-8 that this machine really has ────────────
+# Only the built-in C.UTF-8 locale exists (none is generated). A missing
 # /etc/locale.conf, or one naming a locale that is not installed, leaves
 # every program in plain ASCII, where letters like õ ä ж do not show.
-if [ "$ED" = 2 ]; then
-    L=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | tr -d '"' | head -1)
-    case "$L" in
-        C.UTF-8|C.utf8) ;;
-        *)
-            if [ -z "$L" ] || ! { [ -e /usr/lib/locale/locale-archive ] || \
-                [ -d "/usr/lib/locale/$L" ] || [ -d "/usr/lib/locale/${L%%.*}.utf8" ]; }; then
-                rm -f /etc/locale.conf
-                echo LANG=C.UTF-8 > /etc/locale.conf
-                say "locale: LANG=C.UTF-8 (was ${L:-not set})"
-            fi ;;
-    esac
-fi
+# (LANG=C or POSIX is somebody's choice: kept.)
+L=$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null | tr -d '"' | head -1)
+case "$L" in
+    C.UTF-8|C.utf8|C|POSIX) ;;
+    *)
+        if [ -z "$L" ] || ! { [ -e /usr/lib/locale/locale-archive ] || \
+            [ -d "/usr/lib/locale/$L" ] || [ -d "/usr/lib/locale/${L%%.*}.utf8" ]; }; then
+            rm -f /etc/locale.conf
+            echo LANG=C.UTF-8 > /etc/locale.conf
+            say "locale: LANG=C.UTF-8 (was ${L:-not set})"
+        fi ;;
+esac
 
 # ── 12. One SSH agent per user (once) ─────────────────────────
 # /etc/profile.d/zyvon-ssh-agent.sh points every login at the agent of
@@ -1358,6 +1496,44 @@ if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/ter
     else
         say "console terminal (cage + foot) not installed yet (no network?) - the next update tries again"
     fi
+fi
+
+# ── 16. Console keyboard: US at the login prompt, yours after login ──
+# zyvon-kb now runs from PAM at console login and logout (as root, no
+# sudo). The old per-shell hook (autostart.d/15-keymap.sh) called
+# `sudo -n zyvon-kb`, which never worked with a password. Checked at every
+# run: a `login` package update with a new /etc/pam.d/login drops the line.
+if [ -f /etc/pam.d/login ] && [ -x /usr/local/bin/zyvon-kb ] && \
+   ! grep -q 'zyvon-kb --pam' /etc/pam.d/login; then
+    if grep -q '^@include common-session$' /etc/pam.d/login; then
+        sed -i '/^@include common-session$/a session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' /etc/pam.d/login
+    else
+        echo 'session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' >> /etc/pam.d/login
+    fi
+    say "console keyboard: your layout after login, US at the login prompt (zyvon-kb)"
+fi
+grep -qs 'sudo -n zyvon-kb' /etc/zyvon/autostart.d/15-keymap.sh && rm -f /etc/zyvon/autostart.d/15-keymap.sh
+# Older zyvon-kb versions wrote their argument into /etc/vconsole.conf AND
+# /etc/default/keyboard (console names: "et" is Amharic in XKB) and
+# `zyvon-kb --help` wrote "--help" there: the login prompt must be US.
+if [ ! -e "$M/keymap-1" ]; then
+    KMV=$(sed -n 's/^KEYMAP=//p' /etc/vconsole.conf 2>/dev/null | tr -d '"' | head -n1)
+    XL=$(sed -n 's/^XKBLAYOUT=//p' /etc/default/keyboard 2>/dev/null | tr -d '"' | head -n1)
+    if [ -n "$XL" ] && [ "$XL" != us ] && { [ "$XL" = "$KMV" ] || [ "${XL#-}" != "$XL" ]; }; then
+        sed -i -e 's/^XKBLAYOUT=.*/XKBLAYOUT="us"/' -e 's/^XKBVARIANT=.*/XKBVARIANT=""/' /etc/default/keyboard
+        sed -i 's/^KEYMAP=.*/KEYMAP=us/' /etc/vconsole.conf 2>/dev/null
+        case "$XL" in
+            -*) ;;
+            *) [ -s /etc/zyvon/keymap ] || echo "$XL" > /etc/zyvon/keymap ;;
+        esac
+        HOME=/nonexistent setupcon --force --save-only >/dev/null 2>&1 || true
+        # At boot nobody is logged in yet: load US for the login prompt now.
+        if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ]; then
+            HOME=/nonexistent setupcon -k --force >/dev/null 2>&1 || true
+        fi
+        say "console keyboard: login prompt back to US (was $XL)"
+    fi
+    : > "$M/keymap-1"
 fi
 
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
@@ -1538,7 +1714,7 @@ cat > "$INCLUDES/usr/local/bin/zyvon-fetch" << 'X'; chmod +x "$INCLUDES/usr/loca
 LOGO=/usr/share/zyvon/logo.txt
 [ -r "$LOGO" ] || exit 0
 E=$(printf '\033')
-W="$E[97m"; P="$E[38;2;215;10;108m"; R="$E[0m"
+W="${E}[97m"; P="${E}[38;2;215;10;108m"; R="${E}[0m"
 # Only PRETTY_NAME, read in a subshell: os-release also sets LOGO=zyvon,
 # which would replace the logo path above.
 PRETTY_NAME=$(. /etc/os-release 2>/dev/null; printf '%s' "$PRETTY_NAME")
@@ -1595,6 +1771,35 @@ cat > "$INCLUDES/etc/fish/conf.d/zyvon.fish" << 'X'
 # Admin tools on the PATH, as in the other editions (Arch-style): fish does
 # not read /etc/profile.d, so sysctl, swapon, fdisk … were missing for users.
 fish_add_path -g /usr/local/sbin /usr/sbin
+# Keep text UTF-8, also over SSH: sshd passes the client's LANG/LC_* on,
+# and a locale this machine does not have (only C.UTF-8 is built in)
+# drops programs to plain ASCII. The check of
+# /etc/profile.d/zyvon-locale.sh, which fish does not read; builtins only.
+function __zyvon_locale
+    for v in LANG LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
+            LC_MONETARY LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE \
+            LC_MEASUREMENT LC_IDENTIFICATION
+        set -q $v; or continue
+        set -l val $$v
+        switch "$val"
+            case C.UTF-8 C.utf8 C POSIX
+                continue
+            case ''
+                test $v = LANG; or continue
+            case '*'
+                test -e /usr/lib/locale/locale-archive; and continue
+                test -d /usr/lib/locale/$val; and continue
+                test -d /usr/lib/locale/(string split -m1 -f1 . -- $val).utf8; and continue
+        end
+        if test $v = LANG
+            set -gx LANG C.UTF-8
+        else
+            set -e $v
+        end
+    end
+end
+__zyvon_locale
+functions -e __zyvon_locale
 # Plain prompt that renders everywhere (no powerline glyphs on tty1).
 # Plain console: zyvon pink palette + a pink mouse pointer, re-applied
 # before each prompt because `reset` restores the kernel defaults. Printed
@@ -1604,10 +1809,11 @@ function __zyvon_console --on-event fish_prompt
     test "$TERM" = linux; and printf '\e]P5d70a53\e]PDd70a53\e[?176;0m'
 end
 
+# Builtins and fish functions only: no program starts for a prompt.
 function fish_prompt
     set -l last_status $status
-    set_color green; echo -n (whoami)@(hostname -s)
-    set_color cyan; echo -n ' ' (prompt_pwd)
+    set_color green; echo -n $USER@(prompt_hostname)
+    set_color cyan; echo -n ' '(prompt_pwd)
     set_color normal
     if test $last_status -ne 0
         set_color red; echo -n ' ✗'; set_color normal
@@ -1627,24 +1833,29 @@ end
 # Console login (tty1-tty12): the plain TTY. Only after `zyvon-term on`
 # does the login open the modern terminal (foot full screen); ending that
 # logs out, and if it cannot start the plain console stays.
-if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR; and test -x /usr/local/bin/zyvon-term
+# The on-switches are checked here, so a plain login starts no program.
+if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR
+    and begin; test -e ~/.config/zyvon/term-on; or test -e /etc/zyvon/term-on; end
+    and test -x /usr/local/bin/zyvon-term
     /usr/local/bin/zyvon-term auto; and exit
 end
 
-# zyvon autostart (logo, tips, keymap) in every new terminal: login shells
+# zyvon autostart (logo, tips) in every new terminal: login shells
 # and top-level shells (a new terminal window), not in a shell started from
 # another shell. The scripts are POSIX sh; `sh script` is not interactive,
 # so tell them explicitly (ZYVON_AUTOSTART=1) or their guard skips them.
+# One sh for all of them (bash sources them the same way).
 if status is-interactive; and begin; status is-login; or test "$SHLVL" -le 1; end
-    for f in /etc/zyvon/autostart.d/*.sh ~/.config/zyvon/autostart.d/*.sh
-        test -x $f; and env ZYVON_AUTOSTART=1 sh $f
-    end
+    set -l scripts /etc/zyvon/autostart.d/*.sh ~/.config/zyvon/autostart.d/*.sh
+    set -q scripts[1]; and ZYVON_AUTOSTART=1 sh -c 'for f; do [ -x "$f" ] && . "$f"; done' sh $scripts
 end
 
 # Useful aliases (the same as the bash config).
 alias ..='cd ..'
-alias ll='ls -l'
-alias la='ls -la'
+alias ...='cd ../..'
+alias ....='cd ../../..'
+alias ll='ls -lh'
+alias la='ls -lah'
 alias reload='exec fish'
 X
 fi
@@ -1679,7 +1890,9 @@ fi
 # does the login open the modern terminal (foot full screen, scrollback,
 # emoji); ending that logs out, and if it cannot start this console simply
 # carries on. `zyvon-term` opens it once from here.
+# The on-switches are checked here, so a plain login starts no program.
 if [ "$TERM" = linux ] && [ -n "${XDG_VTNR:-}" ] && shopt -q login_shell \
+   && { [ -e "$HOME/.config/zyvon/term-on" ] || [ -e /etc/zyvon/term-on ]; } \
    && [ -x /usr/local/bin/zyvon-term ]; then
     /usr/local/bin/zyvon-term auto && exit
 fi
@@ -1701,6 +1914,8 @@ bind 'set mark-symlinked-directories on' 2>/dev/null
 bind 'set bell-style none' 2>/dev/null
 bind '"\e[A": history-search-backward' 2>/dev/null
 bind '"\e[B": history-search-forward' 2>/dev/null
+bind '"\eOA": history-search-backward' 2>/dev/null
+bind '"\eOB": history-search-forward' 2>/dev/null
 
 # Tab completion for commands and their options (lazy: each command's
 # completion loads on its first Tab).
@@ -1714,9 +1929,10 @@ fi
 
 # zoxide: "z part-of-a-dir" jumps there. Its init script is cached (one
 # zoxide run per upgrade, not one per shell).
-if command -v zoxide >/dev/null 2>&1; then
+# (hash + BASH_CMDS: the path without a $(...) subshell.)
+if hash zoxide 2>/dev/null; then
     _zc="${XDG_CACHE_HOME:-$HOME/.cache}/zyvon/zoxide.bash"
-    if [ ! -s "$_zc" ] || [ "$(command -v zoxide)" -nt "$_zc" ]; then
+    if [ ! -s "$_zc" ] || [ "${BASH_CMDS[zoxide]}" -nt "$_zc" ]; then
         mkdir -p "${_zc%/*}" && zoxide init bash > "$_zc" 2>/dev/null
     fi
     [ -s "$_zc" ] && . "$_zc"
@@ -1736,10 +1952,22 @@ alias reload='exec bash'
 
 # Prompt: user@host dir (branch) $ — red ✗ and the code after a failure.
 __zyvon_git() {
-    local d=$PWD h
+    local d=$PWD h g
     while [ -n "$d" ]; do
+        g=
         if [ -f "$d/.git/HEAD" ]; then
-            read -r h < "$d/.git/HEAD"
+            g=$d/.git
+        elif [ -f "$d/.git" ]; then
+            # Worktree or submodule: .git holds "gitdir: <the git dir>".
+            read -r h < "$d/.git"
+            case $h in
+                "gitdir: /"*) g=${h#gitdir: } ;;
+                "gitdir: "*) g=$d/${h#gitdir: } ;;
+            esac
+            [ -f "$g/HEAD" ] || g=
+        fi
+        if [ -n "$g" ]; then
+            read -r h < "$g/HEAD"
             case $h in
                 "ref: refs/heads/"*) __zyvon_branch=" (${h#ref: refs/heads/})" ;;
                 *) __zyvon_branch=" (${h:0:7})" ;;
@@ -1770,7 +1998,7 @@ unset _pc
 # Plain console: visible, blinking text cursor.
 [ "$TERM" = linux ] && printf '\033[?25h\033[?12h'
 
-# zyvon autostart (logo, tips, keymap) in every new terminal: login shells
+# zyvon autostart (logo, tips) in every new terminal: login shells
 # and top-level shells (a new terminal window) — not in a shell started
 # from another shell. Drop scripts in /etc/zyvon/autostart.d/ or
 # ~/.config/zyvon/autostart.d/.
@@ -1793,7 +2021,8 @@ X
 # logos rendered as rows of diamonds). Edition 2 ships no btop/fastfetch,
 # so its "letters" fonts spend those slots on letters instead: every
 # European Latin letter, Cyrillic and Greek. Built by
-# tools/console/mkfont.py; used by console-setup AND systemd-vconsole.
+# tools/console/mkfont.py; loaded by console-setup (16) and
+# zyvon-console-font (the size for the screen).
 FONTSET=""
 [ "$EDITION" = 2 ] && FONTSET="-letters"
 for _fs in 16 24 32; do
@@ -1814,11 +2043,16 @@ cat > "$INCLUDES/usr/local/bin/zyvon-console-font" << 'X'; chmod +x "$INCLUDES/u
 #   zyvon-console-font auto     choose by screen width again (default)
 CONF=/etc/zyvon/console-font
 if [ -n "${1:-}" ]; then
-    case "$1" in 16|24|32|auto) ;; *) echo "usage: zyvon-console-font [16|24|32|auto]" >&2; exit 2 ;; esac
+    case "$1" in
+        16|24|32|auto) ;;
+        -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "usage: zyvon-console-font [16|24|32|auto]" >&2; exit 2 ;;
+    esac
     [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
     echo "$1" > "$CONF"
 fi
 WANT=$(cat "$CONF" 2>/dev/null || echo auto)
+CHOICE=$WANT
 if [ "$WANT" = auto ]; then
     # Aim for roughly 160-240 columns: 8x16 below 1900 px, 12x24 on
     # 1080p/1440p (160 / 213 columns), 16x32 from 3200 px (4K: 240).
@@ -1833,7 +2067,10 @@ if [ "$WANT" = auto ]; then
     done
 fi
 FONT=/usr/share/consolefonts/zyvon$WANT.psf.gz
-[ "$(id -u)" = 0 ] || exit 0
+if [ "$(id -u)" != 0 ]; then
+    echo "Console font: zyvon$WANT ($CHOICE). Change it: sudo zyvon-console-font 16|24|32|auto"
+    exit 0
+fi
 for t in 1 2 3 4 5 6; do
     [ -e /dev/tty$t ] || continue
     [ -f "$FONT" ] && setfont -C /dev/tty$t "$FONT" 2>/dev/null
@@ -1867,7 +2104,17 @@ X
 cat > "$INCLUDES/usr/local/bin/zyvon-mouse" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-mouse"
 #!/bin/sh
 # zyvon OS — console mouse check + repair (gpm).
-[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+case "${1:-}" in
+    '') TTY=$(tty 2>/dev/null) || TTY='' ;;
+    --tty) TTY=${2:-} ;;   # from the sudo below: sudo runs us in its own pty
+    -h|--help)
+        echo "Usage: zyvon-mouse"
+        echo "Checks the console mouse: lists the mice, installs gpm if needed,"
+        echo "(re)starts it, and lets you test the mouse for 5 seconds."
+        exit 0 ;;
+    *) echo "zyvon-mouse: unknown argument: $1 (zyvon-mouse --help)" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || exec sudo "$0" --tty "$TTY"
 echo "Mice the kernel sees:"
 awk '/^N: Name=/{n=$0} /^H: Handlers=.*mouse/{sub(/^N: Name=/,"",n); print "  " n}' /proc/bus/input/devices
 [ -e /dev/input/mice ] || echo "  [!] /dev/input/mice is missing (kernel without mousedev)"
@@ -1901,11 +2148,11 @@ if [ -t 0 ]; then
     else echo "nothing received - is the mouse plugged in?"; fi
 fi
 # Make the pointer the bright pink block on this console right away.
-case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) printf '\033]P5d70a53\033]PDd70a53\033[?176;0m' ;; esac
+case "$TTY" in /dev/tty[0-9]*) printf '\033]P5d70a53\033]PDd70a53\033[?176;0m' ;; esac
 echo "The pointer is a bright pink block, one character in size; it shows when"
 echo "the mouse moves and hides while you type. Left drag selects, middle click"
 echo "pastes."
-case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
+case "$TTY" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
 X
 
 # Machines installed from an ISO without gpm (2.x before 2.5) get it on
@@ -1914,7 +2161,9 @@ cat > "$INCLUDES/etc/systemd/system/zyvon-mouse-setup.service" << 'X'
 [Unit]
 Description=zyvon OS: install the console mouse (gpm) when it is missing
 ConditionPathExists=!/usr/sbin/gpm
-Wants=network-online.target
+# After= only: a Wants= would put network-online.target into every boot,
+# although this unit is skipped wherever gpm exists (all current images).
+# The loop below waits for the internet by itself.
 After=network-online.target
 
 [Service]
@@ -1930,12 +2179,13 @@ mkdir -p "$INCLUDES/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/zyvon-mouse-setup.service "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service"
 
 # ── zyvon-term: the modern terminal on the local console ──
-# A console login (tty1-tty12) starts foot full screen in cage: a real
-# font, true colour, emoji, mouse selection and scrollback. The plain
-# Linux console has had no scrollback since kernel 5.9 and draws only 512
-# glyphs. fbterm is NOT used anywhere: its keyboard input is broken on
-# modern kernels. foot is CPU-rendered (pixman), so no GPU driver can stop
-# it; anything that does fail leaves the plain console, once per boot.
+# On request (`zyvon-term`, or at every console login after `zyvon-term
+# on`) it starts foot full screen in cage: a real font, true colour, emoji,
+# mouse selection and scrollback. A console login itself is the plain TTY.
+# The plain Linux console has had no scrollback since kernel 5.9 and draws
+# only 512 glyphs. fbterm is NOT used anywhere: its keyboard input is
+# broken on modern kernels. foot is CPU-rendered (pixman), so no GPU driver
+# can stop it; anything that does fail leaves the plain console, once per boot.
 cat > "$INCLUDES/usr/local/bin/zyvon-term" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-term"
 #!/bin/sh
 # zyvon OS — the modern terminal on the local console, on request.
@@ -2027,25 +2277,19 @@ cell() {
     PX=$(awk -v w="$CW" 'BEGIN { printf "%.3f", w / 0.6 }')
 }
 
-# Keyboard layout for Wayland (XKB) from the console setting: zyvon-kb's
-# choice, else /etc/default/keyboard. Console names → XKB (et → ee, ...).
+# Keyboard layout for Wayland (XKB): the layout you have after login
+# (zyvon-kb writes it as XKB settings to /etc/default/keyboard.zyvon when
+# you log in on a console), else the login layout.
 keyboard() {
     XKBLAYOUT='' XKBVARIANT='' XKBOPTIONS='' XKBMODEL=''
-    [ -r /etc/default/keyboard ] && . /etc/default/keyboard
-    K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null)
-    [ -n "$K" ] && XKBLAYOUT=$K XKBVARIANT=
-    L=${XKBLAYOUT%%,*}
-    case $L in
-        et) L=ee ;;
-        uk) L=gb ;;
-        cf) L=ca ;;
-        sg|sf|fr_CH|de_CH) L=ch ;;
-        jp106) L=jp ;;
-        br-abnt2) L=br ;;
-        se-*|no-*|dk-*|fi-*|de-*|fr-*|es-*|it-*|pt-*|pl*|hu*|cz-*|sk-*|ru*|ua*|lv*|lt*) L=${L%%[-0-9]*} ;;
-    esac
-    [ -n "$L" ] && [ -e "/usr/share/X11/xkb/symbols/$L" ] || { L=us; XKBVARIANT=; }
-    export XKB_DEFAULT_LAYOUT="$L"
+    if [ -r /etc/default/keyboard.zyvon ] && [ "$(grep -m1 . /etc/zyvon/keymap 2>/dev/null)" != us ]; then
+        . /etc/default/keyboard.zyvon
+    elif [ -r /etc/default/keyboard ]; then
+        . /etc/default/keyboard
+    fi
+    L=${XKBLAYOUT##*,}
+    [ -n "$L" ] && [ -e "/usr/share/X11/xkb/symbols/$L" ] || { XKBLAYOUT=us XKBVARIANT='' XKBOPTIONS=''; }
+    export XKB_DEFAULT_LAYOUT="$XKBLAYOUT"
     [ -n "$XKBVARIANT" ] && export XKB_DEFAULT_VARIANT="$XKBVARIANT"
     [ -n "$XKBOPTIONS" ] && export XKB_DEFAULT_OPTIONS="$XKBOPTIONS"
     [ -n "$XKBMODEL" ] && export XKB_DEFAULT_MODEL="$XKBMODEL"
@@ -2144,14 +2388,17 @@ case "${1:-start}" in
         ;;
     utf8)
         # Plain console: UTF-8 mode + the zyvon font (the old zyvon-term).
+        # Not setupcon --save: that also reloads the login keymap (your
+        # layout would go) and the 8x16 font (24/32 would go).
         [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
-        printf '\033%%G' > /dev/tty0 2>/dev/null || true
-        if command -v setupcon >/dev/null 2>&1; then
-            setupcon --save 2>/dev/null || true
-        else
+        for t in 1 2 3 4 5 6; do
+            [ -e "/dev/tty$t" ] || continue
+            printf '\033%%G' > "/dev/tty$t" 2>/dev/null
+            kbd_mode -u -C "/dev/tty$t" 2>/dev/null
+        done
+        /usr/local/bin/zyvon-console-font 2>/dev/null || \
             setfont /usr/share/consolefonts/zyvon16.psf.gz 2>/dev/null || true
-        fi
-        echo "Console: UTF-8 mode, Unicode font active."
+        echo "Console: UTF-8 mode, zyvon font."
         ;;
     -v|--version) echo "zyvon-term $VERSION" ;;
     -h|--help|help) sed -n '2,16s/^# \{0,1\}//p' "$0" ;;
@@ -2220,42 +2467,261 @@ selection-background=8a0736
 scrollback-indicator=000000 d70a53
 X
 
-# ── zyvon-kb: switch console keymap AFTER login ────────
-# The password prompt always runs on the US/POSIX layout (predictable). This
-# switches the live console to a localized layout once you're in — so local
-# characters work without ever risking a scrambled password prompt.
+# ── zyvon-kb: the console keyboard layout ───────────────
+# The login prompt always uses US (/etc/default/keyboard), so a password
+# never depends on a layout. The layout chosen in the installer (or with
+# zyvon-kb) is loaded by PAM when someone logs in on a console and the
+# login layout comes back at logout (pam_exec line in /etc/pam.d/login,
+# added by the customize hook and by zyvon-migrate).
 cat > "$INCLUDES/usr/local/bin/zyvon-kb" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-kb"
 #!/bin/sh
-# zyvon OS — set the console keymap (after login).
-#   zyvon-kb et      → Estonian
-#   zyvon-kb us      → US (default, back to the login layout)
-#   zyvon-kb         → show current layout
-set -e
-if [ "$(id -u)" != 0 ]; then exec sudo -E "$0" "$@"; fi
-K="${1:-}"
-if [ -z "$K" ]; then
-    echo "Current console keymap: $(grep -m1 KEYMAP= /etc/vconsole.conf 2>/dev/null | cut -d= -f2)"
+# shellcheck disable=SC3013  # test -nt: dash and bash have it
+# zyvon-kb — keyboard layout of the text console.
+# The login prompt always uses console-setup's layout from
+# /etc/default/keyboard (US), so a password never depends on a layout.
+# The layout in /etc/zyvon/keymap (installer, zyvon-kb) is loaded when
+# someone logs in on a console and the login layout comes back at logout:
+# /etc/pam.d/login runs "zyvon-kb --pam" as root for every console login.
+# The layout is compiled once by setupcon from /etc/default/keyboard.zyvon
+# (setupcon variant "zyvon") into /var/lib/zyvon/kb-user.kmap.gz.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+KM=/etc/zyvon/keymap
+CONF=/etc/default/keyboard.zyvon
+LIB=/var/lib/zyvon
+UMAP=$LIB/kb-user.kmap.gz
+LMAP=$LIB/kb-login.kmap.gz
+RUN=/run/zyvon-kb
+XKB=/usr/share/X11/xkb
+# Layouts without Latin letters also get US (Alt+Shift switches).
+NONLATIN=" am ara bd bg by eg ge gr il in iq ir kg kh kz la lk ma mk mm mn mv np pk rs ru sy th tj ua uz "
+
+usage() {
+    echo "Usage: zyvon-kb [LAYOUT[:VARIANT] | -l | -h]"
+    echo "  zyvon-kb                  show the console layouts"
+    echo "  zyvon-kb ee               Estonian after login (et works too)"
+    echo "  zyvon-kb de:nodeadkeys    a layout with a variant"
+    echo "  zyvon-kb us               US after login too (the default)"
+    echo "  zyvon-kb -l               list the layout names"
+    echo "The login prompt is always US. Your layout is loaded when you log in"
+    echo "on a console (tty1-6) and US comes back when you log out."
+}
+
+# Console (kbd) names → XKB layout L and variant V; 1 if unknown.
+to_xkb() {
+    case $1 in ''|[!a-zA-Z]*|*[!a-zA-Z0-9_.:-]*|*:*:*) return 1 ;; esac
+    L=${1%%:*} V=
+    case $1 in *:*) V=${1#*:} ;; esac
+    case $L in
+        et|est) L=ee ;;
+        uk) L=gb ;;
+        cf) L=ca ;;
+        sg|sg-latin1|de_CH|de_CH-latin1) L=ch ;;
+        sf|sf-latin1|fr_CH|fr_CH-latin1) L=ch V=${V:-fr} ;;
+        jp106) L=jp ;;
+        br-abnt|br-abnt2) L=br ;;
+        trq) L='tr' ;;
+        trf) L='tr' V=${V:-f} ;;
+        slovene) L=si ;;
+        croat) L=hr ;;
+        la-latin1) L=latam ;;
+        dvorak) L=us V=${V:-dvorak} ;;
+        colemak) L=us V=${V:-colemak} ;;
+        *-nodeadkeys) L=${L%%-*} V=${V:-nodeadkeys} ;;
+    esac
+    # de-latin1, pl2, ru4, cz-qwertz, lt.baltic → de, pl, ru, cz, lt
+    [ -f "$XKB/symbols/$L" ] || L=${L%%[-._0-9]*}
+    [ -n "$L" ] && [ -f "$XKB/symbols/$L" ] || return 1
+    [ -z "$V" ] || grep -qF "xkb_symbols \"$V\"" "$XKB/symbols/$L" || return 1
+}
+
+# "Estonian", "German (no dead keys)" from XKB's own list.
+desc() {
+    if [ -n "$2" ]; then
+        sed -n "/^! variant/,/^! /s/^  $2  *$1: //p" "$XKB/rules/base.lst" 2>/dev/null | head -n1
+    else
+        sed -n "/^! layout/,/^! /s/^  $1  *//p" "$XKB/rules/base.lst" 2>/dev/null | head -n1
+    fi
+}
+
+name() {   # ee (Estonian)
+    d=$(desc "$1" "$2")
+    echo "$1${2:+:$2}${d:+ ($d)}"
+}
+
+# compile VARIANT FILE: setupcon reads /etc/default/keyboard[.VARIANT].
+compile() {
+    mkdir -p "$LIB" || return 1
+    rm -f "$2.new"
+    if HOME=/nonexistent setupcon --save-keyboard "$2.new" ${1:+"$1"} >/dev/null 2>&1 \
+        && [ -s "$2.new" ]; then
+        mv -f "$2.new" "$2"
+    else
+        rm -f "$2.new"
+        return 1
+    fi
+}
+
+# setupcon config for L/V, then the compiled keymap.
+build() {
+    LL=$L VV=$V OO=
+    case $NONLATIN in *" $L "*) LL="us,$L" VV=",$V" OO=grp:alt_shift_toggle ;; esac
+    cat > "$CONF.new" << C || return 1
+# Console layout after login, written by zyvon-kb (setupcon variant
+# "zyvon"). The login prompt uses /etc/default/keyboard.
+XKBMODEL="pc105"
+XKBLAYOUT="$LL"
+XKBVARIANT="$VV"
+XKBOPTIONS="$OO"
+BACKSPACE="guess"
+CHARMAP="UTF-8"
+C
+    mv -f "$CONF.new" "$CONF" && compile zyvon "$UMAP"
+}
+
+# The chosen layout; 1 when it is US (nothing to load).
+chosen() {
+    K=
+    [ -r "$KM" ] && read -r K < "$KM"
+    case $K in ''|us) return 1 ;; esac
+}
+
+# The installer only writes /etc/zyvon/keymap: build the rest once.
+ready() {
+    if [ ! -s "$CONF" ] || [ "$KM" -nt "$CONF" ]; then
+        to_xkb "$K" && build
+    elif [ ! -s "$UMAP" ] || [ "$CONF" -nt "$UMAP" ]; then
+        compile zyvon "$UMAP"
+    fi
+}
+
+# Put the login layout back: the keymap console-setup loads at boot.
+restore() {
+    B=$(sed -n "s/^loadkeys '\([^']*\)'.*/\1/p" /etc/console-setup/cached_setup_keyboard.sh 2>/dev/null | head -n1)
+    if [ -z "$B" ] || [ ! -s "$B" ]; then
+        B=$LMAP
+        if [ ! -s "$B" ] || [ /etc/default/keyboard -nt "$B" ]; then
+            compile "" "$B" || return 1
+        fi
+    fi
+    loadkeys -q -C "$1" "$B" >/dev/null 2>&1
+}
+
+# Is a VT session still using the layout? (marker holds a session pid)
+in_use() {
+    for f in "$RUN"/tty*; do
+        [ -f "$f" ] || continue
+        p=
+        read -r p < "$f"
+        [ -n "$p" ] && [ -d "/proc/$p" ] && return 0
+        rm -f "$f"
+    done
+    return 1
+}
+
+# The console this command was typed on (through sudo's pty): sets VT
+# and VTSID from the first ancestor whose terminal is tty1-63.
+caller_vt() {
+    p=$$ n=0
+    while [ "$p" -gt 1 ] && [ $n -lt 10 ]; do
+        st=
+        read -r st < "/proc/$p/stat" 2>/dev/null || return 1
+        # shellcheck disable=SC2086
+        set -- ${st##*) }
+        # $1 state, $2 ppid, $3 pgrp, $4 session, $5 tty_nr
+        if [ $(($5 >> 8)) = 4 ] && [ $(($5 & 255)) -ge 1 ] && [ $(($5 & 255)) -le 63 ]; then
+            VT=tty$(($5 & 255)) VTSID=$4
+            [ -c "/dev/$VT" ]
+            return
+        fi
+        p=$2 n=$((n + 1))
+    done
+    return 1
+}
+
+# Console logins only; nothing to do (US, no layout loaded) costs no
+# program start.
+pam() {
+    t=${PAM_TTY#/dev/}
+    case $t in tty[1-9]|tty[1-5][0-9]|tty6[0-3]) ;; *) return 0 ;; esac
+    [ -c "/dev/$t" ] || return 0
+    case ${PAM_TYPE:-} in
+        open_session)
+            chosen || return 0
+            [ "$(id -u)" = 0 ] && ready || return 0
+            loadkeys -q -C "/dev/$t" "$UMAP" >/dev/null 2>&1 || return 0
+            mkdir -p "$RUN" && echo "$PPID" > "$RUN/$t"
+            ;;
+        close_session)
+            [ -e "$RUN/$t" ] && [ "$(id -u)" = 0 ] || return 0
+            rm -f "$RUN/$t"
+            in_use || restore "/dev/$t"
+            ;;
+    esac
+    return 0
+}
+
+show() {
+    # shellcheck source=/dev/null
+    LOGIN=$(XKBLAYOUT='' XKBVARIANT=''; . /etc/default/keyboard 2>/dev/null; echo "${XKBLAYOUT:-us}:$XKBVARIANT")
+    v=${LOGIN#*:}
+    case $v in *[!,]*) ;; *) v='' ;; esac
+    echo "Login prompt: $(name "${LOGIN%%:*}" "$v")"
+    if chosen && to_xkb "$K"; then
+        echo "After login:  $(name "$L" "$V")"
+        grep -qs 'zyvon-kb --pam' /etc/pam.d/login || \
+            echo "Not active: /etc/pam.d/login has no zyvon-kb line (sudo zyvon-migrate adds it)."
+    elif [ -n "$K" ] && [ "$K" != us ]; then
+        echo "After login:  $K (unknown layout, not loaded)"
+    else
+        echo "After login:  the same"
+    fi
+}
+
+case ${1:-} in
+    '') show; exit 0 ;;
+    -h|--help|help) usage; exit 0 ;;
+    -l|--list)
+        # "et" means Estonian here (as in the installer), not XKB's Amharic.
+        sed -n '/^! layout/,/^! /{/^  et /d;s/^  \([^ ]\)/\1/p}' "$XKB/rules/base.lst"
+        exit 0 ;;
+    --pam) pam; exit 0 ;;
+    -*) echo "zyvon-kb: unknown option: $1" >&2; usage >&2; exit 2 ;;
+esac
+[ $# = 1 ] || { usage >&2; exit 2; }
+if ! to_xkb "$1"; then
+    echo "zyvon-kb: unknown layout: $1 (zyvon-kb -l lists them)" >&2
+    exit 2
+fi
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$1"
+
+mkdir -p /etc/zyvon "$LIB" || exit 1
+VT='' VTSID=''
+caller_vt || VT=
+if [ "$L" = us ] && [ -z "$V" ]; then
+    echo us > "$KM"
+    rm -f "$CONF" "$UMAP"
+    for f in "$RUN"/tty*; do
+        [ -f "$f" ] || continue
+        restore "/dev/${f##*/}" || { [ -n "$VT" ] && restore "/dev/$VT"; }
+        rm -f "$RUN"/tty*
+        break
+    done
+    echo "After login: us (the same as the login prompt)."
     exit 0
 fi
-# Validate BEFORE touching any config: a bogus layout would corrupt the
-# console-setup cache and break the login keymap (the historical
-# <ffffffff> keypress bug). loadkeys validates against real keymap files.
-if command -v loadkeys >/dev/null 2>&1; then
-    if ! loadkeys "$K" 2>/dev/null; then
-        echo "Unknown keymap: $K (see /usr/share/keymaps)" >&2
-        exit 1
-    fi
+echo "$L${V:+:$V}" > "$KM.new" && mv -f "$KM.new" "$KM" || exit 1
+if ! build; then
+    echo "zyvon-kb: could not build the keymap for $L${V:+:$V} (setupcon failed)" >&2
+    exit 1
 fi
-if grep -q '^KEYMAP=' /etc/vconsole.conf 2>/dev/null; then
-    sed -i "s/^KEYMAP=.*/KEYMAP=$K/" /etc/vconsole.conf
+if [ -n "$VT" ] && loadkeys -q -C "/dev/$VT" "$UMAP" >/dev/null 2>&1; then
+    mkdir -p "$RUN" && echo "$VTSID" > "$RUN/$VT"
+    echo "After login: $(name "$L" "$V"), active now. The login prompt stays US."
 else
-    echo "KEYMAP=$K" >> /etc/vconsole.conf
+    echo "After login: $(name "$L" "$V"), from your next console login. The login prompt stays US."
 fi
-if command -v setupcon >/dev/null 2>&1 && [ -f /etc/default/keyboard ]; then
-    sed -i "s/^XKBLAYOUT=.*/XKBLAYOUT=\"$K\"/" /etc/default/keyboard
-    setupcon --save 2>/dev/null || true
-fi
-echo "Console keymap → $K"
 X
 
 # ── Autostart config system ──────────────────────────────
@@ -2303,6 +2769,7 @@ U="$HOME/.config/zyvon/tips-off"; G=/etc/zyvon/tips-off
 case "${1:-}" in
     "") cat /etc/zyvon/tips; exit 0 ;;
     off|on) ;;
+    -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) echo "usage: zyvon-tips [on|off] [--all]" >&2; exit 2 ;;
 esac
 if [ "${2:-}" = --all ]; then
@@ -2326,25 +2793,10 @@ case "${1:-}" in
     "") if command -v fastfetch >/dev/null 2>&1; then exec fastfetch; else exec zyvon-fetch; fi ;;
     off) mkdir -p "${F%/*}" && : > "$F"; echo "Logo: off in new terminals (zyvon-logo on brings it back)." ;;
     on) rm -f "$F"; echo "Logo: on." ;;
+    -h|--help) sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) echo "usage: zyvon-logo [on|off]" >&2; exit 2 ;;
 esac
 X
-
-# Apply the user's chosen (post-login) keymap on the local console only,
-# if one was recorded by the installer at /etc/zyvon/keymap. The login
-# console stays on US so the password prompt is always predictable.
-cat > "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh" << 'X'
-case "$-${ZYVON_AUTOSTART:-}" in
-    *i*|*1) : ;;
-    *) return 0 2>/dev/null || exit 0 ;;
-esac
-K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null || true)
-if [ -n "$K" ] && [ "$K" != us ]; then
-    tty | grep -q '^/dev/tty' && command -v zyvon-kb >/dev/null 2>&1 \
-        && sudo -n zyvon-kb "$K" >/dev/null 2>&1 || true
-fi
-X
-chmod +x "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh"
 
 # ── First-boot setup service ────────────────────────────────
 cat > "$INCLUDES/opt/zyvon/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvon/setup.sh"
@@ -2374,9 +2826,17 @@ chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # No extra Python deps are needed at first boot.
 # AUR helpers (yay/paru) need the unversioned libalpm.so symlink — Debian
 # only ships libalpm.so.15 — and an initialized pacman db directory.
-ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1)
-if [ -n "$ALPM" ] && [ ! -e "${ALPM%.so.*}.so" ] && [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then
-    ln -sf "$ALPM" /usr/lib/x86_64-linux-gnu/libalpm.so
+# This runs during boot: check the link first (libalpm-dev ships it), then
+# the usual places; walk all of /usr/lib (17k entries) only as a last try.
+if [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then
+    ALPM=
+    for f in /usr/lib/x86_64-linux-gnu/libalpm.so.* /usr/lib/libalpm.so.*; do
+        [ -e "$f" ] && { ALPM=$f; break; }
+    done
+    [ -n "$ALPM" ] || ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1)
+    if [ -n "$ALPM" ] && [ ! -e "${ALPM%.so.*}.so" ]; then
+        ln -sf "$ALPM" /usr/lib/x86_64-linux-gnu/libalpm.so
+    fi
 fi
 mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 [ -f /var/lib/pacman/local/ALPM_DB_VERSION ] || echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
@@ -2442,22 +2902,16 @@ cat > config/hooks/normal/9999-zyvon-customize.hook.chroot << 'HOOK'
 echo "⚡ Customizing zyvon OS..."
 
 # ── Console keymap: make console-setup own it ─────────────
-# On Debian, the *console* keymap is derived from /etc/default/keyboard via
-# console-setup (setupcon/ckbcomp), NOT from /etc/vconsole.conf. Setting
-# KEYMAP=et in vconsole.conf without the matching console-setup cache leaves
-# loadkeys with no usable keymap -> every keypress spits <ffffffff> (dead
-# keys / bad codepoints) and colored backgrounds. So: set the layout in
-# /etc/default/keyboard and regenerate the cached keymap so keyboard-setup
-# and console-setup load it at boot. vconsole.conf gets a real KEYMAP= too
-# for systemd-vconsole-setup (harmless and correct if present).
+# On Debian 13 the console keymap comes only from console-setup: at boot
+# keyboard-setup.service loads the keymap compiled (ckbcomp) from
+# /etc/default/keyboard. There is no systemd-vconsole-setup and kbd ships
+# no keymap files, so /etc/vconsole.conf and `loadkeys <name>` do nothing.
 echo "  [*] Setting console keymap (us at login, localized after login)..."
 mkdir -p /etc/default
 # The LOGIN console must be a predictable, dead-key-free layout (US/POSIX)
-# so the password prompt can never be scrambled by a half-applied regional
-# keymap. Users switch to their local layout after login via `zyvon-kb`.
-# (A regional keymap at the login prompt is a classic "password should work
-# but comes back wrong" trap — e.g. AltGr dead keys and shifted symbols
-# landing differently than expected.)
+# so the password prompt can never be scrambled by a regional keymap.
+# The user's layout (/etc/zyvon/keymap) is loaded after login by
+# `zyvon-kb --pam` (below) and undone at logout.
 cat > /etc/default/keyboard << 'KB'
 XKBMODEL="pc105"
 XKBLAYOUT="us"
@@ -2470,9 +2924,26 @@ if [ -f /etc/default/console-setup ]; then
     sed -i '/^FONT=/d' /etc/default/console-setup
     echo 'FONT="zyvon16.psf.gz"' >> /etc/default/console-setup
 fi
-# Regenerate the console keymap cache from the XKB layout above.
+# Regenerate the console keymap cache from the XKB layout above. Only
+# save it: in this chroot a plain --save would also load the keymap and
+# font on whatever console /dev/console is (the build machine's).
 if command -v setupcon >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive setupcon --force --save 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive setupcon --force --save-only 2>/dev/null || true
+    # console-setup.service redoes all of that at boot (setupcon --save:
+    # ckbcomp in perl, before zyvon-console-font and so before the login
+    # prompt) unless the cache is strictly newer than these two files. The
+    # squashfs gives every file written during the build the same mtime, so
+    # on the live system it never was. Date the two inputs back instead.
+    # Anything that edits them later gets a new mtime: rebuilt as before.
+    touch -d '2000-01-01 00:00:00 UTC' /etc/default/keyboard /etc/default/console-setup 2>/dev/null || true
+fi
+# Console logins: PAM loads the user's layout and puts US back at logout.
+if [ -f /etc/pam.d/login ] && ! grep -q 'zyvon-kb --pam' /etc/pam.d/login; then
+    if grep -q '^@include common-session$' /etc/pam.d/login; then
+        sed -i '/^@include common-session$/a session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' /etc/pam.d/login
+    else
+        echo 'session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' >> /etc/pam.d/login
+    fi
 fi
 
 # ── AUR support: makedeb + mist (install AUR packages on Debian) ──
@@ -2591,6 +3062,13 @@ echo "  [*] Enabling systemd-networkd + resolved..."
 #    satisfiable, but the purge still removes both (dbus-broker depends on
 #    dbus-system-bus-common, resolved on a system bus), so both are
 #    reinstalled afterwards with no recommends (that would pull dbus back).
+# Remember which driver-group packages this edition's package list brought
+# in: the dbus purge removes them, and only those come back below (the
+# Server edition has no audio/Bluetooth group, so it gets none of them).
+DRV_BACK=""
+for p in bluez wireplumber pipewire pipewire-pulse alsa-utils; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q ' installed$' && DRV_BACK="$DRV_BACK $p"
+done
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dbus-broker 2>/dev/null || true
 DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq \
     live-config live-config-systemd live-config-doc \
@@ -2600,30 +3078,32 @@ apt-get autoremove -y -qq 2>/dev/null || true
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     dbus-broker systemd-resolved 2>/dev/null || true
 # The dbus purge above also removed the driver-group packages that hard-
-# depend on dbus (bluez, wireplumber, pipewire-pulse). Reinstall them so the
-# installer's offline driver selection actually has them to keep. bluez pulls
-# the `dbus` package back as a dependency — that's fine: the dbus.service
-# symlink below still points at dbus-broker, so the heavyweight dbus-daemon
-# never runs (binaries on disk only, zero RAM cost).
+# depend on dbus (bluez, wireplumber, pipewire-pulse). Reinstall the ones
+# this edition had (DRV_BACK) so the installer's offline driver selection
+# actually has them to keep. bluez pulls the `dbus` package back as a
+# dependency — that's fine: the dbus.service symlink below still points at
+# dbus-broker, so the heavyweight dbus-daemon never runs (binaries on disk
+# only, zero RAM cost).
+# shellcheck disable=SC2086 # DRV_BACK is a word list
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
-apt-mark manual bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
+    $DRV_BACK polkitd pkexec 2>/dev/null || true
+# shellcheck disable=SC2086
+apt-mark manual $DRV_BACK polkitd pkexec 2>/dev/null || true
 # polkit is D-Bus activated (trixie's polkit.service has no [Install]):
 # dbus-broker starts it the first time something asks, so it is not
 # started at boot (zyvon-boot-tune removes an older wants link).
 
-# ── Console keymap/font data must survive autoremove ────────
-# `kbd` (the kernel keymap files in /usr/share/keymaps/i386) and console-setup
-# fonts are sometimes marked auto and stripped by the autoremove above, which
-# leaves KEYMAP=et in /etc/vconsole.conf pointing at data that no longer
-# exists — the kernel then falls back to a broken default keymap and every
-# keypress prints <ffffffff> or colored garbage. Reinstall them explicitly
-# and mark them manually-installed so a later autoremove won't take them.
+# ── Console keymap/font tools must survive autoremove ────────
+# `kbd` (loadkeys, setfont) and console-setup (setupcon, ckbcomp, the
+# boot keymap cache) are sometimes marked auto and stripped by the
+# autoremove above; without them the console keeps the kernel's built-in
+# keymap and font. Reinstall them explicitly and mark them
+# manually-installed so a later autoremove won't take them.
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     kbd console-setup console-setup-linux keyboard-configuration 2>/dev/null || true
 apt-mark manual kbd console-setup console-setup-linux keyboard-configuration 2>/dev/null || true
-# Keep a real KEYMAP= in /etc/vconsole.conf too (harmless; systemd-vconsole-
-# setup loads it where present, and keyboard-setup uses the console-setup cache).
+# Keep a real file at /etc/vconsole.conf (KEYMAP=us, FONT=zyvon16) for
+# tools that read it; nothing loads it at boot on Debian 13.
 if [ -L /etc/vconsole.conf ]; then
     rm -f /etc/vconsole.conf
 fi
@@ -2729,9 +3209,9 @@ echo "  [*] Removing live-config tty autologin generator..."
 rm -f /lib/systemd/system-generators/live-config-getty-generator
 
 # ── Serial console: use the same TERM as the VGA console ──
-# serial-getty@.service defaults to TERM=vt220, which makes zsh's prompt
-# rendering unreliable (glitched prompts / wedged line editor on some
-# clients). TERM=linux gives the plain ASCII prompt everywhere.
+# serial-getty@.service defaults to TERM=vt220, which made the shell's
+# prompt rendering unreliable (glitched prompts / wedged line editor on
+# some clients). TERM=linux gives the plain ASCII prompt everywhere.
 mkdir -p /etc/systemd/system/serial-getty@.service.d
 printf '[Service]\nEnvironment=TERM=linux\n' > /etc/systemd/system/serial-getty@.service.d/term.conf
 # Installed systems boot with console=ttyS0, so systemd starts a serial login
@@ -2813,13 +3293,13 @@ ln -sf /etc/systemd/system/zyvon-cursor.service \
 
 # ── Default user: created at build time (not first boot) ──
 echo "  [*] Creating default user 'zyvon'..."
+# (Its shell and root's are set at the end of this hook, from the edition.)
 if ! id zyvon >/dev/null 2>&1; then
-    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video zyvon
+    useradd -m -G sudo,netdev,video zyvon
     echo 'zyvon:zyvon' | chpasswd
     cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
     chown -R zyvon:zyvon /home/zyvon
 fi
-chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
 # ── Optional custom kernel (opt-in via ZYVON_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
@@ -2855,7 +3335,8 @@ fi
 # ── Permissions ─────────────────────────────────────────
 echo "  [*] Fixing permissions..."
 chown -R root:root /opt/zyvon
-chmod +x /usr/local/bin/zyvon /usr/local/bin/locakhost
+chmod +x /usr/local/bin/zyvon
+[ ! -e /usr/local/bin/locakhost ] || chmod +x /usr/local/bin/locakhost
 chmod +x /usr/local/bin/pacman /usr/local/bin/zyvon-term
 # Native AUR integration: makepkg shim, apt hooks that keep the libalpm
 # databases (local + zyvon-debian sync repo) in sync, the Debian makepkg
@@ -2892,9 +3373,9 @@ usermod -s "\$DEFAULT_SHELL" zyvon 2>/dev/null || true
 chsh -s "\$DEFAULT_SHELL" root 2>/dev/null || true
 
 # Edition 4 (Fast): fast boot profile — short systemd timeouts.
-# fish stays the shell; zyvon-fast is NOT pre-applied (it would replace
-# fish with bash). Nothing is masked: bluez ships in this edition and only
-# starts on demand anyway, so masking would break bluetooth for no boot gain.
+# zyvon-fast is NOT pre-applied (it purges the tool stack this edition
+# ships). Nothing is masked: bluez ships in this edition and only starts on
+# demand anyway, so masking would break bluetooth for no boot gain.
 if [ "$EDITION" = 4 ]; then
     mkdir -p /etc/systemd/system.conf.d
     cat > /etc/systemd/system.conf.d/10-fastboot.conf << 'FB'
@@ -2929,12 +3410,30 @@ if [ "$EDITION" = 2 ]; then
         [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
     echo "[✓] Edition 2 sshd enabled"
+else
+    # Editions 1, 3, 4: sshd off (the installer's --ssh turns it on).
+    # Debian's postinst enabled it while installing openssh-server. This
+    # must be systemctl disable: it keeps deb-systemd-helper's state files,
+    # so openssh-server upgrades see the unit as disabled and leave it off
+    # (deb-systemd-helper purge would make the next upgrade enable it again).
+    for u in ssh.service ssh.socket ssh-keygen.service sshd-keygen.service; do
+        [ -f /usr/lib/systemd/system/\$u ] && systemctl disable --quiet \$u 2>/dev/null || true
+    done
+    echo "[✓] Edition $EDITION: sshd off"
 fi
 
 # No SSH host keys in the image: every machine (live or installed) makes its
 # own on sshd's first start (ssh.service.d/zyvon-hostkeys.conf). Keys baked
 # in here would be shared by every install made from this ISO.
 rm -f /etc/ssh/ssh_host_*
+
+# Last step: mark /etc and /var as up to date for this /usr. Without the
+# /etc/.updated and /var/.updated stamps, ConditionNeedsUpdate= is true on
+# every live boot (the overlay starts empty) and on an install's first boot,
+# so ldconfig, the journal catalog rebuild and sysusers run before
+# sysinit.target although dpkg's triggers already did that work here. The
+# stamps carry /usr's mtime, and the squashfs gives both the same time.
+/usr/lib/systemd/systemd-update-done 2>/dev/null || echo "[!] systemd-update-done failed"
 EOF
 chmod +x config/hooks/normal/9999-zyvon-customize.hook.chroot
 
@@ -2979,14 +3478,29 @@ echo ""
 
 lb build 2>&1 | tee "$BUILD_DIR/build.log"
 
+ISO_OUTPUT=$(find . -maxdepth 2 -name '*.iso' -print -quit)
+if [ -z "$ISO_OUTPUT" ]; then
+    echo "ERROR: lb build made no ISO (see $BUILD_DIR/build.log)." >&2
+    exit 1
+fi
+# The hook only warns when the bundled kernel does not install, and keeps
+# Debian's: that image is not the edition, and its payload would hand out
+# Debian's kernel files as the new kernel. The release is the one the .deb
+# installs (linux-image-<release>), as the hook reads it.
+KERNEL_RELEASE=""
+if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
+    _kpkg=$(dpkg-deb -f "$ZYVON_KERNEL_DEB" Package 2>/dev/null || true)
+    KERNEL_RELEASE=${_kpkg#linux-image-}
+    if [ -z "$KERNEL_RELEASE" ] || [ ! -f "$BUILD_DIR/chroot/boot/vmlinuz-$KERNEL_RELEASE" ] \
+        || [ ! -d "$BUILD_DIR/chroot/lib/modules/$KERNEL_RELEASE" ]; then
+        echo "ERROR: the bundled kernel (${_kpkg:-unreadable .deb}) is not in the image; see \"Custom kernel\" in $BUILD_DIR/build.log." >&2
+        exit 1
+    fi
+fi
+
 # Copy output
 mkdir -p "$OUTPUT_DIR"
-ISO_OUTPUT=$(find . -maxdepth 2 -name '*.iso' -print -quit)
-if [ -n "$ISO_OUTPUT" ]; then
-    cp "$ISO_OUTPUT" "$OUTPUT_DIR/$ISO_NAME.iso"
-else
-    echo "WARNING: no ISO found in build tree."
-fi
+cp "$ISO_OUTPUT" "$OUTPUT_DIR/$ISO_NAME.iso"
 
 # ── Update payload ──────────────────────────────────────
 # The self-updater (zyvon-update --apply) downloads this SMALL tarball
@@ -2999,7 +3513,7 @@ UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
-# the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
+# the chroot (edition 2 has no locakhost: it ships without python3).
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/zram-generator.conf etc/systemd/system/earlyoom.service.d etc/tmpfiles.d/zyvon-memory.conf \
@@ -3012,7 +3526,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/zyvon-mouse-setup.service etc/systemd/system/multi-user.target.wants/zyvon-mouse-setup.service \
   etc/systemd/system/zyvon-console-font.service \
   etc/systemd/system/multi-user.target.wants/zyvon-console-font.service \
-  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/os-release \
+  etc/profile.d/zyvon-version.sh etc/profile.d/zyvon-path.sh etc/profile.d/zyvon-locale.sh etc/os-release \
   etc/zyvon/zyvon-os-release etc/apt/apt.conf.d/99zyvon-os-release \
   etc/issue etc/motd \
   usr/local/bin/pacman usr/local/bin/zyvon-session usr/local/bin/zyvon usr/local/bin/zyvon-term \
@@ -3040,11 +3554,8 @@ case "$EDITION" in
     1|3)
         UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost"
         ;;
-    2)
-        UPDATE_PATHS="$UPDATE_PATHS etc/profile.d/zyvon-locale.sh"
-        ;;
     4)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fish \
+        UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost etc/fish \
           usr/local/bin/zyvon-boot usr/local/bin/zyvon-bootkey usr/local/bin/zyvon-recovery \
           etc/systemd/system/zyvon-bootkey.service etc/systemd/system/zyvon-recovery.service \
           etc/systemd/system/zyvon-boot-sync.service etc/grub.d/01_zyvon \
@@ -3056,11 +3567,8 @@ esac
 # kernel out when it is "unchanged since the last release" stranded every
 # machine that skipped the release which brought it: e.g. 1.40.0 -> 1.41.1
 # would keep the old promptli kernel forever. ~230 MB more per update.
+# (KERNEL_RELEASE was checked right after lb build.)
 KERNEL_IN_PAYLOAD="$ZYVON_KERNEL_SHIPPED"
-KERNEL_RELEASE=""
-if [ "$ZYVON_KERNEL_SHIPPED" = 1 ]; then
-    KERNEL_RELEASE=$(ls "$BUILD_DIR/chroot/lib/modules" 2>/dev/null | grep -E -- '-zyvon' | head -1 || true)
-fi
 if [ "$KERNEL_IN_PAYLOAD" = 1 ]; then
     UPDATE_PATHS="$UPDATE_PATHS boot lib/modules"
 fi
@@ -3110,10 +3618,13 @@ fi
 # matches the freshly built ISO + update payload (sha256 + size recomputed).
 ISO_PATH="$OUTPUT_DIR/$ISO_NAME.iso"
 if [ -f "$ISO_PATH" ]; then
-    case "$EDITION" in
-        1|4) KERNEL_NOTE="Kernel ${KERNEL_RELEASE:-7.x} (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU" ;;
-        *)   KERNEL_NOTE="Debian 13 stable kernel (${KERNEL_RELEASE:-linux-image-amd64}) with the full driver set" ;;
-    esac
+    # What this image really ships (KERNEL_RELEASE is set only when the
+    # zyvon kernel made it into the image), not what the edition usually has.
+    if [ -n "$KERNEL_RELEASE" ]; then
+        KERNEL_NOTE="Kernel $KERNEL_RELEASE (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU"
+    else
+        KERNEL_NOTE="Debian 13 stable kernel (linux-image-amd64) with the full driver set"
+    fi
     ISO_SHA=$(sha256sum "$ISO_PATH" | cut -d' ' -f1)
     ISO_SIZE=$(stat -c %s "$ISO_PATH")
     ISO_DATE=$(date -u +%Y-%m-%d)
@@ -3145,11 +3656,11 @@ if [ -f "$ISO_PATH" ]; then
     "AUR upgrades for real: pacman -Syu / pkx -Syu compare installed vs AUR versions and rebuild only outdated packages (pacman -Sua, -Qua; --devel for -git packages)",
     "Fixed Debian 13's makepkg git source bug (git clone ---mirror) — every -git AUR package failed before",
     "Go and Rust AUR packages build: Go fetches the toolchain a module needs, Rust uses rustup when no toolchain is installed; Python packages install where Debian's python3 finds them",
-    "pacman -Ss / -Si search and show Debian AND the AUR; pkx 0.7.0 routes Arch names (python-foo, gtk3, …) through the same resolver",
+    "pacman -Ss / -Si search and show Debian AND the AUR; pkx routes Arch names (python-foo, gtk3, …) through the same resolver",
     "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (bash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
     "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
-    "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; kernel files only ship when the kernel changed",
+    "FAST UPDATES: pkx -Syu downloads a small update payload (tar.zst) instead of the full ISO; on the editions with the zyvon kernel, the kernel always comes with it",
     "$KERNEL_NOTE",
     "Minimal, bloat-free base — no window manager, no desktop environment; Rust TUI installer (zyvon-install)",
     "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)"
@@ -3176,8 +3687,10 @@ fi
 
 # The web server (running as the invoking user, not root) must be able to
 # write enrollments.jsonl + latest.json into this directory.
+# Everything in it is this build's (it was wiped at the start), and the
+# manifests are latest-N.json / latest-VERSION.json on editions 2-4.
 OUT_OWNER="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
-chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DIR" "$OUTPUT_DIR/$ISO_NAME.iso" "$OUTPUT_DIR/latest.json" "$UPDATE_PATH" 2>/dev/null || true
+chown "$OUT_OWNER":"$(id -gn "$OUT_OWNER" 2>/dev/null || echo root)" "$OUTPUT_DIR" "$OUTPUT_DIR"/* 2>/dev/null || true
 
 echo ""
 echo "================================================"
