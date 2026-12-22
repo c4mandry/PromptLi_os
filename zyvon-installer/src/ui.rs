@@ -1084,10 +1084,8 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
 }
 
 fn draw_layout(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
-    let (efi, bios) = match cfg.layout {
-        PartitionScheme::Efi => ("●", " "),
-        PartitionScheme::Bios => (" ", "●"),
-    };
+    let efi = cfg.layout == PartitionScheme::Efi;
+    let (efi, bios) = (mark(efi), mark(!efi));
     let text = vec![
         Line::from(format!(" {efi} UEFI  (GPT — ESP + root)")),
         Line::from(format!(" {bios} BIOS  (MBR — single root)")),
@@ -1098,7 +1096,7 @@ fn draw_layout(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
 }
 
 fn draw_swap(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
-    let mark = if cfg.swap { "●" } else { "○" };
+    let mark = mark(cfg.swap);
     let text = vec![
         Line::from(format!(" {mark} Create a swap partition (auto-sized)")),
         Line::from(""),
@@ -1109,7 +1107,7 @@ fn draw_swap(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
 }
 
 fn draw_ssh(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
-    let mark = if cfg.ssh { "●" } else { "○" };
+    let mark = mark(cfg.ssh);
     let mut text = vec![
         Line::from(format!(" {mark} SSH on: log in over the network (ssh {}@{})", cfg.username, cfg.hostname)),
         Line::from(""),
@@ -1128,6 +1126,12 @@ fn draw_ssh(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
         Paragraph::new(text).block(list_block(" SSH ")).wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// On or off. Not ● and ○: the console has 256 or 512 glyphs, and both came
+/// out as the same small dot there.
+fn mark(on: bool) -> &'static str {
+    if on { "[x]" } else { "[ ]" }
 }
 
 /// `s` in exactly `width` columns ("…" when it was longer).
@@ -1158,10 +1162,10 @@ fn draw_drivers(f: &mut ratatui::Frame, area: Rect, cfg: &Config, live: &Live, s
         return;
     };
     // cursor, mark, label, device, where it comes from
-    let detail_width = usize::from(area.width).saturating_sub(2 + 4 + 17 + 18);
+    let detail_width = usize::from(area.width).saturating_sub(2 + 6 + 17 + 18);
     for r in &found.ready {
         lines.push(Line::from(vec![
-            Span::styled("  ✓ ", Style::default().fg(Color::Green)),
+            Span::styled("   ✓  ", Style::default().fg(Color::Green)),
             Span::raw(fit("Graphics", 17)),
             Span::raw(fit(r, detail_width)),
             Span::styled(" ready", gray),
@@ -1177,7 +1181,7 @@ fn draw_drivers(f: &mut ratatui::Frame, area: Rect, cfg: &Config, live: &Live, s
         let row = if i == sel { Style::default().fg(AMBER) } else { Style::default() };
         lines.push(Line::from(vec![
             Span::styled(if i == sel { "▶ " } else { "  " }, row),
-            Span::styled(if on { "● " } else { "○ " }, row),
+            Span::styled(format!("{} ", mark(on)), row),
             Span::styled(fit(&c.label, 17), row.add_modifier(Modifier::BOLD)),
             Span::styled(fit(&c.detail, detail_width), row),
             Span::styled(format!(" {from}"), gray),
@@ -1594,7 +1598,7 @@ mod tests {
 
         let off = Config { ssh: false, ..Config::default() };
         let out = render(Screen::Ssh, &[], &off, 0);
-        assert!(out.contains("○ SSH on"), "{out}");
+        assert!(out.contains("[ ] SSH on"), "{out}");
         assert!(!out.contains("password of your own"), "{out}");
         assert!(!password_blocks_install(&off));
 
@@ -1603,7 +1607,7 @@ mod tests {
         if std::env::var_os("SHOW_SCREENS").is_some() {
             println!("{out}\n{}", render(Screen::Menu, &[], &on, 0));
         }
-        assert!(out.contains("● SSH on"), "{out}");
+        assert!(out.contains("[x] SSH on"), "{out}");
         assert!(out.contains("password of your own"), "{out}");
         assert!(password_blocks_install(&on), "zyvon/zyvon behind SSH");
         assert!(!password_blocks_install(&Config { password: "my-own-1".to_string(), ..on }));
@@ -1644,10 +1648,10 @@ mod tests {
         if std::env::var_os("SHOW_SCREENS").is_some() {
             println!("{out}");
         }
-        assert!(out.contains("▶ ● NVIDIA driver"), "{out}");
+        assert!(out.contains("▶ [x] NVIDIA driver"), "{out}");
         assert!(out.contains("download 300 MB"), "{out}");
-        assert!(out.contains("  ● Wi-Fi"), "{out}");
-        assert!(out.contains("  ○ Bluetooth"), "{out}");
+        assert!(out.contains("  [x] Wi-Fi"), "{out}");
+        assert!(out.contains("  [ ] Bluetooth"), "{out}");
         assert!(out.contains("AMD Radeon 780M (amdgpu)"), "{out}");
         assert!(out.contains("press w for Wi-Fi"), "{out}");
         assert!(out.contains("NVIDIA driver: NVIDIA's own driver: full speed"), "{out}");
