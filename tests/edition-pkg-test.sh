@@ -236,6 +236,7 @@ chk driver-keys "[ -s /usr/share/zyvon/drivers/nvidia-debian13.gpg ] && [ -s /us
 chk driver-units "[ -L /etc/systemd/system/multi-user.target.wants/zyvon-driver.service ] && [ -L /etc/systemd/system/timers.target.wants/zyvon-driver-pending.timer ] && grep -q ConditionPathIsDirectory=/var/lib/dkms /etc/systemd/system/zyvon-driver.service"
 chk driver-nvidia-name "sh -n /usr/share/zyvon/extras/nvidia-driver.sh && grep -q \"zyvon-driver install nvidia\" /usr/share/zyvon/extras/nvidia-driver.sh"
 chk wifi-tool "sh -n /usr/local/bin/zyvon-wifi && zyvon-wifi --help | grep -q \"zyvon-wifi join\""
+chk wifi-networkmanager "grep -q \"^ExecStartPre=-+/usr/local/bin/zyvon-wifi handover\" /etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf"
 [ "$ED" = 2 ] || chk video-decoding "[ -e /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so ] && [ -e /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so ]"
 # Firmware as new as the hardware, without what no PC needs.
 chk firmware-new "[ -e /lib/firmware/mediatek/WIFI_RAM_CODE_MT7902_1.bin ] && [ -e /lib/firmware/rtl_nic/rtl8127a-1.fw ] && dpkg-query -W firmware-iwlwifi | grep -q bpo13"
