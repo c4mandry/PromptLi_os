@@ -118,28 +118,57 @@ pub fn find_live_root() -> io::Result<PathBuf> {
     ))
 }
 
+/// Where the new system is mounted while it is installed.
+const TARGET_DIR: &str = "/mnt/zyvon-target";
+
+/// A squashfs image file (unpacked with unsquashfs), as opposed to a
+/// mounted root directory (copied with rsync), even when it is named
+/// filesystem.squashfs.
+fn is_squashfs_image(p: &Path) -> bool {
+    p.is_file()
+        && (p.extension().is_some_and(|e| e == "squashfs")
+            || run("file", &[p.to_str().unwrap_or("")])
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("Squashfs"))
+                .unwrap_or(false))
+}
+
 /// Run the full install. `progress` is called between steps (the TUI renders it).
 pub fn run_install(
     opts: &InstallOptions,
+    progress: impl FnMut(&str),
+) -> io::Result<InstallState> {
+    let target_dir = Path::new(TARGET_DIR);
+    // Refuse bad settings BEFORE the disk is wiped.
+    check_options(opts, Path::new("/"))?;
+    // An earlier attempt that failed may still have the disk mounted.
+    release_target(target_dir);
+    let result = install_steps(opts, target_dir, progress);
+    if let Err(e) = &result {
+        install_log(&format!("error: installation failed: {e}"));
+        // Leave nothing mounted: a new attempt must find the disk free.
+        release_target(target_dir);
+    }
+    result
+}
+
+/// Unmount the target and everything under it (best effort).
+fn release_target(target_dir: &Path) {
+    let _ = run("sync", &[]);
+    let _ = run("umount", &["-R", target_dir.to_str().unwrap_or("")]);
+}
+
+fn install_steps(
+    opts: &InstallOptions,
+    target_dir: &Path,
     mut progress: impl FnMut(&str),
 ) -> io::Result<InstallState> {
-    let target_dir = Path::new("/mnt/zyvon-target");
-    // Refuse a bad username BEFORE the disk is wiped.
-    if !valid_username(&opts.username) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "invalid username {:?}: use lowercase letters, digits, _ or -, starting with a letter",
-                opts.username
-            ),
-        ));
-    }
+    // Checked again right before the wipe: the disk must exist and must
+    // not be in use (the live medium, mounted, swap, …).
+    let disk = crate::disk::target_disk(&opts.disk)?;
+    // The system to copy must be there before the disk is erased.
+    let live_root = find_live_root()?;
 
     progress("Partitioning disk");
-    let disk = crate::disk::discover_disks(1024 * 1024 * 1024)?
-        .into_iter()
-        .find(|d| d.name == opts.disk)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target disk disappeared"))?;
     let parts: PartitionResult = partition_disk(&disk, opts.layout, &opts.hostname, opts.swap)?;
 
     progress("Mounting root");
@@ -152,13 +181,7 @@ pub fn run_install(
 
     // ── Unpack the live root ──────────────────────────────
     progress("Extracting filesystem");
-    let live_root = find_live_root()?;
-
-    if live_root.extension().map(|e| e == "squashfs").unwrap_or(false)
-        || run("file", &[live_root.to_str().unwrap_or("")])
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Squashfs"))
-            .unwrap_or(false)
-    {
+    if is_squashfs_image(&live_root) {
         // unsquashfs into the target. Force-overwrite to be idempotent.
         // Output is captured (not streamed) so it can't corrupt the TUI.
         run(
@@ -502,6 +525,82 @@ fn edition_shell() -> &'static str {
     "/bin/bash"
 }
 
+/// Every setting that could make the install fail half-way, checked before
+/// the disk is touched. `live_root` holds the time zone files the target
+/// gets (the live system: the target is a copy of it).
+fn check_options(opts: &InstallOptions, live_root: &Path) -> io::Result<()> {
+    let bad = |msg: String| Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    if !valid_username(&opts.username) {
+        return bad(format!(
+            "invalid username {:?}: use lowercase letters, digits, _ or -, starting with a letter",
+            opts.username
+        ));
+    }
+    if !valid_hostname(&opts.hostname) {
+        return bad(format!(
+            "invalid hostname {:?}: use letters, digits and -, at most 63 characters",
+            opts.hostname
+        ));
+    }
+    if opts.password.is_empty() {
+        return bad("the user password must not be empty".to_string());
+    }
+    let keymap = opts.keymap.trim();
+    if !keymap.is_empty() && !valid_keymap(keymap) {
+        return bad(format!("invalid keymap {keymap:?}: a name such as us, de, fi or et"));
+    }
+    let tz = opts.timezone.trim();
+    if !tz.is_empty() && !timezone_exists(live_root, tz) {
+        return bad(format!("unknown timezone {tz:?}: use a name such as Europe/Tallinn or UTC"));
+    }
+    Ok(())
+}
+
+/// A host name: letters, digits and -, not starting or ending with -, at
+/// most 63 characters; dotted names (host.example.com) are made of such
+/// parts.
+pub fn valid_hostname(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// A console keymap name: "us", "de", "et", "de-latin1", …
+pub fn valid_keymap(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 32
+        && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// Is `tz` a time zone of `root`'s /usr/share/zoneinfo ("UTC",
+/// "Europe/Tallinn", "America/Argentina/Buenos_Aires")? Only plain names,
+/// never a path out of that directory, and only real zone files.
+pub fn timezone_exists(root: &Path, tz: &str) -> bool {
+    use std::io::Read;
+    let plain = !tz.is_empty()
+        && tz.len() <= 64
+        && tz.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+        });
+    if !plain {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    std::fs::File::open(root.join("usr/share/zoneinfo").join(tz))
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"TZif"
+}
+
 /// Debian's rule for login names (adduser's default NAME_REGEX), lowercase
 /// only: a letter or _, then letters, digits, _ or -, at most 32 chars.
 pub fn valid_username(u: &str) -> bool {
@@ -580,8 +679,6 @@ fn create_user(
 }
 
 fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
-    // Determine the parent disk device of the root partition.
-    let disk_dev = physical_disk(&parts.root);
 
     // grub-install needs the host's devices inside the target chroot
     // (the static /dev of the fresh root has no /dev/vda etc.).
@@ -626,7 +723,7 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
         PartitionScheme::Bios => {
             let script = format!(
                 "grub-install --target=i386-pc --recheck {disk} && update-grub",
-                disk = disk_dev
+                disk = parts.disk
             );
             run("chroot", &[root.to_str().unwrap_or(""), "/bin/sh", "-c", &script])
         }
@@ -653,7 +750,7 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
             Err(e) => {
                 install_log(&format!("warning: zyvon-boot-tune efi failed: {e}"));
                 if let Some(esp) = &parts.esp {
-                    let disk = physical_disk(esp);
+                    let disk = parts.disk.as_str();
                     let part: String = esp
                         .chars()
                         .rev()
@@ -664,7 +761,7 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
                         .collect();
                     let _ = run(
                         "efibootmgr",
-                        &["-q", "-c", "-d", &disk, "-p", &part, "-L", "zyvon OS", "-l",
+                        &["-q", "-c", "-d", disk, "-p", &part, "-L", "zyvon OS", "-l",
                           "\\EFI\\zyvon\\shimx64.efi"],
                     );
                 }
@@ -685,21 +782,6 @@ fn install_log(msg: &str) {
         .append(true)
         .open("/tmp/zyvon-install.log")
         .and_then(|mut f| writeln!(f, "{}", msg.trim_end()));
-}
-
-/// Strip a trailing partition suffix to get the physical disk, e.g.
-/// /dev/sda1 -> /dev/sda, /dev/nvme0n1p2 -> /dev/nvme0n1.
-fn physical_disk(part: &str) -> String {
-    // nvme/virtio/mmcblk use `pN` partition suffix.
-    if let Some(idx) = part.rfind('p') {
-        let suffix = &part[idx + 1..];
-        if suffix.chars().all(|c| c.is_ascii_digit()) {
-            return part[..idx].to_string();
-        }
-    }
-    // Everything else: strip trailing digits.
-    let trimmed = part.trim_end_matches(|c: char| c.is_ascii_digit());
-    trimmed.to_string()
 }
 
 fn install_updater_files(root: &Path) -> io::Result<()> {
@@ -758,7 +840,106 @@ fn chrono_stamp() -> String {
 
 #[cfg(test)]
 mod username_tests {
-    use super::valid_username;
+    use super::*;
+
+    fn opts() -> InstallOptions {
+        InstallOptions {
+            disk: "vda".to_string(),
+            layout: PartitionScheme::Efi,
+            swap: true,
+            hostname: "zyvon".to_string(),
+            username: "zyvon".to_string(),
+            password: "zyvon".to_string(),
+            root_password: String::new(),
+            keymap: "et".to_string(),
+            timezone: "Europe/Tallinn".to_string(),
+            site_url: String::new(),
+            version: "1.42.2".to_string(),
+            drivers: Vec::new(),
+            ssh: false,
+        }
+    }
+
+    /// A root with a few zone files (and things that are not zones).
+    fn zone_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("zyvon-tz-test-{}-{tag}", std::process::id()));
+        let z = root.join("usr/share/zoneinfo");
+        std::fs::create_dir_all(z.join("Europe")).unwrap();
+        std::fs::create_dir_all(z.join("America/Argentina")).unwrap();
+        for f in ["UTC", "Europe/Tallinn", "America/Argentina/Buenos_Aires", "Etc/GMT+2"] {
+            std::fs::create_dir_all(z.join(f).parent().unwrap()).unwrap();
+            std::fs::write(z.join(f), b"TZif2\0\0\0").unwrap();
+        }
+        std::fs::write(z.join("zone.tab"), "# not a zone\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn a_mounted_squashfs_is_copied_not_unpacked() {
+        let dir = std::env::temp_dir().join(format!("zyvon-live-test-{}", std::process::id()));
+        let mounted = dir.join("rootfs/filesystem.squashfs");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let image = dir.join("medium/filesystem.squashfs");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, b"hsqs").unwrap();
+        assert!(!is_squashfs_image(&mounted));
+        assert!(is_squashfs_image(&image));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_names() {
+        for h in ["zyvon", "web-01", "PC2", "a", "host.example.com", &"a".repeat(63)] {
+            assert!(valid_hostname(h), "{h} should be valid");
+        }
+        for h in ["", "my host", "-a", "a-", "a_b", "a..b", ".a", "ü", &"a".repeat(64), "a;b"] {
+            assert!(!valid_hostname(h), "{h:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn keymaps() {
+        for k in ["us", "et", "de-latin1", "fr_CH".to_ascii_lowercase().as_str()] {
+            assert!(valid_keymap(k), "{k}");
+        }
+        for k in ["", "us de", "../x", "US", "de;x"] {
+            assert!(!valid_keymap(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn time_zones() {
+        let root = zone_root("names");
+        for tz in ["UTC", "Europe/Tallinn", "America/Argentina/Buenos_Aires", "Etc/GMT+2"] {
+            assert!(timezone_exists(&root, tz), "{tz}");
+        }
+        for tz in ["", "Europe", "Europe/Talinn", "zone.tab", "../../etc/passwd", "/UTC", "Europe//Tallinn", "UTC "] {
+            assert!(!timezone_exists(&root, tz), "{tz:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_are_checked_before_the_disk_is_touched() {
+        let root = zone_root("options");
+        assert!(check_options(&opts(), &root).is_ok());
+        let with = |f: &dyn Fn(&mut InstallOptions)| {
+            let mut o = opts();
+            f(&mut o);
+            check_options(&o, &root).unwrap_err().to_string()
+        };
+        assert!(with(&|o| o.hostname = "my host".into()).contains("hostname"));
+        assert!(with(&|o| o.password.clear()).contains("password"));
+        assert!(with(&|o| o.timezone = "Europe/Talinn".into()).contains("timezone"));
+        assert!(with(&|o| o.keymap = "us de".into()).contains("keymap"));
+        assert!(with(&|o| o.username = "Root".into()).contains("username"));
+        // Empty keymap/timezone keep the defaults.
+        let mut o = opts();
+        o.keymap.clear();
+        o.timezone.clear();
+        assert!(check_options(&o, &root).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn accepts_normal_names() {

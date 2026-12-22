@@ -9,6 +9,8 @@ use crate::disk::PartitionScheme;
 pub struct Config {
     /// Target disk name (e.g. "sda", "nvme0n1"). Empty = not chosen yet.
     pub disk: String,
+    /// The chosen disk as the user saw it: size, model, what is on it.
+    pub disk_info: String,
     /// Partition layout: UEFI/GPT or BIOS/MBR.
     pub layout: PartitionScheme,
     /// Create a swap partition? (auto-sized; skipped on tiny disks)
@@ -33,8 +35,10 @@ pub struct Config {
     pub drivers: Vec<String>,
     /// Enable sshd on the installed system (server edition default).
     pub ssh: bool,
-    /// Set when the interactive TUI has run the install (success or not).
+    /// Set when the interactive TUI has installed the system.
     pub installed: bool,
+    /// Why the install the TUI ran failed.
+    pub install_error: Option<String>,
 }
 
 impl Default for Config {
@@ -51,6 +55,7 @@ impl Default for Config {
         let uefi_boot = std::path::Path::new("/sys/firmware/efi").exists();
         Config {
             disk: String::new(),
+            disk_info: String::new(),
             layout: if uefi_boot {
                 PartitionScheme::Efi
             } else {
@@ -67,6 +72,7 @@ impl Default for Config {
             drivers: vec!["wifi".to_string()],
             ssh: server_edition,
             installed: false,
+            install_error: None,
         }
     }
 }
@@ -85,7 +91,10 @@ pub fn summary_rows(c: &Config) -> Vec<(String, String)> {
         "set".to_string()
     };
     vec![
-        ("Disk".to_string(), c.disk.clone()),
+        (
+            "Disk".to_string(),
+            if c.disk_info.is_empty() { c.disk.clone() } else { c.disk_info.clone() },
+        ),
         ("Partitioning".to_string(), layout),
         ("Swap".to_string(), swap.to_string()),
         ("Hostname".to_string(), c.hostname.clone()),

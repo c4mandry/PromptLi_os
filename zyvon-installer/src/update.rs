@@ -19,10 +19,38 @@
 use crate::common::InstallState;
 use crate::proc;
 use std::io;
+use std::path::{Path, PathBuf};
 
 fn run_apt(args: &[&str]) -> io::Result<i32> {
     let code = proc::run_streaming("apt-get", args)?;
     Ok(code)
+}
+
+/// `apt-get upgrade` arguments. --with-new-pkgs: Debian's kernel packages
+/// carry the ABI in their name (linux-image-6.12.122+deb13-amd64), so every
+/// kernel update needs a NEW package and plain `apt-get upgrade` keeps
+/// linux-image-amd64 back forever (editions 2 and 3 never got a kernel
+/// fix). It still never removes anything. No questions in the middle of an
+/// update: config files keep the local version, like pkx does.
+const APT_UPGRADE: &[&str] = &[
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+    "upgrade",
+    "--with-new-pkgs",
+    "-y",
+];
+
+fn run_apt_upgrade() -> io::Result<i32> {
+    let status = std::process::Command::new(proc::resolve_cmd("apt-get"))
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("APT_LISTCHANGES_FRONTEND", "none")
+        .args(APT_UPGRADE)
+        .status()?;
+    status
+        .code()
+        .ok_or_else(|| io::Error::other("apt-get was terminated by a signal"))
 }
 
 /// Read the configured site URL (from install.json via *state*, else the
@@ -88,24 +116,30 @@ pub fn run_fix_identity() -> io::Result<i32> {
         }
     }
 
-    // Fallback for older installs: patch the key fields from the version we
-    // detected (profile.d). The edition name is preserved when possible.
-    let variant = std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("VARIANT="))
-                .map(|l| l.trim().to_string())
-        })
-        .unwrap_or_else(|| "VARIANT=\"Fun\"".to_string());
-    let pretty = format!("PRETTY_NAME=\"zyvon OS {current} (Fun)\"");
-    let content = format!(
-        "NAME=\"zyvon OS\"\n{pretty}\nVERSION_ID=\"{current}\"\nVERSION=\"{current} (Fun)\"\nID=zyvon\nID_LIKE=debian\n{variant}\n"
-    );
-    std::fs::write(osrel, content)?;
+    // Fallback for older installs: rebuild the key fields from the version
+    // detected (profile.d). Its major number is the edition.
+    std::fs::write(osrel, fallback_os_release(&current))?;
     println!("✓ /etc/os-release repaired (version {current}).");
     println!("   Now run:  sudo pkx -Syu");
     Ok(0)
+}
+
+/// A minimal zyvon /etc/os-release for `version`. The edition follows the
+/// major version (it was always "Fun", and without VARIANT_ID a Server was
+/// treated as a desktop: zyvon-boot-tune then dropped its serial console).
+fn fallback_os_release(version: &str) -> String {
+    let edition = version.split('.').next().unwrap_or("1");
+    let name = match edition {
+        "2" => "Server",
+        "3" => "Stable",
+        "4" => "Fast",
+        _ => "Fun",
+    };
+    format!(
+        "PRETTY_NAME=\"zyvon OS {version} ({name})\"\nNAME=\"zyvon OS\"\nVERSION_ID=\"{version}\"\n\
+         VERSION=\"{version} ({name})\"\nID=zyvon\nID_LIKE=debian\nVARIANT=\"{name}\"\n\
+         VARIANT_ID=edition-{edition}\n"
+    )
 }
 
 pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
@@ -125,12 +159,13 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
         println!("Checking for updates (package lists from the last refresh) ...");
     }
 
-    // Count upgradable packages without committing anything.
+    // Count upgradable packages without committing anything (the same
+    // upgrade --apply does, new kernel packages included).
     let out = proc::run_capture_combined(
         "sh",
         &[
             "-c",
-            "apt-get -s upgrade 2>/dev/null | grep -c '^Inst ' || true",
+            "apt-get -s upgrade --with-new-pkgs 2>/dev/null | grep -c '^Inst ' || true",
         ],
     );
     let count = out.trim();
@@ -154,7 +189,7 @@ pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
 pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
     // 1. apt upgrade first (the base Debian packages).
     println!("Updating zyvon OS (apt-get upgrade) ...");
-    let code = run_apt(&["upgrade", "-y"])?;
+    let code = run_apt_upgrade()?;
 
     // 2. Then the zyvon release layer, if a newer release exists.
     // The manifest is fetched once and reused for both the version check
@@ -192,7 +227,9 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
                 if let Err(e) = r {
                     eprintln!("warning: zyvon release upgrade failed: {e}");
                     eprintln!("       apt packages were updated; run `sudo pkx -Syu` again to retry the release upgrade.");
-                    return Ok(0);
+                    // Not 0: pkx and the pacman wrapper report the failed
+                    // release layer, and scripts must see it too.
+                    return Ok(1);
                 }
                 println!("✓ zyvon OS updated to {latest}. Reboot to finish.");
             } else if let Err(e) = r {
@@ -242,6 +279,354 @@ fn apply_release(
     }
 }
 
+/// Files of a release payload that say which version is installed. They go
+/// in LAST, after everything else is in place and the post-update steps
+/// ran: a download or extraction that stops half-way (power cut, full
+/// disk) keeps the old version number, so the next `pkx -Syu` applies the
+/// release again instead of reporting "up to date" over a half-updated
+/// system. (tar used to write them first, and its errors were ignored.)
+const VERSION_MARKERS: &[&str] = &[
+    "etc/profile.d/zyvon-version.sh",
+    "etc/zyvon/zyvon-os-release",
+    "etc/os-release",
+];
+
+/// Kernel images (boot/vmlinuz-*) are replaced through a temporary file and
+/// a rename. tar unlinks the old file before it writes the new one, and a
+/// power cut before the data reached the disk left /boot without the
+/// kernel GRUB boots — editions 1 and 4 ship exactly one kernel, and every
+/// payload carries it.
+fn is_kernel_image(name: &str) -> bool {
+    let name = name.strip_prefix("./").unwrap_or(name);
+    name.starts_with("boot/vmlinuz-") && !name.ends_with('/')
+}
+
+/// One entry of `tar -tv`: its type ('-' file, 'd' dir, 'l' symlink, …)
+/// and its name as stored in the archive.
+#[derive(Debug, Clone, PartialEq)]
+struct Member {
+    kind: char,
+    name: String,
+}
+
+/// Parse `LC_ALL=C tar -tv` output:
+/// `-rw-r--r-- root/root 13656576 2026-12-21 22:05 boot/vmlinuz-7.3.8-zyvon`.
+fn parse_tar_listing(listing: &str) -> Vec<Member> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let kind = line.chars().next()?;
+            let mut rest = line;
+            // Skip mode, owner, size, date, time.
+            for _ in 0..5 {
+                rest = rest.trim_start();
+                rest = &rest[rest.find(char::is_whitespace)?..];
+            }
+            let mut name = rest.trim_start().to_string();
+            if kind == 'l'
+                && let Some(i) = name.find(" -> ")
+            {
+                name.truncate(i);
+            }
+            if kind == 'h'
+                && let Some(i) = name.find(" link to ")
+            {
+                name.truncate(i);
+            }
+            (!name.is_empty()).then_some(Member { kind, name })
+        })
+        .collect()
+}
+
+fn tar_error(what: &str, out: &std::process::Output) -> io::Error {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = err.lines().rev().take(3).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    io::Error::other(format!("{what}: {}", tail.join(" / ")))
+}
+
+fn tar_cmd() -> std::process::Command {
+    let mut c = std::process::Command::new(proc::resolve_cmd("tar"));
+    c.env("LC_ALL", "C");
+    c
+}
+
+fn payload_members(tarball: &Path) -> io::Result<Vec<Member>> {
+    let out = tar_cmd().args(["--zstd", "-tvf"]).arg(tarball).output()?;
+    if !out.status.success() {
+        return Err(tar_error("the update payload cannot be read", &out));
+    }
+    Ok(parse_tar_listing(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn has_member(members: &[Member], name: &str) -> Option<String> {
+    members
+        .iter()
+        .find(|m| m.name == name || m.name.strip_prefix("./") == Some(name))
+        .map(|m| m.name.clone())
+}
+
+/// The content of one file of the payload, if it has it.
+fn payload_text(tarball: &Path, members: &[Member], name: &str) -> Option<String> {
+    let stored = has_member(members, name)?;
+    let out = tar_cmd().args(["--zstd", "-xOf"]).arg(tarball).arg(&stored).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Is this payload the release the manifest announced, for this edition?
+/// The checksum only proves the file arrived as the server sent it; this
+/// catches the server sending another edition's or another version's
+/// payload (a wrong latest-N.json, a release published mid-update).
+fn check_payload(
+    version_sh: Option<&str>,
+    os_release: Option<&str>,
+    expected_version: &str,
+    local_edition: Option<&str>,
+) -> Result<(), String> {
+    let got = version_sh
+        .and_then(crate::common::version_from_profile_sh)
+        .ok_or("it has no etc/profile.d/zyvon-version.sh (not a zyvon release payload)")?;
+    if got != expected_version {
+        return Err(format!(
+            "it is version {got}, the release manifest announced {expected_version}"
+        ));
+    }
+    let payload_edition = os_release.and_then(crate::common::edition_of_os_release);
+    if let (Some(p), Some(l)) = (payload_edition.as_deref(), local_edition)
+        && p != l
+    {
+        return Err(format!("it is for edition {p}, this machine is edition {l}"));
+    }
+    Ok(())
+}
+
+/// Flush written files to the disk: everything for the real root, only the
+/// filesystem of `root` otherwise (the tests).
+fn sync_disks(root: &Path) {
+    let mut c = std::process::Command::new(proc::resolve_cmd("sync"));
+    if root != Path::new("/") {
+        c.arg("-f").arg(root);
+    }
+    let _ = c.status();
+}
+
+/// Extract everything but the version markers, then the kernel images
+/// through a temporary file + rename. Fails (and changes no version) when
+/// tar reports any error: a full disk, a damaged archive, …
+fn extract_payload(tarball: &Path, root: &Path, members: &[Member]) -> io::Result<()> {
+    let mut cmd = tar_cmd();
+    cmd.args(["--zstd", "-xf"]).arg(tarball).arg("-C").arg(root).arg("--anchored");
+    for m in VERSION_MARKERS {
+        cmd.arg(format!("--exclude={m}")).arg(format!("--exclude=./{m}"));
+    }
+    cmd.arg("--exclude=boot/vmlinuz-*").arg("--exclude=./boot/vmlinuz-*");
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(tar_error("extracting the update payload failed", &out));
+    }
+    for m in members.iter().filter(|m| is_kernel_image(&m.name)) {
+        if m.kind == '-' {
+            replace_from_payload(tarball, root, &m.name)?;
+        } else {
+            // Not a plain file (a link): extract it the usual way.
+            let out = tar_cmd()
+                .args(["--zstd", "-xf"])
+                .arg(tarball)
+                .arg("-C")
+                .arg(root)
+                .arg(&m.name)
+                .output()?;
+            if !out.status.success() {
+                return Err(tar_error("extracting the kernel failed", &out));
+            }
+        }
+    }
+    sync_disks(root);
+    Ok(())
+}
+
+/// Write one payload file next to its destination, flush it to the disk,
+/// then rename it over the old one (atomic: the old file stays complete
+/// until the new one is).
+fn replace_from_payload(tarball: &Path, root: &Path, name: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let rel = name.strip_prefix("./").unwrap_or(name);
+    let dest = root.join(rel);
+    let file_name = dest
+        .file_name()
+        .ok_or_else(|| io::Error::other(format!("bad name in the payload: {name}")))?
+        .to_string_lossy()
+        .into_owned();
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = dest.with_file_name(format!(".{file_name}.zyvon-new"));
+    let file = std::fs::File::create(&tmp)?;
+    let status = tar_cmd()
+        .args(["--zstd", "-xOf"])
+        .arg(tarball)
+        .arg(name)
+        .stdout(file.try_clone()?)
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    if !status.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(tar_error(&format!("extracting {rel} failed"), &status));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    // Make the rename itself durable.
+    if let Some(dir) = dest.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The version markers, last of all.
+fn extract_markers(tarball: &Path, root: &Path, members: &[Member]) -> io::Result<()> {
+    let present: Vec<String> = VERSION_MARKERS
+        .iter()
+        .filter_map(|m| has_member(members, m))
+        .collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    let out = tar_cmd()
+        .args(["--zstd", "-xf"])
+        .arg(tarball)
+        .arg("-C")
+        .arg(root)
+        .args(&present)
+        .output()?;
+    if !out.status.success() {
+        return Err(tar_error("writing the new version failed", &out));
+    }
+    sync_disks(root);
+    Ok(())
+}
+
+/// Download `url` to `dest` through `dest.part`, so a failed or stopped
+/// download never leaves a file that looks complete. curl first (gives up
+/// on a stalled connection after a minute), wget as the fallback.
+fn download(url: &str, dest: &Path) -> io::Result<()> {
+    use std::process::Command;
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(dest);
+    let curl = Command::new(proc::resolve_cmd("curl"))
+        .args([
+            "-fL",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "20",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
+            "--progress-bar",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(url)
+        .status();
+    let mut ok = matches!(curl, Ok(s) if s.success());
+    if !ok {
+        let _ = std::fs::remove_file(&part);
+        let wget = Command::new(proc::resolve_cmd("wget"))
+            .args(["-q", "--show-progress", "--timeout=60", "--tries=3", "-O"])
+            .arg(&part)
+            .arg(url)
+            .status();
+        ok = matches!(wget, Ok(s) if s.success());
+    }
+    if !ok {
+        let _ = std::fs::remove_file(&part);
+        return Err(io::Error::other(format!("downloading {url} failed")));
+    }
+    std::fs::rename(&part, dest)
+}
+
+fn sha256_of(path: &Path) -> io::Result<String> {
+    let out = std::process::Command::new(proc::resolve_cmd("sha256sum"))
+        .arg(path)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("sha256sum failed"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase())
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Free bytes on the filesystem holding `path` (df -P), None if unknown.
+fn free_bytes(path: &Path) -> Option<u64> {
+    let out = std::process::Command::new(proc::resolve_cmd("df"))
+        .args(["-P", "-B1"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// Room an update of `size` compressed bytes needs: the download in
+/// /var/tmp, and on / the unpacked files plus an initramfs for a new
+/// kernel (the 1.42/4.7 payloads: 124 MB unpack to 150 MB; the small
+/// edition 2/3 ones to at most 2.3x of a few MB). Returns (where, needed,
+/// free) for the first place that is short.
+fn space_shortfall(
+    size: u64,
+    var_tmp_free: u64,
+    root_free: u64,
+    same_fs: bool,
+) -> Option<(&'static str, u64, u64)> {
+    let need_var = size + 64 * MIB;
+    let need_root = size.saturating_mul(2) + 128 * MIB;
+    if same_fs {
+        let need = need_var + need_root;
+        return (root_free < need).then_some(("/", need, root_free));
+    }
+    if var_tmp_free < need_var {
+        return Some(("/var/tmp", need_var, var_tmp_free));
+    }
+    (root_free < need_root).then_some(("/", need_root, root_free))
+}
+
+fn check_free_space(size: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let var_tmp = Path::new("/var/tmp");
+    let root = Path::new("/");
+    let (Some(var_free), Some(root_free)) = (free_bytes(var_tmp), free_bytes(root)) else {
+        return Ok(()); // cannot tell: do not block the update
+    };
+    let same_fs = match (std::fs::metadata(var_tmp), std::fs::metadata(root)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => true,
+    };
+    match space_shortfall(size, var_free, root_free, same_fs) {
+        None => Ok(()),
+        Some((place, need, free)) => Err(io::Error::other(format!(
+            "not enough free disk space on {place}: the update needs {} MB, {} MB are free \
+             (sudo pkx clean frees the package cache)",
+            need / MIB,
+            free / MIB
+        ))),
+    }
+}
+
 /// Fast path: download the small tar.zst payload and extract it over `/`.
 /// This is what makes a release update take seconds instead of ~18 minutes.
 fn apply_update_payload(
@@ -249,10 +634,29 @@ fn apply_update_payload(
     site: &str,
     manifest: &serde_json::Value,
 ) -> io::Result<()> {
-    let tarball = "/var/tmp/zyvon-update.tar.zst";
-    let expected_sha = manifest["update_sha256"].as_str().unwrap_or("").to_string();
+    let tarball = Path::new("/var/tmp/zyvon-update.tar.zst");
+    // Never extract an unverified archive over / as root: a manifest with
+    // no checksum is refused (every release manifest since 1.32 has one).
+    let expected_sha = manifest["update_sha256"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !is_sha256(&expected_sha) {
+        return Err(io::Error::other(
+            "the release manifest has no checksum for the update payload; not applying it",
+        ));
+    }
+    let size = manifest["update_size_bytes"].as_u64().unwrap_or(0);
+    if size > 0 {
+        check_free_space(size)?;
+    }
 
-    println!("Downloading zyvon OS {version} update payload ...");
+    if size > 0 {
+        println!("Downloading zyvon OS {version} update payload ({} MB) ...", size.div_ceil(MIB));
+    } else {
+        println!("Downloading zyvon OS {version} update payload ...");
+    }
     // The server serves per-edition payloads: the major version is the
     // edition, and /api/os/update?edition=N reads the matching manifest.
     let edition = crate::common::distro_version()
@@ -260,38 +664,32 @@ fn apply_update_payload(
         .next()
         .unwrap_or("1")
         .to_string();
-    let url = format!("{}/api/os/update?edition={edition}", site);
-    let dl = proc::run_capture_combined(
-        "sh",
-        &[
-            "-c",
-            &format!("curl -fL --retry 2 -o {tarball} '{url}' 2>&1 || wget -O {tarball} '{url}' 2>&1"),
-        ],
-    );
-    if !dl.is_empty() {
-        eprintln!("{dl}");
-    }
-    if !std::path::Path::new(tarball).is_file() {
+    let url = format!("{}/api/os/update?edition={edition}", site.trim_end_matches('/'));
+    download(&url, tarball)?;
+
+    let got = sha256_of(tarball)?;
+    if got != expected_sha {
+        let _ = std::fs::remove_file(tarball);
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "update payload download failed",
+            io::ErrorKind::InvalidData,
+            "update payload sha256 mismatch — download corrupted?",
         ));
     }
+    println!("  [✓] sha256 verified");
 
-    // Verify the sha256 when the manifest carries one (corruption guard).
-    if !expected_sha.is_empty() {
-        let got = proc::run_capture_combined(
-            "sh",
-            &["-c", &format!("sha256sum {tarball} | cut -d' ' -f1 | tr -d '\\n'")],
-        );
-        if got.trim() != expected_sha {
-            let _ = std::fs::remove_file(tarball);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "update payload sha256 mismatch — download corrupted?",
-            ));
-        }
-        println!("  [✓] sha256 verified");
+    let members = payload_members(tarball)?;
+    let checked = check_payload(
+        payload_text(tarball, &members, "etc/profile.d/zyvon-version.sh").as_deref(),
+        payload_text(tarball, &members, "etc/os-release").as_deref(),
+        version,
+        crate::common::local_edition().as_deref(),
+    );
+    if let Err(why) = checked {
+        let _ = std::fs::remove_file(tarball);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing the update payload: {why}"),
+        ));
     }
 
     // Remember the fast/norm mode BEFORE /etc/os-release gets overwritten.
@@ -304,13 +702,17 @@ fn apply_update_payload(
     );
 
     println!("Applying update payload ...");
-    let out = proc::run_capture_combined(
-        "sh",
-        &["-c", &format!("tar --zstd -xf {tarball} -C / 2>&1")],
-    );
-    if !out.is_empty() {
-        eprintln!("{out}");
+    if let Err(e) = extract_payload(tarball, Path::new("/"), &members) {
+        let _ = std::fs::remove_file(tarball);
+        return Err(e);
     }
+
+    finish_release_layer();
+
+    // Only now: the new version number.
+    let marked = extract_markers(tarball, Path::new("/"), &members);
+    let _ = std::fs::remove_file(tarball);
+    marked?;
 
     // Re-insert the fast/norm suffix INSIDE the quotes (the suffix must
     // never be appended after the closing quote — a shipped bug once).
@@ -327,9 +729,7 @@ fn apply_update_payload(
             ],
         );
     }
-
-    finish_release_layer();
-    let _ = std::fs::remove_file(tarball);
+    sync_disks(Path::new("/"));
     Ok(())
 }
 
@@ -640,6 +1040,209 @@ mod tests {
         assert!(!same_edition("1.34.1", "2.0.4"));
         assert!(!same_edition("3.0.0", "4.0.0"));
         assert!(!same_edition("1.0.0", "10.0.0")); // leading digits differ
+    }
+
+    #[test]
+    fn identity_fallback_keeps_the_edition() {
+        let server = fallback_os_release("2.6.1");
+        assert!(server.contains("VARIANT_ID=edition-2\n"), "{server}");
+        assert!(server.contains("PRETTY_NAME=\"zyvon OS 2.6.1 (Server)\""), "{server}");
+        assert_eq!(crate::common::edition_of_os_release(&server).as_deref(), Some("2"));
+        assert_eq!(crate::common::os_release_value(&server, "VERSION_ID").as_deref(), Some("2.6.1"));
+        assert!(fallback_os_release("4.7.1").contains("(Fast)"));
+        assert!(fallback_os_release("1.42.1").contains("VARIANT=\"Fun\""));
+    }
+
+    #[test]
+    fn tar_listing_parsing() {
+        let listing = "\
+drwxr-xr-x root/root         0 2026-12-21 22:17 etc/\n\
+-rw-r--r-- root/root        28 2026-12-21 22:17 etc/profile.d/zyvon-version.sh\n\
+lrwxrwxrwx root/root         0 2026-12-21 22:17 etc/systemd/system/multi-user.target.wants/a.service -> /usr/lib/systemd/system/a.service\n\
+hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
+-rw-r--r-- root/root  13656576 2026-12-13 22:24 boot/vmlinuz-7.3.8-zyvon\n\
+-rw-r--r-- root/root         5 2026-12-13 22:24 opt/zyvon/a file with spaces\n";
+        let m = parse_tar_listing(listing);
+        let names: Vec<(char, &str)> = m.iter().map(|m| (m.kind, m.name.as_str())).collect();
+        assert_eq!(
+            names,
+            vec![
+                ('d', "etc/"),
+                ('-', "etc/profile.d/zyvon-version.sh"),
+                ('l', "etc/systemd/system/multi-user.target.wants/a.service"),
+                ('h', "usr/bin/b"),
+                ('-', "boot/vmlinuz-7.3.8-zyvon"),
+                ('-', "opt/zyvon/a file with spaces"),
+            ]
+        );
+        assert_eq!(has_member(&m, "boot/vmlinuz-7.3.8-zyvon").as_deref(), Some("boot/vmlinuz-7.3.8-zyvon"));
+        let dotted = parse_tar_listing("-rw-r--r-- root/root 1 2026-12-21 22:17 ./etc/os-release\n");
+        assert_eq!(has_member(&dotted, "etc/os-release").as_deref(), Some("./etc/os-release"));
+        assert_eq!(has_member(&m, "etc/os-release"), None);
+    }
+
+    #[test]
+    fn kernel_images() {
+        assert!(is_kernel_image("boot/vmlinuz-7.3.8-zyvon"));
+        assert!(is_kernel_image("./boot/vmlinuz-6.12.122+deb13-amd64"));
+        assert!(!is_kernel_image("boot/"));
+        assert!(!is_kernel_image("boot/initrd.img-7.3.8-zyvon"));
+        assert!(!is_kernel_image("usr/lib/boot/vmlinuz-x"));
+    }
+
+    #[test]
+    fn payload_must_match_the_announced_release() {
+        let sh = "export ZYVON_VERSION=4.7.2\n";
+        let os4 = "VERSION_ID=\"4.7.2\"\nVARIANT_ID=edition-4\n";
+        assert_eq!(check_payload(Some(sh), Some(os4), "4.7.2", Some("4")), Ok(()));
+        // Cannot tell the edition (old machine or payload): the version decides.
+        assert_eq!(check_payload(Some(sh), Some(os4), "4.7.2", None), Ok(()));
+        assert_eq!(check_payload(Some(sh), None, "4.7.2", Some("4")), Ok(()));
+        assert!(check_payload(Some(sh), Some(os4), "4.7.3", Some("4")).is_err());
+        assert!(check_payload(Some(sh), Some(os4), "4.7.2", Some("1")).is_err());
+        assert!(check_payload(None, Some(os4), "4.7.2", Some("4")).is_err());
+        assert!(check_payload(Some("PATH=/bin\n"), Some(os4), "4.7.2", Some("4")).is_err());
+    }
+
+    #[test]
+    fn free_space_needed() {
+        let size = 124 * MIB;
+        let plenty = 10 * 1024 * MIB;
+        assert_eq!(space_shortfall(size, plenty, plenty, false), None);
+        assert_eq!(space_shortfall(size, plenty, plenty, true), None);
+        // /var/tmp on its own small filesystem.
+        let (place, need, free) = space_shortfall(size, 100 * MIB, plenty, false).unwrap();
+        assert_eq!((place, need, free), ("/var/tmp", size + 64 * MIB, 100 * MIB));
+        // Root nearly full.
+        let (place, _, _) = space_shortfall(size, plenty, 300 * MIB, false).unwrap();
+        assert_eq!(place, "/");
+        // One filesystem: the download and the unpacked files add up.
+        assert!(space_shortfall(size, 500 * MIB, 500 * MIB, true).is_some());
+        assert!(space_shortfall(size, 500 * MIB, 500 * MIB, false).is_none());
+        // A full 4 GB install (about 700 MB free) can still update.
+        assert!(space_shortfall(size, 700 * MIB, 700 * MIB, true).is_none());
+    }
+
+    #[test]
+    fn checksums() {
+        assert!(is_sha256(&"a".repeat(64)));
+        assert!(!is_sha256(&"a".repeat(63)));
+        assert!(!is_sha256(&format!("{}g", "a".repeat(63))));
+        assert!(!is_sha256(""));
+    }
+
+    /// A scratch directory under $TMPDIR, removed when dropped.
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let n = N.fetch_add(1, Ordering::SeqCst);
+            let p = std::env::temp_dir()
+                .join(format!("zyvon-update-test-{}-{tag}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TestDir(p)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    const OLD_SH: &str = "export ZYVON_VERSION=1.42.1\n";
+    const NEW_SH: &str = "export ZYVON_VERSION=1.42.2\n";
+    const NEW_OS: &str = "VERSION_ID=\"1.42.2\"\nVARIANT_ID=edition-1\n";
+
+    /// A payload laid out like the real ones: the version files come first.
+    fn make_payload(dir: &Path) -> PathBuf {
+        let src = dir.join("src");
+        write(&src.join("etc/profile.d/zyvon-version.sh"), NEW_SH);
+        write(&src.join("etc/os-release"), NEW_OS);
+        write(&src.join("etc/zyvon/zyvon-os-release"), NEW_OS);
+        write(&src.join("boot/vmlinuz-7.3.8-zyvon"), &"new kernel\n".repeat(4096));
+        write(&src.join("usr/local/bin/pkx"), "new pkx\n");
+        let tarball = dir.join("payload.tar.zst");
+        let out = tar_cmd()
+            .args(["--zstd", "-cf"])
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&src)
+            .args(VERSION_MARKERS)
+            .args(["boot", "usr"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        tarball
+    }
+
+    fn make_root(dir: &Path) -> PathBuf {
+        let root = dir.join("root");
+        for m in VERSION_MARKERS {
+            write(&root.join(m), OLD_SH);
+        }
+        write(&root.join("boot/vmlinuz-7.3.8-zyvon"), "old kernel\n");
+        root
+    }
+
+    #[test]
+    fn version_files_are_written_last() {
+        let t = TestDir::new("order");
+        let tarball = make_payload(&t.0);
+        let root = make_root(&t.0);
+        let members = payload_members(&tarball).unwrap();
+        assert_eq!(
+            payload_text(&tarball, &members, "etc/profile.d/zyvon-version.sh").as_deref(),
+            Some(NEW_SH)
+        );
+
+        extract_payload(&tarball, &root, &members).unwrap();
+        // Everything else is new, the version is still the old one.
+        assert_eq!(read(&root.join("usr/local/bin/pkx")), "new pkx\n");
+        assert_eq!(read(&root.join("boot/vmlinuz-7.3.8-zyvon")), "new kernel\n".repeat(4096));
+        for m in VERSION_MARKERS {
+            assert_eq!(read(&root.join(m)), OLD_SH, "{m} written too early");
+        }
+        // No temporary file left next to the kernel.
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("boot"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "vmlinuz-7.3.8-zyvon")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        extract_markers(&tarball, &root, &members).unwrap();
+        assert_eq!(read(&root.join("etc/profile.d/zyvon-version.sh")), NEW_SH);
+        assert_eq!(read(&root.join("etc/os-release")), NEW_OS);
+        assert_eq!(read(&root.join("etc/zyvon/zyvon-os-release")), NEW_OS);
+    }
+
+    #[test]
+    fn a_damaged_payload_fails_and_keeps_the_old_version() {
+        let t = TestDir::new("damaged");
+        let tarball = make_payload(&t.0);
+        let root = make_root(&t.0);
+        let members = payload_members(&tarball).unwrap();
+        // Cut the archive: what a full disk or a stopped download leaves.
+        let bytes = std::fs::read(&tarball).unwrap();
+        let cut = t.0.join("cut.tar.zst");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+
+        assert!(extract_payload(&cut, &root, &members).is_err());
+        for m in VERSION_MARKERS {
+            assert_eq!(read(&root.join(m)), OLD_SH);
+        }
+        assert!(payload_members(&cut).is_err());
     }
 
     #[test]

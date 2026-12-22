@@ -289,9 +289,19 @@ cmd_menu_next() {
     log "the GRUB menu will show on the next boot"
 }
 
-cmd_disable() {
+# Set DIRECT_BOOT in boot.conf and keep the rest of the file: it also
+# holds zyvon-boot-tune's settings (FAST_BOOT, EFI_FALLBACK, SERIAL_CONSOLE…).
+set_direct_boot() {
     mkdir -p "$(dirname "$CONF")"
-    printf 'DIRECT_BOOT=0\n' > "$CONF"
+    if grep -q '^DIRECT_BOOT=' "$CONF" 2>/dev/null; then
+        sed -i "s/^DIRECT_BOOT=.*/DIRECT_BOOT=$1/" "$CONF"
+    else
+        printf 'DIRECT_BOOT=%s\n' "$1" >> "$CONF"
+    fi
+}
+
+cmd_disable() {
+    set_direct_boot 0
     if efi_ok; then
         _n=$(direct_num) && efibootmgr -q -b "$_n" -B >/dev/null 2>&1
         _g=$(grub_num) && set_first "$_g"
@@ -301,8 +311,7 @@ cmd_disable() {
 }
 
 cmd_enable() {
-    mkdir -p "$(dirname "$CONF")"
-    printf 'DIRECT_BOOT=1\n' > "$CONF"
+    set_direct_boot 1
     rm -f "$STATE_DIR/state" "$STATE_DIR/args"
     cmd_setup
 }

@@ -23,7 +23,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if invoked_as_update {
-        std::process::exit(run_update(&args));
+        // (A leading "update" is what the sudo re-exec below passes.)
+        let rest = match args.first().map(String::as_str) {
+            Some("update") => &args[1..],
+            _ => &args[..],
+        };
+        std::process::exit(run_update(rest));
     }
 
     // First arg may be a subcommand (install/update) for clarity.
@@ -74,7 +79,7 @@ fn run_update(args: &[String]) -> i32 {
     // step's systemctl call used to raise its own polkit password prompt
     // (and apt failed with code 100): become root once, here, instead.
     if !check && !is_root() {
-        reexec_root();
+        reexec_root(args);
     }
     // Plain `zyvon-update` is the whole update, exactly `pkx -Syu`, so it
     // does not matter which of the two people type. pkx itself runs
@@ -118,13 +123,14 @@ fn is_root() -> bool {
     unsafe { libc_geteuid() == 0 }
 }
 
-/// Run this same command again under sudo: one password prompt for the
-/// whole update.
-fn reexec_root() -> ! {
+/// Run this same update again under sudo: one password prompt for the
+/// whole update. The `update` subcommand is passed explicitly: the binary
+/// path sudo runs (/proc/self/exe) may be named zyvon-install — a link
+/// resolves to it — and that name alone would start the installer.
+fn reexec_root(args: &[String]) -> ! {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe().unwrap_or_else(|_| "zyvon-update".into());
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let err = std::process::Command::new("sudo").arg(&exe).args(&args).exec();
+    let err = std::process::Command::new("sudo").arg(&exe).arg("update").args(args).exec();
     eprintln!("zyvon-update: root is needed and sudo failed: {err}");
     std::process::exit(1);
 }
@@ -142,129 +148,55 @@ fn run_installer(args: &[String]) -> i32 {
         print_usage();
         return 0;
     }
+    // Options are checked before anything else: a mistyped one used to be
+    // ignored (`--pasword x` installed with the default password).
+    let mut cfg = Config::default();
+    let disk_flag = match parse_install_args(args, &mut cfg) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("zyvon-install: {e} (see zyvon-install --help)");
+            return 2;
+        }
+    };
     // The installer parts disks and formats filesystems, so it MUST run as
     // root. Fail early with a clear message instead of a cryptic
     // "sfdisk: cannot open /dev/...: permission denied" from deep in a run.
     // (No SUID/drop: just a friendly guard — run it with `sudo`.)
-    let euid = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().unwrap_or(0))
-        .unwrap_or(0);
-    if euid != 0 {
+    if !is_root() {
         eprintln!("error: zyvon-install needs root (it partitions disks).");
         eprintln!("       Re-run with:  sudo zyvon-install{}", if args.is_empty() { "" } else { " <your options>" });
         return 1;
     }
 
-    let mut cfg = Config::default();
-    let mut disk_flag: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        let next = || args.get(i + 1).cloned();
-        match a.as_str() {
-            "--disk" => {
-                disk_flag = next();
-                i += 1;
-            }
-            "--hostname" => {
-                if let Some(v) = next() {
-                    cfg.hostname = v;
-                }
-                i += 1;
-            }
-            "--user" => {
-                if let Some(v) = next() {
-                    cfg.username = v;
-                }
-                i += 1;
-            }
-            "--password" => {
-                if let Some(v) = next() {
-                    cfg.password = v;
-                }
-                i += 1;
-            }
-            "--root-password" => {
-                if let Some(v) = next() {
-                    cfg.root_password = v;
-                }
-                i += 1;
-            }
-            "--keymap" => {
-                if let Some(v) = next() {
-                    cfg.keymap = v.to_ascii_lowercase();
-                }
-                i += 1;
-            }
-            "--timezone" => {
-                if let Some(v) = next() {
-                    cfg.timezone = v;
-                }
-                i += 1;
-            }
-            "--site" => {
-                if let Some(v) = next() {
-                    cfg.site_url = v;
-                }
-                i += 1;
-            }
-            "--swap" => {
-                cfg.swap = true;
-            }
-            "--no-swap" => {
-                cfg.swap = false;
-            }
-            "--bios" => {
-                cfg.layout = crate::disk::PartitionScheme::Bios;
-            }
-            "--efi" => {
-                cfg.layout = crate::disk::PartitionScheme::Efi;
-            }
-            "--drivers" => {
-                if let Some(v) = next() {
-                    cfg.drivers = parse_drivers(&v);
-                }
-                i += 1;
-            }
-            "--ssh" | "--enable-ssh" => {
-                cfg.ssh = true;
-            }
-            "--version" => {
-                i += 1; // accepted for compatibility; version comes from env
-            }
-            "--help" | "-h" => {
-                print_usage();
-                return 0;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
     // ── Interactive: guided TUI ──
     if disk_flag.is_none() {
-        let disks = match disk::discover_disks(1024 * 1024 * 1024) {
+        let disks = match disk::discover_disks() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("Failed to discover disks: {e}");
                 return 1;
             }
         };
-        if disks.is_empty() {
-            eprintln!("No suitable disks found (need ≥1 GB, non-loop).");
+        if !disks.iter().any(|d| d.usable()) {
+            eprintln!("No disk to install to.");
+            for d in &disks {
+                eprintln!("  {}: {}", d.describe(), d.unusable.as_deref().unwrap_or(""));
+            }
             return 1;
         }
-        return match ui::run(disks) {
+        // Options given without --disk preset the guided installer.
+        return match ui::run(disks, cfg) {
             Ok(Some(final_cfg)) => {
                 // The TUI runs the install itself and shows the result on its
                 // Done screen — never run it a second time here.
                 if final_cfg.installed {
                     0
                 } else {
-                    eprintln!("Installation did not complete.");
+                    match &final_cfg.install_error {
+                        Some(e) => eprintln!("Installation failed: {e}"),
+                        None => eprintln!("Installation did not complete."),
+                    }
+                    eprintln!("Details: /tmp/zyvon-install.log");
                     1
                 }
             }
@@ -284,22 +216,58 @@ fn run_installer(args: &[String]) -> i32 {
     install_and_report(&cfg)
 }
 
-fn parse_drivers(spec: &str) -> Vec<String> {
-    // --drivers wifi,bluetooth,audio | all | none
+/// The installer's options, into `cfg`; returns the --disk value. Unknown
+/// options and options without their value are errors.
+fn parse_install_args(args: &[String], cfg: &mut Config) -> Result<Option<String>, String> {
+    let mut disk = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--disk" => disk = Some(value()?),
+            "--hostname" => cfg.hostname = value()?,
+            "--user" => cfg.username = value()?,
+            "--password" => cfg.password = value()?,
+            "--root-password" => cfg.root_password = value()?,
+            "--keymap" => cfg.keymap = value()?.to_ascii_lowercase(),
+            "--timezone" => cfg.timezone = value()?,
+            "--site" => cfg.site_url = value()?,
+            "--drivers" => cfg.drivers = parse_drivers(&value()?)?,
+            "--swap" => cfg.swap = true,
+            "--no-swap" => cfg.swap = false,
+            "--bios" => cfg.layout = crate::disk::PartitionScheme::Bios,
+            "--efi" => cfg.layout = crate::disk::PartitionScheme::Efi,
+            "--ssh" | "--enable-ssh" => cfg.ssh = true,
+            // Accepted for compatibility; the version comes from the system.
+            "--version" => {
+                value()?;
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+    }
+    Ok(disk)
+}
+
+/// --drivers wifi,bluetooth,audio | all | none
+fn parse_drivers(spec: &str) -> Result<Vec<String>, String> {
     let spec = spec.trim().to_ascii_lowercase();
+    let known: Vec<&str> = crate::install::DRIVER_GROUPS.iter().map(|(g, _)| *g).collect();
     if spec == "all" {
-        return crate::install::DRIVER_GROUPS
-            .iter()
-            .map(|(g, _)| g.to_string())
-            .collect();
+        return Ok(known.iter().map(|g| g.to_string()).collect());
     }
     if spec.is_empty() || spec == "none" {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let known: Vec<&str> = crate::install::DRIVER_GROUPS.iter().map(|(g, _)| *g).collect();
     spec.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| known.contains(&s.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if known.contains(&s) {
+                Ok(s.to_string())
+            } else {
+                Err(format!("unknown driver group '{s}' (use {}, all or none)", known.join(", ")))
+            }
+        })
         .collect()
 }
 
@@ -343,6 +311,7 @@ fn install_and_report(cfg: &Config) -> i32 {
         }
         Err(e) => {
             eprintln!("✗ Installation failed: {e}");
+            eprintln!("  Details: /tmp/zyvon-install.log");
             1
         }
     }
@@ -353,28 +322,74 @@ fn env_version() -> String {
 }
 
 fn print_usage() {
-    println!(
-        "zyvon OS installer\n\n\
-USAGE:\n\
-  zyvon-install                     Interactive guided TUI (offline)\n\
-  zyvon-install --disk sda [opts]   Unattended install\n\
-  zyvon-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\
-  zyvon-update --fix-identity       repair /etc/os-release when a Debian\n\
-                                       package overwrote the zyvon branding\n\
-OPTIONS:\n\
-  --disk <dev>         Target disk (e.g. sda)\n\
-  --hostname <name>    Hostname (default: zyvon)\n\
-  --user <user>        Username  (default: zyvon)\n\
-  --password <pass>    User password (default: zyvon)\n\
-  --root-password <p>  Root password (default: root login disabled)\n\
-  --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n\
-  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
-  --site <url>         Enrollment server (default: https://zyvon.download)\n\
-  --swap | --no-swap   Create a swap partition (default: swap on)\n\
-  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n\
-  --ssh                Enable sshd on the installed system (server-ready)\n\
-  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n\
-  --version <ver>      Version to record\n\
-  -h, --help           Show this help\n"
+    // (concat! keeps the indentation: a `\` line continuation in a string
+    // literal also swallows the next line's leading spaces.)
+    print!(
+        "{}",
+        concat!(
+            "zyvon OS installer\n",
+            "\n",
+            "USAGE:\n",
+            "  zyvon-install                     Interactive guided TUI (offline)\n",
+            "  zyvon-install --disk sda [opts]   Unattended install\n",
+            "  sudo pkx -Syu                     update the installed system (everything)\n",
+            "\n",
+            "OPTIONS:\n",
+            "  --disk <disk>        Target disk: sda, /dev/nvme0n1 or /dev/disk/by-id/…\n",
+            "  --hostname <name>    Hostname (default: zyvon)\n",
+            "  --user <user>        Username  (default: zyvon)\n",
+            "  --password <pass>    User password (default: zyvon)\n",
+            "  --root-password <p>  Root password (default: root login disabled)\n",
+            "  --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n",
+            "  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n",
+            "  --site <url>         Enrollment server (default: https://zyvon.download)\n",
+            "  --swap | --no-swap   Create a swap partition (default: swap on)\n",
+            "  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n",
+            "  --ssh                Enable sshd on the installed system (server-ready)\n",
+            "  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n",
+            "  --version <ver>      Accepted for compatibility (ignored)\n",
+            "  -h, --help           Show this help\n",
+        )
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<(Option<String>, Config), String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let mut cfg = Config::default();
+        parse_install_args(&args, &mut cfg).map(|d| (d, cfg))
+    }
+
+    #[test]
+    fn unattended_options() {
+        let (disk, cfg) = parse(&[
+            "--disk", "/dev/vda", "--hostname", "web1", "--user", "ops", "--password", "--pw--",
+            "--keymap", "ET", "--timezone", "Europe/Tallinn", "--no-swap", "--bios", "--ssh",
+            "--drivers", "wifi,audio", "--version", "1.2.3",
+        ])
+        .unwrap();
+        assert_eq!(disk.as_deref(), Some("/dev/vda"));
+        assert_eq!((cfg.hostname.as_str(), cfg.username.as_str()), ("web1", "ops"));
+        assert_eq!(cfg.password, "--pw--", "a value may start with --");
+        assert_eq!(cfg.keymap, "et");
+        assert!(!cfg.swap && cfg.ssh);
+        assert_eq!(cfg.layout, crate::disk::PartitionScheme::Bios);
+        assert_eq!(cfg.drivers, ["wifi", "audio"]);
+        // No --disk: the guided installer, preset with the options.
+        assert_eq!(parse(&["--hostname", "web1"]).unwrap().0, None);
+    }
+
+    #[test]
+    fn mistakes_are_errors() {
+        assert!(parse(&["--disk", "vda", "--pasword", "x"]).unwrap_err().contains("--pasword"));
+        assert!(parse(&["--disk"]).unwrap_err().contains("needs a value"));
+        assert!(parse(&["--disk", "vda", "--password"]).unwrap_err().contains("--password"));
+        assert!(parse(&["vda"]).unwrap_err().contains("unknown option 'vda'"));
+        assert!(parse(&["--drivers", "wifi,blutooth"]).unwrap_err().contains("blutooth"));
+        assert_eq!(parse(&["--drivers", "none"]).unwrap().1.drivers, Vec::<String>::new());
+        assert_eq!(parse(&["--drivers", "all"]).unwrap().1.drivers.len(), 3);
+    }
 }
