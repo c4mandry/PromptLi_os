@@ -65,7 +65,7 @@ fn in_use(dev: &serde_json::Value) -> Option<String> {
     while let Some(d) = stack.pop() {
         let mp = text(&d["mountpoint"]);
         if mp.starts_with("/run/live/") || mp == "/run/live" {
-            return Some("live medium (the zyvon install stick)".to_string());
+            return Some("the zyvon install medium (live system)".to_string());
         }
         if found.is_none() {
             let ty = text(&d["type"]);
@@ -434,7 +434,7 @@ mod tests {
         let disks = parse(PC);
         let stick = by_name(&disks, "sda");
         assert!(!stick.usable());
-        assert!(stick.unusable.as_deref().unwrap().contains("live medium"), "{:?}", stick.unusable);
+        assert!(stick.unusable.as_deref().unwrap().contains("install medium"), "{:?}", stick.unusable);
         assert_eq!(stick.contents, r#"2 partitions: iso9660 "ZYVON_1_42_1", vfat "ZYVON_EFI""#);
         // Only the internal disk is offered.
         let usable: Vec<&str> = disks.iter().filter(|d| d.usable()).map(|d| d.name.as_str()).collect();
@@ -468,7 +468,7 @@ mod tests {
     fn choosing_a_disk() {
         assert_eq!(choose_disk(parse(PC), "nvme0n1").unwrap().name, "nvme0n1");
         let e = choose_disk(parse(PC), "sda").unwrap_err().to_string();
-        assert!(e.contains("not installing to sda") && e.contains("live medium"), "{e}");
+        assert!(e.contains("not installing to sda") && e.contains("install medium"), "{e}");
         let e = choose_disk(parse(PC), "zram0").unwrap_err().to_string();
         assert!(e.contains("no disk named") && e.contains("nvme0n1"), "{e}");
         let e = choose_disk(parse(SERVER), "sdx").unwrap_err().to_string();

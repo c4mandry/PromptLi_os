@@ -853,12 +853,13 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
         .iter()
         .map(|d| {
             let chosen = if d.name == cfg.disk { "  ●" } else { "" };
-            let label = format!("  {:<10} {:>9}  {}{}", d.name, d.size_human(), d.kind(), chosen);
+            let label = format!("{:<10} {:>9}  {}{}", d.name, d.size_human(), d.kind(), chosen);
             match &d.unusable {
                 None => ListItem::new(Line::from(Span::raw(label))),
+                // Short here ("in use"); the line below the list says why.
                 Some(why) => ListItem::new(Line::from(vec![
                     Span::styled(label, Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("  [{why}]"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("  [{}]", why.split(':').next().unwrap_or(why)), Style::default().fg(DANGER)),
                 ])),
             }
         })
@@ -1196,6 +1197,58 @@ mod tests {
         assert_eq!(TIMEZONE_PRESETS[picker_start(Screen::Timezone, &cfg)], "Europe/Riga");
         let custom = Config { keymap: "de-latin1".to_string(), ..cfg };
         assert_eq!(picker_start(Screen::Keymap, &custom), KEYMAP_PRESETS.len(), "custom…");
+    }
+
+    /// Draw one screen on an 80x24 console and return its text.
+    fn render(screen: Screen, disks: &[Disk], cfg: &Config, disk_sel: usize) -> String {
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let menu = ListState::default();
+        term.draw(|f| {
+            draw_menu(f, screen, &menu, cfg, disks, &Input::None, &EditState::default(), disk_sel, 0, 0)
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn disk_screen_on_an_80x24_console() {
+        let mut stick = disk(
+            "sda",
+            r#"2 partitions: iso9660 "ZYVON_1_42_1", vfat"#,
+            Some("in use: the zyvon install medium (live system)"),
+        );
+        stick.model = "SanDisk 3.2Gen1".to_string();
+        stick.tran = "usb".to_string();
+        let mut nvme = disk("nvme0n1", r#"4 partitions: vfat "SYSTEM", unformatted, ntfs "Windows", …"#, None);
+        nvme.model = "Samsung SSD 980 PRO 500GB".to_string();
+        nvme.tran = "nvme".to_string();
+        let disks = [stick, nvme];
+        let cfg = Config::default();
+        let out = render(Screen::Disk, &disks, &cfg, 1);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}");
+        }
+        assert!(out.contains("▶ nvme0n1"), "{out}");
+        assert!(out.contains("SanDisk 3.2Gen1, USB  [in use]"), "{out}");
+        assert!(out.contains("WARNING: everything on nvme0n1 is erased."), "{out}");
+        let out = render(Screen::Disk, &disks, &cfg, 0);
+        assert!(out.contains("Cannot install to sda: in use: the zyvon install medium"), "{out}");
+
+        let cfg = Config { disk: "nvme0n1".to_string(), disk_info: disks[1].describe(), ..Config::default() };
+        let out = render(Screen::Review, &disks, &cfg, 1);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}");
+        }
+        assert!(out.contains("! ALL DATA ON nvme0n1 WILL BE DESTROYED."), "{out}");
+        assert!(out.contains("Samsung SSD 980"), "{out}");
     }
 
     #[test]
