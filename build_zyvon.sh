@@ -3628,6 +3628,9 @@ if [ -f "$ISO_PATH" ]; then
     ISO_SHA=$(sha256sum "$ISO_PATH" | cut -d' ' -f1)
     ISO_SIZE=$(stat -c %s "$ISO_PATH")
     ISO_DATE=$(date -u +%Y-%m-%d)
+    # What is new in this release, one per line, before the standing notes.
+    RELEASE_NOTES_NEW=$(sed -e '/^[[:space:]]*$/d' -e 's/[\\"]/\\&/g' -e 's/.*/    "&",/' \
+        "$SCRIPT_DIR_REPO/tools/release-notes.txt" 2>/dev/null || true)
     cat > "$OUTPUT_DIR/latest.json" << JSON
 {
   "name": "zyvon OS",
@@ -3649,6 +3652,7 @@ if [ -f "$ISO_PATH" ]; then
   "edition": ${EDITION},
   "edition_name": "${EDITION_NAME}",
   "release_notes": [
+$RELEASE_NOTES_NEW
     "NATIVE AUR: pacman -S <pkg> resolves the whole AUR dependency tree (AUR RPC + .SRCINFO, split packages, provides), builds every AUR dependency first, and installs each result as a real .deb",
     "Arch dependencies map to Debian packages automatically — runtime libraries AND the -dev headers needed to compile (gtk3, openssl, python-*, perl-*, sonames, …), plus Arch's implicit base-devel toolchain",
     "Converted packages carry real Depends (dpkg-shlibdeps), Provides/Conflicts/Replaces, valid Debian names/versions, conffiles, and maintainer scripts that run the Arch install functions and pacman hook equivalents (sysusers, tmpfiles, systemd, icon/mime/desktop caches)",
