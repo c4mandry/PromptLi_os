@@ -59,6 +59,12 @@ printf 'short\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1 && bad "a s
 printf 'õige-parool "1" \\x\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1; rc=$?
 { [ $rc = 0 ] && ip -4 addr show "$ME" | grep -q '10\.9\.1\.'; } && ok "WPA2, letters and quotes in name and password ($(tail -1 "$D/o"))" || bad "WPA2: rc=$rc $(cat "$D/o"); $(journalctl -u "wpa_supplicant@$ME" -n 5 --no-pager -o cat | tail -5)"
 "$W" status | grep -q 'Kodu võrk: 2.4 (10\.9\.1\.' && ok "status shows name and address" || bad "status: $("$W" status)"
+n=0
+for _ in 1 2 3 4 5; do
+    "$W" forget 'Kodu võrk: 2.4' >/dev/null; printf 'wrong-password\n' | "$W" join 'Kodu võrk: 2.4' --stdin >/dev/null 2>&1
+    printf 'õige-parool "1" \\x\n' | "$W" join 'Kodu võrk: 2.4' --stdin >/dev/null 2>&1 && n=$((n + 1))
+done
+[ $n = 5 ] && ok "the right password straight after a wrong one, 5 times" || bad "the right password after a wrong one: $n of 5"
 [ "$(stat -c %a "/etc/wpa_supplicant/wpa_supplicant-$ME.conf")" = 600 ] && ok "only root can read the password" || bad "file mode"
 systemctl is-enabled --quiet "wpa_supplicant@$ME" && ok "joined again at the next start" || bad "not enabled"
 
@@ -74,5 +80,33 @@ R="$D/root"; mkdir -p "$R/etc"; "$W" copy "$R"
 "$W" off >/dev/null; sleep 1; "$W" status >/dev/null && bad "still connected after off" || ok "off"
 "$W" on >/dev/null; for _ in $(seq 20); do "$W" status 2>/dev/null | grep -q '10\.9' && break; sleep 1; done
 "$W" status | grep -q '10\.9' && ok "on joins a saved network by itself" || bad "on: $("$W" status)"
+
+# NetworkManager arrives later (GNOME and KDE bring it): it gets the saved
+# networks and the card, and nothing of ours keeps using it.
+DROP=/etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf
+[ -e "$DROP" ] && ok "NetworkManager's service calls the handover" || { bad "no $DROP in this image"; mkdir -p "${DROP%/*}"; }
+printf '[Service]\nExecStartPre=-+%s handover\n' "$W" > "$DROP"
+ln -sf /dev/null /etc/systemd/system/wpa_supplicant.service      # as in the image, Wi-Fi not chosen
+systemctl daemon-reload
+command -v nmcli >/dev/null || apt-get -y -qq install network-manager >/dev/null 2>&1
+systemctl is-active --quiet NetworkManager || systemctl start NetworkManager
+nm_on() { nmcli -t -f DEVICE,STATE,CONNECTION device | grep -qF "$ME:connected:$1"; }
+for _ in $(seq 60); do nm_on '' && ip -4 addr show "$ME" | grep -q '10\.9\.' && break; sleep 1; done
+nm_on 'WPA3 only' && ok "NetworkManager joined the network in use before, by itself (WPA3)" || bad "NetworkManager: $(nmcli -t -f DEVICE,STATE,CONNECTION device | tr '\n' ' ') $(journalctl -u NetworkManager -n 8 --no-pager -o cat | tail -8)"
+ip -4 addr show "$ME" | grep -q '10\.9\.2\.' && ok "with an address" || bad "no address: $(ip -4 -o addr show "$ME")"
+{ ! systemctl is-active --quiet "wpa_supplicant@$ME" && ! systemctl is-enabled --quiet "wpa_supplicant@$ME" 2>/dev/null && [ ! -e "/etc/wpa_supplicant/wpa_supplicant-$ME.conf" ] && [ ! -e /etc/systemd/network/20-zyvon-wifi.network ]; } \
+    && ok "only NetworkManager uses the card" || bad "ours still there: $(ls /etc/wpa_supplicant /etc/systemd/network | tr '\n' ' ')"
+[ "$(stat -c %a /etc/NetworkManager/system-connections/zyvon-*.nmconnection | sort -u)" = 600 ] && ok "only root can read the passwords there" || bad "key file mode"
+nmcli -w 40 connection up id 'Kodu võrk: 2.4' > "$D/o" 2>&1; rc=$?
+{ [ $rc = 0 ] && ip -4 addr show "$ME" | grep -q '10\.9\.1\.'; } && ok "letters, quotes and backslashes came along" || bad "second network: rc=$rc $(cat "$D/o")"
+"$W" status | grep -q '^Connected to Kodu võrk: 2.4 (10\.9\.1\.' && ok "status, through NetworkManager" || bad "status: $("$W" status)"
+"$W" list --plain | grep -qF "	wpa	Kodu võrk: 2.4" && ok "list, through NetworkManager" || bad "list: $("$W" list --plain)"
+# a new password on the router: the saved one is wrong from now on
+nmcli connection modify id 'Kodu võrk: 2.4' wifi-sec.psk not-the-password; nmcli connection up id 'WPA3 only' >/dev/null 2>&1
+printf 'wrong-password\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1 && bad "NetworkManager took a wrong password" || ok "NetworkManager: a wrong password is refused ($(tail -1 "$D/o"))"
+[ "$(nmcli -s -g 802-11-wireless-security.psk connection show 'Kodu võrk: 2.4')" = not-the-password ] && ok "and what was saved before is back" || bad "after a failed join: $(nmcli -t -f NAME connection show | tr '\n' ' ')"
+printf 'õige-parool "1" \\x\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1; rc=$?
+{ [ $rc = 0 ] && ip -4 addr show "$ME" | grep -q '10\.9\.1\.'; } && ok "join with a new password" || bad "join: rc=$rc $(cat "$D/o"); $(nmcli -t -f NAME connection show | tr '\n' ' ')"
+"$W" forget 'Kodu võrk: 2.4' >/dev/null && ! nmcli -t -f NAME connection show | grep -q '^Kodu' && ok "forget, through NetworkManager" || bad "forget: $(nmcli -t -f NAME connection show | tr '\n' ' ')"
 
 [ "$fails" -eq 0 ] && echo "all Wi-Fi checks passed" || { echo "$fails FAILED"; exit 1; }
