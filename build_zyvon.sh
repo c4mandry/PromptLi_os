@@ -126,7 +126,13 @@ if findmnt -rn -o TARGET 2>/dev/null | grep -q "^$BUILD_DIR/"; then
     exit 1
 fi
 rm -rf --one-file-system "$BUILD_DIR" "$OUTPUT_DIR"
-mkdir -p "$BUILD_DIR" "$OUTPUT_DIR"
+# Plain mkdir, not -p: /var/tmp is writable by every user, and one who
+# re-creates the directory right after the rm would own the build (or the
+# output, before it is published). mkdir fails if anything is there.
+mkdir -p "$(dirname "$BUILD_DIR")" "$(dirname "$OUTPUT_DIR")"
+for d in "$BUILD_DIR" "$OUTPUT_DIR"; do
+    mkdir -m 755 "$d" || { echo "ERROR: $d still exists after rm -rf — refusing to build in it." >&2; exit 1; }
+done
 cd "$BUILD_DIR"
 
 echo "[*] Configuring live-build..."
