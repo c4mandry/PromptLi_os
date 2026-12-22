@@ -2246,14 +2246,17 @@ case "${1:-start}" in
         ;;
     utf8)
         # Plain console: UTF-8 mode + the zyvon font (the old zyvon-term).
+        # Not setupcon --save: that also reloads the login keymap (your
+        # layout would go) and the 8x16 font (24/32 would go).
         [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
-        printf '\033%%G' > /dev/tty0 2>/dev/null || true
-        if command -v setupcon >/dev/null 2>&1; then
-            setupcon --save 2>/dev/null || true
-        else
+        for t in 1 2 3 4 5 6; do
+            [ -e "/dev/tty$t" ] || continue
+            printf '\033%%G' > "/dev/tty$t" 2>/dev/null
+            kbd_mode -u -C "/dev/tty$t" 2>/dev/null
+        done
+        /usr/local/bin/zyvon-console-font 2>/dev/null || \
             setfont /usr/share/consolefonts/zyvon16.psf.gz 2>/dev/null || true
-        fi
-        echo "Console: UTF-8 mode, Unicode font active."
+        echo "Console: UTF-8 mode, zyvon font."
         ;;
     -v|--version) echo "zyvon-term $VERSION" ;;
     -h|--help|help) sed -n '2,16s/^# \{0,1\}//p' "$0" ;;
