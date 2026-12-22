@@ -11,8 +11,9 @@ Two commands ship from a single compiled binary (dispatch via `argv[0]`):
   the console keymap and timezone, a review screen, and a live progress
   screen during the install. Works **fully offline** — the website callback
   is best-effort and never blocks.
-- **`zyvon-update`** — checks for / applies OS updates via apt
-  (`--check`, `--apply`).
+- **`zyvon-update`** — the same update as `pkx -Syu`: Debian packages,
+  the newest zyvon release of the edition (a small payload), then AUR
+  packages; `--check` only reports whether a newer release exists.
 
 ## Why Rust
 

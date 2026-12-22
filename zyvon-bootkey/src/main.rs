@@ -99,12 +99,12 @@ impl Keyboards {
     fn held(&self) -> Vec<(String, Vec<usize>)> {
         let mut out = Vec::new();
         for (name, dev) in &self.open {
-            if let Some((f, caps)) = dev {
-                if let Some(st) = key_state(f) {
-                    let h = held_keys(&st, caps);
-                    if !h.is_empty() {
-                        out.push((name.clone(), h));
-                    }
+            if let Some((f, caps)) = dev
+                && let Some(st) = key_state(f)
+            {
+                let h = held_keys(&st, caps);
+                if !h.is_empty() {
+                    out.push((name.clone(), h));
                 }
             }
         }

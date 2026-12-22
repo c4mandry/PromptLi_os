@@ -34,6 +34,8 @@ SHA=$(jq -r .update_sha256 "$M")
 [ "${V%%.*}" = "$E" ] || { echo "error: version $V does not belong to edition $E" >&2; exit 1; }
 [ -f "$OUT/$ISO" ] && [ -f "$OUT/$UPD" ] || { echo "error: $ISO or $UPD missing in $OUT" >&2; exit 1; }
 [ "$(sha256sum "$OUT/$UPD" | cut -d' ' -f1)" = "$SHA" ] || { echo "error: payload sha256 does not match the manifest" >&2; exit 1; }
+# The site shows the manifest's ISO sha256 for people to check the download.
+[ "$(sha256sum "$OUT/$ISO" | cut -d' ' -f1)" = "$(jq -r .sha256 "$M")" ] || { echo "error: ISO sha256 does not match the manifest" >&2; exit 1; }
 
 # put <local-file> <name>: copy under a hidden name, then rename into place.
 put() {

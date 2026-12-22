@@ -41,7 +41,7 @@ desktop_name() { n=$(sed -n 's/^Name=//p' "$1" | head -1); printf '%s' "${n:-$(b
 
 # ── setup: what every X session needs, plus per-WM helpers ─────────
 X_BASE="xserver-xorg-core xserver-xorg-input-libinput xinit xauth x11-xserver-utils x11-utils
-dbus-x11 libgl1-mesa-dri fonts-dejavu-core alacritty"
+dbus-x11 libgl1-mesa-dri fonts-dejavu-core alacritty lxpolkit"
 
 # Helpers the WM's default configuration calls (without them its keys do
 # nothing and the screen stays empty).
@@ -97,9 +97,31 @@ cmd_setup() {
     [ "$need_x" = 1 ] && base="$X_BASE"
     # shellcheck disable=SC2086
     apt_install $base $extra || { say "[zyvon] could not install everything (no internet?) — run: sudo zyvon-session setup"; exit 1; }
+    [ "$need_x" = 1 ] && terminal_alternative
     for f in $files; do
         say "[zyvon] $(desktop_name "$f") is ready. Start it from the console with: zyvon-session $(basename "$f" .desktop)"
     done
+}
+
+# x-terminal-emulator is what window manager menus and keys start (Fluxbox
+# Alt+F1, Openbox's menu, i3-sensible-terminal). With foot and alacritty
+# both installed it could be foot, which is Wayland-only: in every X
+# session the terminal key then did nothing. zyvon-terminal starts foot
+# under Wayland and alacritty (else xterm) under X.
+ZTERM=/usr/local/bin/zyvon-terminal
+terminal_alternative() {
+    cat > "$ZTERM.new" <<'EOF'
+#!/bin/sh
+# zyvon OS: x-terminal-emulator: foot under Wayland, alacritty under X
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v foot >/dev/null 2>&1; then exec foot "$@"; fi
+for t in alacritty xterm foot; do
+    command -v "$t" >/dev/null 2>&1 && exec "$t" "$@"
+done
+echo "zyvon-terminal: no terminal is installed" >&2
+exit 127
+EOF
+    chmod 755 "$ZTERM.new" && mv -f "$ZTERM.new" "$ZTERM" || return 0
+    update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator "$ZTERM" 60 >/dev/null 2>&1 || true
 }
 
 # ── inside the X session ──────────────────────────────────────────
@@ -131,12 +153,26 @@ first_run_fixes() {   # <session name>
     esac
 }
 
+# Programs that ask for root through pkexec (GParted, Ventoy, Timeshift,
+# …) need a polkit agent to show the password dialog; without one they
+# quit with "Error creating textual authentication agent". Full desktops
+# start their own agent; window managers do not.
+polkit_agent() {   # <session name>
+    case "$1" in
+        gnome*|plasma*|kde*|xfce*|mate*|cinnamon*|lxqt*|lxde*|budgie*|deepin*|unity*|pantheon*|enlightenment*) return 0 ;;
+    esac
+    command -v lxpolkit >/dev/null 2>&1 || return 0
+    pgrep -u "$(id -u)" -f 'polkit.*(agent|authentication)|lxpolkit|lxqt-policykit' >/dev/null 2>&1 && return 0
+    lxpolkit >/dev/null 2>&1 &
+}
+
 cmd_run() {   # inside startx: __run <name>
     name="$1"
     f=$(sessions | awk -F'\t' -v n="$name" '$1 == n {print $3; exit}')
     [ -n "$f" ] || die "no session $name"
     best_refresh
     first_run_fixes "$name"
+    polkit_agent "$name"
     ex=$(desktop_exec "$f")
     if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ ! -S "/run/user/$(id -u)/bus" ] && command -v dbus-run-session >/dev/null 2>&1; then
         exec dbus-run-session -- sh -c "exec $ex"

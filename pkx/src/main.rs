@@ -128,6 +128,15 @@ unsafe extern "C" {
     fn libc_geteuid() -> u32;
     #[link_name = "signal"]
     fn libc_signal(sig: i32, handler: usize) -> usize;
+    #[link_name = "isatty"]
+    fn libc_isatty(fd: i32) -> i32;
+    #[link_name = "statvfs"]
+    fn libc_statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
+}
+
+/// Is someone at a terminal to answer questions (stdin is a tty)?
+fn stdin_is_tty() -> bool {
+    unsafe { libc_isatty(0) == 1 }
 }
 
 const SIGPIPE: i32 = 13;
@@ -208,22 +217,130 @@ fn apt(argv: &[&str]) -> i32 {
         "-y",
     ];
     args.extend_from_slice(argv);
-    match Command::new("apt-get")
+    // stderr passes through pkx, which notes apt running out of disk space.
+    let mut child = match Command::new("apt-get")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .env("APT_LISTCHANGES_FRONTEND", "none")
         .args(&args)
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(st) => st.code().unwrap_or(1),
+        Ok(c) => c,
         Err(e) => {
             eprintln!("pkx: failed to run apt-get: {e}");
+            return -1;
+        }
+    };
+    if let Some(mut err) = child.stderr.take() {
+        let mut buf = [0u8; 4096];
+        // The end of the previous read, so a message split across two
+        // reads is still seen.
+        let mut tail: Vec<u8> = Vec::new();
+        loop {
+            let n = match std::io::Read::read(&mut err, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let mut stderr = std::io::stderr();
+            let _ = stderr.write_all(&buf[..n]);
+            let _ = stderr.flush();
+            tail.extend_from_slice(&buf[..n]);
+            if no_space_message(&String::from_utf8_lossy(&tail)) {
+                APT_NO_SPACE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let keep = tail.len().saturating_sub(200);
+            tail.drain(..keep);
+        }
+    }
+    match child.wait() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("pkx: apt-get: {e}");
             -1
         }
     }
 }
 
+/// Set when apt said the disk is full: every later source would fail the
+/// same way (the AUR step died at "mktemp: No space left on device" and pkx
+/// then reported only "could not install").
+static APT_NO_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn no_space_message(text: &str) -> bool {
+    text.contains("No space left on device") || text.contains("You don't have enough free space")
+}
+
+/// Below this much free space where installs write, pkx does not start:
+/// apt cannot unpack, the AUR cannot build, and every step fails in turn.
+const LOW_SPACE_MB: u64 = 200;
+const SPACE_PATHS: [&str; 4] = ["/", "/var", "/var/cache/apt/archives", "/var/tmp"];
+
+/// Free space in MB on the filesystem holding `path` — as root, including
+/// the blocks reserved for root, as apt counts it.
+fn free_mb(path: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(path).ok()?;
+    // struct statvfs: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, …
+    // (unsigned long / 64-bit counts), 112 bytes on 64-bit Linux.
+    let mut buf = [0u64; 16];
+    if unsafe { libc_statvfs(c.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let unit = if buf[1] != 0 { buf[1] } else { buf[0] };
+    let blocks = if unsafe { libc_geteuid() } == 0 { buf[3] } else { buf[4] };
+    Some(blocks.saturating_mul(unit) / (1024 * 1024))
+}
+
+/// "the disk is full (/var: 12 MB free)" for the first of `paths` with
+/// less than LOW_SPACE_MB free.
+fn low_space(paths: &[&str], free: impl Fn(&str) -> Option<u64>) -> Option<String> {
+    paths.iter().find_map(|p| {
+        free(p)
+            .filter(|mb| *mb < LOW_SPACE_MB)
+            .map(|mb| format!("the disk is full ({p}: {mb} MB free)"))
+    })
+}
+
+/// Stop when the disk is full — before starting, and after a step failed —
+/// with the reason, instead of trying every other source in turn.
+fn stop_if_disk_full() {
+    let why = low_space(&SPACE_PATHS, free_mb).or_else(|| {
+        APT_NO_SPACE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| "apt ran out of disk space".to_string())
+    });
+    if let Some(why) = why {
+        eprintln!("pkx: {why}: free some space first (see `df -h`; `sudo pkx clean` removes cached downloads), then run this again");
+        exit(1);
+    }
+}
+
 fn apt_update() -> i32 {
-    apt(&["update"])
+    let rc = apt(&["update"]);
+    if rc == 0 {
+        let _ = std::fs::create_dir_all("/var/lib/zyvon");
+        let _ = std::fs::write(LISTS_STAMP, b"");
+    }
+    rc
+}
+
+/// Touched after every successful apt update. The lists' own file times
+/// are the servers' Last-Modified dates: old for a quiet repository, and
+/// one repository dates its index in the year 2446, which made every
+/// install refresh the lists first (pkx counted a future time as stale).
+const LISTS_STAMP: &str = "/var/lib/zyvon/apt-lists-refreshed";
+
+/// Are the package lists older than a week? pkx's own stamp decides; a
+/// system without one goes by the newest index file, where a time in the
+/// future counts as now.
+fn lists_stale(
+    now: std::time::SystemTime,
+    stamp: Option<std::time::SystemTime>,
+    newest: Option<std::time::SystemTime>,
+) -> bool {
+    stamp
+        .or(newest)
+        .map(|t| now.duration_since(t).unwrap_or_default().as_secs() > 7 * 24 * 60 * 60)
+        .unwrap_or(true)
 }
 
 /// Install the tools a backend needs. Returns false when apt could not
@@ -246,11 +363,276 @@ fn ensure_tools(tools: &[(&str, &str)]) -> bool {
     apt(&args) == 0
 }
 
+/// The repositories apt names in "Conflicting values set for option
+/// Signed-By regarding source <URI> <suite>: <a> != <b>" errors (any
+/// option), without a trailing "/". apt reads no source at all while one
+/// such conflict exists, so every install fails.
+fn apt_conflict_uris(stderr: &str) -> Vec<String> {
+    let mut uris: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        if !line.contains("Conflicting values set for option") {
+            continue;
+        }
+        let Some(src) = line.split(" regarding source ").nth(1) else {
+            continue;
+        };
+        if let Some(uri) = src.split_whitespace().next() {
+            let uri = uri.trim_end_matches('/').to_string();
+            if !uris.contains(&uri) {
+                uris.push(uri);
+            }
+        }
+    }
+    uris
+}
+
+/// The stanzas of a deb822 .sources file, as line-index ranges
+/// (blank lines separate them).
+fn deb822_stanzas(lines: &[&str]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim().is_empty() {
+            if let Some(s) = start.take() {
+                out.push(s..i);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push(s..lines.len());
+    }
+    out
+}
+
+/// The value of a deb822 field in one stanza (case-insensitive name,
+/// continuation lines included).
+fn deb822_field(lines: &[&str], r: &std::ops::Range<usize>, name: &str) -> Option<String> {
+    let mut val: Option<String> = None;
+    for l in &lines[r.clone()] {
+        if l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with(' ') || l.starts_with('\t') {
+            if let Some(v) = val.as_mut() {
+                v.push(' ');
+                v.push_str(l.trim());
+            }
+            continue;
+        }
+        if val.is_some() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                val = Some(v.trim().to_string());
+            }
+        }
+    }
+    val
+}
+
+/// A one-line "deb [opts] URI suite comps" entry's URI and its signed-by.
+fn list_entry(line: &str) -> Option<(String, Option<String>)> {
+    let l = line.trim();
+    let rest = l.strip_prefix("deb-src ").or_else(|| l.strip_prefix("deb "))?.trim_start();
+    let (opts, rest) = match rest.strip_prefix('[') {
+        Some(r) => r.split_once(']').map(|(o, r)| (o, r.trim_start()))?,
+        None => ("", rest),
+    };
+    let uri = rest.split_whitespace().next()?.trim_end_matches('/').to_string();
+    let signed = opts
+        .split_whitespace()
+        .find_map(|o| o.strip_prefix("signed-by="))
+        .map(String::from);
+    Some((uri, signed))
+}
+
+/// Does this sources file define `uri`? Returns its Signed-By (a path,
+/// an inline key, or "" when it names none).
+fn sources_entry(text: &str, uri: &str, deb822: bool) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if deb822 {
+        for r in deb822_stanzas(&lines) {
+            if deb822_field(&lines, &r, "Enabled").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+                continue;
+            }
+            let uris = deb822_field(&lines, &r, "URIs").unwrap_or_default();
+            if uris.split_whitespace().any(|u| u.trim_end_matches('/') == uri) {
+                return Some(deb822_field(&lines, &r, "Signed-By").unwrap_or_default());
+            }
+        }
+        None
+    } else {
+        lines
+            .iter()
+            .filter_map(|l| list_entry(l))
+            .find(|(u, _)| u == uri)
+            .map(|(_, s)| s.unwrap_or_default())
+    }
+}
+
+/// The same file with every entry for `uri` switched off: "Enabled: no" in
+/// a deb822 stanza, a comment for a one-line entry. `why` goes in a comment.
+fn sources_disable(text: &str, uri: &str, deb822: bool, why: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    if deb822 {
+        let hit: Vec<std::ops::Range<usize>> = deb822_stanzas(&lines)
+            .into_iter()
+            .filter(|r| {
+                deb822_field(&lines, r, "URIs")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .any(|u| u.trim_end_matches('/') == uri)
+            })
+            .collect();
+        out.push(format!("# {why}"));
+        out.push(String::new());
+        for (i, l) in lines.iter().enumerate() {
+            if hit.iter().any(|r| r.start == i) {
+                out.push("Enabled: no".to_string());
+            }
+            let enabled_line = l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("Enabled"));
+            if enabled_line && hit.iter().any(|r| r.contains(&i)) {
+                continue;
+            }
+            out.push((*l).to_string());
+        }
+    } else {
+        for l in &lines {
+            match list_entry(l) {
+                Some((u, _)) if u == uri => out.push(format!("# {why}: {}", l.trim())),
+                _ => out.push((*l).to_string()),
+            }
+        }
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// One file that defines a conflicting repository.
+struct SourceDef {
+    path: String,
+    /// Under sources.list.d (pkx edits only those, never the base lists).
+    extra: bool,
+    /// Its Signed-By names a keyring that is not there.
+    key_missing: bool,
+    /// Written by deb-get (its name is in /etc/deb-get/aptrepos).
+    debget: bool,
+    modified: std::time::SystemTime,
+}
+
+/// Which definition stays: a base list over sources.list.d, one whose key
+/// exists, the vendor's own file over the copy deb-get wrote (the vendor's
+/// package rewrites its file on every update, deb-get does not), then the
+/// newest.
+fn sources_keeper(defs: &[SourceDef]) -> usize {
+    let mut best = 0;
+    for (i, d) in defs.iter().enumerate().skip(1) {
+        let b = &defs[best];
+        let rank = |x: &SourceDef| (!x.extra, !x.key_missing, !x.debget, x.modified);
+        if rank(d) > rank(b) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// apt stops reading every source when two files define one repository
+/// with different keys. deb-get adds its own file for a vendor repository
+/// and some vendor packages then add theirs (Warp: warp-terminal.sources
+/// next to warpdotdev.sources); after that every apt install failed with
+/// "The list of sources could not be read". Keep one definition, switch
+/// the others off, and say so. Returns true when something was changed.
+fn fix_apt_sources() -> bool {
+    let mut changed = false;
+    for _ in 0..8 {
+        let Ok(out) = Command::new("apt-cache").arg("policy").output() else {
+            return changed;
+        };
+        let uris = apt_conflict_uris(&String::from_utf8_lossy(&out.stderr));
+        if uris.is_empty() {
+            return changed;
+        }
+        let debget_repos: Vec<String> = std::fs::read_to_string("/etc/deb-get/aptrepos")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(String::from))
+            .collect();
+        let mut files: Vec<(String, bool)> = vec![("/etc/apt/sources.list".into(), false)];
+        if let Ok(rd) = std::fs::read_dir("/etc/apt/sources.list.d") {
+            let mut names: Vec<String> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path().to_string_lossy().into_owned())
+                .filter(|p| p.ends_with(".list") || p.ends_with(".sources"))
+                .collect();
+            names.sort();
+            files.extend(names.into_iter().map(|p| (p, true)));
+        }
+        let mut progress = false;
+        for uri in &uris {
+            let mut defs: Vec<SourceDef> = Vec::new();
+            for (path, extra) in &files {
+                let Ok(text) = std::fs::read_to_string(path) else { continue };
+                let Some(key) = sources_entry(&text, uri, path.ends_with(".sources")) else {
+                    continue;
+                };
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                defs.push(SourceDef {
+                    path: path.clone(),
+                    extra: *extra,
+                    key_missing: key.starts_with('/') && !std::path::Path::new(&key).exists(),
+                    debget: *extra && debget_repos.contains(&stem),
+                    modified: std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH),
+                });
+            }
+            if defs.len() < 2 {
+                continue;
+            }
+            let keep = sources_keeper(&defs);
+            for (i, d) in defs.iter().enumerate() {
+                if i == keep || !d.extra {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&d.path) else { continue };
+                let why = format!(
+                    "pkx switched this off: {} defines the same repository with another key, and apt reads no source while both are on",
+                    defs[keep].path
+                );
+                let new = sources_disable(&text, uri, d.path.ends_with(".sources"), &why);
+                if std::fs::write(&d.path, new).is_ok() {
+                    println!(
+                        "[prep] apt: {} and {} both define {uri} with different keys (apt then reads no source at all) — kept {}, switched off the copy in {}",
+                        defs[keep].path, d.path, defs[keep].path, d.path
+                    );
+                    changed = true;
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            eprintln!("pkx: apt cannot read its sources (conflicting definitions of {}) — see apt-cache policy", uris.join(", "));
+            return changed;
+        }
+    }
+    changed
+}
+
 /// Repair an interrupted dpkg run and make sure apt actually has lists.
 /// Without this, a half-configured package makes every later install fail
 /// and an empty /var/lib/apt/lists makes every package look like "not in
 /// Debian", wrongly sending everything to the AUR.
 fn preflight() {
+    stop_if_disk_full();
+    fix_apt_sources();
     let broken = Command::new("dpkg")
         .arg("--audit")
         .output()
@@ -261,6 +643,7 @@ fn preflight() {
         let _ = run(&["dpkg", "--configure", "-a"], false);
         let _ = apt(&["install", "-f"]);
     }
+    let now = std::time::SystemTime::now();
     let mut newest: Option<std::time::SystemTime> = None;
     let mut has_lists = false;
     if let Ok(rd) = std::fs::read_dir("/var/lib/apt/lists") {
@@ -278,13 +661,10 @@ fn preflight() {
             }
         }
     }
+    let stamp = std::fs::metadata(LISTS_STAMP).and_then(|m| m.modified()).ok();
     // Stale lists make a package look absent from Debian, which used to
     // send installs down the AUR path for no reason. Refresh after a week.
-    let stale = newest
-        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-        .map(|age| age.as_secs() > 7 * 24 * 60 * 60)
-        .unwrap_or(true);
-    if !has_lists || stale {
+    if !has_lists || lists_stale(now, stamp, newest) {
         println!("[prep] apt lists are missing or stale — refreshing…");
         let _ = apt_update();
     }
@@ -333,6 +713,25 @@ fn pkg_in_apt(pkg: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Does an installed package provide `pkg`? apt installs a name that only
+/// exists as another package's Provides (fortune → fortune-mod); pkx then
+/// found no package "fortune", called the install failed and went on to
+/// a doomed AUR build.
+fn pkg_provided(pkg: &str) -> bool {
+    let (st, out) = capture(&["dpkg-query", "-W", "-f=${db:Status-Abbrev}${Provides}\n"]);
+    st == 0
+        && out
+            .lines()
+            .any(|l| l.starts_with("ii") && provides_name(l.get(3..).unwrap_or(""), pkg))
+}
+
+/// Is `name` in a Provides field ("fortune, foo (= 1.0)")?
+fn provides_name(provides: &str, name: &str) -> bool {
+    provides
+        .split(',')
+        .any(|p| p.split_whitespace().next() == Some(name))
 }
 
 fn pkg_installed(pkg: &str) -> bool {
@@ -673,13 +1072,75 @@ const SUCCESSORS: &[(&str, &str, &str)] = &[
     ("spotify", "spotify-client", "Spotify's Linux app is spotify-client, from Spotify's repository"),
     ("brave", "brave-browser", "Brave is brave-browser, from Brave's repository"),
     ("teams", "teams-for-linux", "Microsoft ended Teams for Linux; teams-for-linux is the maintained client"),
+    ("vscodium", "codium", "VSCodium is the codium package, from the VSCodium repository"),
+    ("vivaldi", "vivaldi-stable", "Vivaldi is vivaldi-stable, from Vivaldi's repository"),
+    ("microsoft-edge", "microsoft-edge-stable", "Microsoft Edge is microsoft-edge-stable, from Microsoft's repository"),
+    ("opera", "opera-stable", "Opera is opera-stable, from Opera's repository"),
+    ("onlyoffice", "onlyoffice-desktopeditors", "ONLYOFFICE's desktop app is onlyoffice-desktopeditors, from ONLYOFFICE's repository"),
+    ("dbeaver", "dbeaver-ce", "DBeaver's free edition is dbeaver-ce"),
+    ("slack", "slack-desktop", "Slack's Linux app is slack-desktop"),
+    ("zerotier", "zerotier-one", "ZeroTier is the zerotier-one package, from ZeroTier's repository"),
+    ("protonvpn", "proton-vpn-gnome-desktop", "Proton VPN's Linux app is proton-vpn-gnome-desktop, from Proton's repository"),
+    ("tabby", "tabby-terminal", "The Tabby terminal is tabby-terminal"),
+    ("plex", "plexmediaserver", "Plex Media Server is plexmediaserver, from Plex's repository"),
+    ("nextcloud", "nextcloud-desktop", "Debian packages the Nextcloud desktop client (nextcloud-desktop), not the server"),
+    // Debian names for what people type (other distributions' names,
+    // command names, short names).
+    ("obs", "obs-studio", "OBS is the obs-studio package"),
+    ("lua", "lua5.4", "Debian's current Lua is lua5.4"),
+    ("r", "r-base", "Debian's R is r-base"),
+    ("ninja", "ninja-build", "Debian's Ninja is ninja-build"),
+    ("android-tools", "android-sdk-platform-tools", "adb and fastboot come with android-sdk-platform-tools"),
+    ("mariadb", "mariadb-server", "The MariaDB database is mariadb-server"),
+    ("borg", "borgbackup", "Borg is the borgbackup package"),
+    ("dust", "du-dust", "Debian's dust is the du-dust package"),
+    ("doublecmd", "doublecmd-qt", "Double Commander is doublecmd-qt (or doublecmd-gtk)"),
+    ("kde", "kde-standard", "The KDE Plasma desktop with its standard apps is kde-standard"),
+    ("budgie", "budgie-desktop", "The Budgie desktop is budgie-desktop"),
+    ("poetry", "python3-poetry", "Debian's Poetry is python3-poetry"),
+    ("openshot", "openshot-qt", "Debian's OpenShot is openshot-qt"),
+    ("steam", "steam-installer", "Debian's Steam is steam-installer (from contrib; it adds 32-bit libraries)"),
+    ("mgba", "mgba-qt", "Debian's mGBA is mgba-qt (or mgba-sdl)"),
+    // Not in Debian 13: the AUR package under its AUR name.
+    ("telegram", "telegram-desktop-bin", "Debian 13 has no Telegram; telegram-desktop-bin is the official build"),
+    ("whatsapp", "zapzap", "WhatsApp has no Linux app; ZapZap is a WhatsApp Web desktop app"),
+    ("pycharm-community", "pycharm", "PyCharm Community became part of the one PyCharm in 2025"),
+    ("intellij-idea-community", "intellij-idea-ultimate-edition", "IntelliJ IDEA Community became part of the one IntelliJ IDEA in 2025"),
+    ("eclipse", "eclipse-java-bin", "The Eclipse IDE for Java is eclipse-java-bin"),
+    ("logseq", "logseq-desktop-bin", "Logseq's desktop app is logseq-desktop-bin"),
+    ("notion-app", "notion-app-electron", "Notion has no Linux app; notion-app-electron wraps the web app"),
 ];
 
 /// Names that cannot work on Debian 13 at all, with the reason.
-const GONE: [(&str, &str); 1] = [(
-    "python2",
-    "Python 2 reached its end of life in 2020: Debian 13 has no python2 and it does not build there. Use python3.",
-)];
+const GONE: [(&str, &str); 2] = [
+    (
+        "python2",
+        "Python 2 reached its end of life in 2020: Debian 13 has no python2 and it does not build there. Use python3.",
+    ),
+    (
+        "skype",
+        "Microsoft shut Skype down in May 2025; Microsoft Teams replaced it (pkx -i teams).",
+    ),
+];
+
+/// The AUR names of vendor apps that pkx installs under their Debian /
+/// deb-get name. Used only when the vendor's own .deb could not be
+/// installed (repository down, …): the AUR has no google-chrome-stable.
+const AUR_NAMES: &[(&str, &str)] = &[
+    ("google-chrome-stable", "google-chrome"),
+    ("code", "visual-studio-code-bin"),
+    ("spotify-client", "spotify"),
+    ("brave-browser", "brave-bin"),
+    ("microsoft-edge-stable", "microsoft-edge-stable-bin"),
+    ("codium", "vscodium-bin"),
+    ("opera-stable", "opera"),
+    ("onlyoffice-desktopeditors", "onlyoffice-bin"),
+    ("tabby-terminal", "tabby-bin"),
+];
+
+fn aur_name(pkg: &str) -> &str {
+    AUR_NAMES.iter().find(|(deb, _)| *deb == pkg).map(|(_, aur)| *aur).unwrap_or(pkg)
+}
 
 fn successor(pkg: &str) -> Option<(&'static str, &'static str)> {
     SUCCESSORS.iter().find(|(old, _, _)| *old == pkg).map(|(_, new, why)| (*new, *why))
@@ -876,7 +1337,7 @@ fn normalize_args(args: Vec<String>) -> Vec<String> {
 /// Hand a pacman operation to zyvon's pacman as typed (it elevates itself).
 fn pacman_passthrough(args: &[String]) -> ! {
     let Some(bin) = aur_backend() else {
-        eprintln!("pkx: zyvon's pacman is not installed (reinstall with: sudo zyvon-update)");
+        eprintln!("pkx: zyvon's pacman is not installed (it comes back with: sudo pkx -Syu)");
         exit(1);
     };
     let err = Command::new(&bin).args(args).exec();
@@ -939,6 +1400,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             argv.extend(&apt_flags);
             argv.push(&arg);
             if apt(&argv) != 0 {
+                stop_if_disk_full();
                 eprintln!("pkx: apt could not install {pkg}");
                 failed = true;
             }
@@ -984,15 +1446,22 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             }
         }
 
+        if let Some(arch) = foreign_arch_for(pkg) {
+            if !ok && !ensure_foreign_arch(arch) {
+                eprintln!("pkx: could not add the {arch} architecture that {pkg} needs");
+            }
+        }
+
         // 1. apt (Debian repositories).
         if !ok && pkg_in_apt(pkg) {
             println!("[apt] installing {pkg}…");
             let mut argv: Vec<&str> = vec!["install"];
             argv.extend(&apt_flags);
             argv.push(pkg);
-            if apt(&argv) == 0 && pkg_installed(pkg) {
+            if apt(&argv) == 0 && (pkg_installed(pkg) || pkg_provided(pkg)) {
                 ok = true;
             } else {
+                stop_if_disk_full();
                 eprintln!("pkx: apt could not install {pkg} — trying other sources");
             }
         }
@@ -1013,6 +1482,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                 {
                     ok = true;
                 } else {
+                    stop_if_disk_full();
                     eprintln!("pkx: deb-get failed for {pkg} — trying the AUR");
                 }
             }
@@ -1020,49 +1490,34 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
 
         // 3. The pacman wrapper: Arch names mapped to Debian (python-foo →
         //    python3-foo, gtk3 → libgtk-3-0t64, …), else the AUR — built with
-        //    makepkg together with its whole AUR dependency tree. pkx keeps
-        //    the Chaotic-AUR step for itself (after the AUR), so the wrapper
-        //    is told to skip it.
+        //    makepkg together with its whole AUR dependency tree, then
+        //    <name>-bin (the upstream binaries repackaged) if the source
+        //    build fails. The wrapper installs the build tools it needs, and
+        //    only when the AUR has the package. pkx keeps the Chaotic-AUR
+        //    step for itself (after the AUR), so the wrapper is told to skip
+        //    it. A vendor app renamed for deb-get (chrome →
+        //    google-chrome-stable) has another name in the AUR.
+        let apkg = aur_name(pkg);
         if !ok {
             if let Some(pacman_bin) = aur_backend() {
-                if ensure_tools(&[
-                    ("git", "git"),
-                    ("makepkg", "pacman-package-manager"),
-                    ("fakeroot", "fakeroot"),
-                    ("gcc", "build-essential"),
-                    ("curl", "curl"),
-                ]) {
-                    let aur_build = |name: &str| -> i32 {
-                        let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
-                        argv.extend(&flags);
-                        argv.push(name);
-                        // SAFETY: single-threaded at this point; only this
-                        // process's environment is changed, for the child.
-                        unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
-                        // pkx runs zyvon-session setup itself after the install.
-                        unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
-                        let rc = run(&argv, true);
-                        unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
-                        unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
-                        rc
-                    };
-                    println!("[AUR] installing {pkg}…");
-                    if aur_build(pkg) == 0 {
-                        ok = true;
-                    } else if aur_exists(pkg) == Some(true) {
-                        eprintln!("pkx: AUR build failed for {pkg}");
-                    }
-                    // The source build failed: most AUR programs also come
-                    // as <name>-bin, the upstream binaries repackaged (no
-                    // compiling, so nothing to fail on Debian's toolchain).
-                    let bin = format!("{pkg}-bin");
-                    if !ok && !pkg.ends_with("-bin") && aur_exists(&bin) == Some(true) {
-                        println!("[AUR] trying the prebuilt {bin}…");
-                        if aur_build(&bin) == 0 {
-                            ok = true;
-                        } else {
-                            eprintln!("pkx: AUR install of {bin} failed too");
-                        }
+                let mut argv: Vec<&str> = vec![&pacman_bin, "-S", "--noconfirm"];
+                argv.extend(&flags);
+                argv.push(apkg);
+                // SAFETY: single-threaded at this point; only this
+                // process's environment is changed, for the child.
+                unsafe { env::set_var("PACMAN_NO_CHAOTIC", "1") };
+                // pkx runs zyvon-session setup itself after the install.
+                unsafe { env::set_var("ZYVON_NO_SESSION_SETUP", "1") };
+                println!("[AUR] installing {apkg}…");
+                let rc = run(&argv, true);
+                unsafe { env::remove_var("PACMAN_NO_CHAOTIC") };
+                unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
+                if rc == 0 {
+                    ok = true;
+                } else {
+                    stop_if_disk_full();
+                    if aur_exists(apkg) == Some(true) {
+                        eprintln!("pkx: AUR build failed for {apkg}");
                     }
                 }
             } else {
@@ -1074,24 +1529,25 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         if !ok {
             let hit = chaotic_index()
                 .as_deref()
-                .and_then(|html| chaotic_file(pkg, html));
+                .and_then(|html| chaotic_file(apkg, html));
             if let Some(file) = hit {
-                println!("[chaotic-aur] installing prebuilt {pkg}…");
+                println!("[chaotic-aur] installing prebuilt {apkg}…");
                 if ensure_tools(&[
                     ("curl", "curl"),
                     ("bsdtar", "libarchive-tools"),
                     ("zstd", "zstd"),
-                ]) && chaotic_install(pkg, &file)
-                    && pkg_installed(pkg)
+                ]) && chaotic_install(apkg, &file)
+                    && pkg_installed(apkg)
                 {
                     ok = true;
                 } else {
-                    eprintln!("pkx: Chaotic-AUR install failed for {pkg}");
+                    eprintln!("pkx: Chaotic-AUR install failed for {apkg}");
                 }
             }
         }
 
         if !ok {
+            stop_if_disk_full();
             eprintln!("pkx: could not install '{pkg}' (apt, deb-get, AUR, Chaotic-AUR)");
             failed = true;
         } else {
@@ -1145,11 +1601,24 @@ fn cmd_upgrade(args: &[String]) {
     argv.extend(p.apt.iter().map(String::as_str));
     argv.extend(p.names.iter().map(String::as_str));
     if apt(&argv) != 0 {
+        stop_if_disk_full();
         eprintln!("pkx: apt upgrade failed");
         exit(1);
     }
     let _ = apt(&["install", "-f"]);
-    rebuild_aur();
+    rebuild_aur(true);
+}
+
+/// apt-get upgrade with --with-new-pkgs: a Debian kernel security update
+/// is a new package (linux-image-<new ABI>), which plain "upgrade" keeps
+/// back for ever. (It still never removes a package.)
+const UPDATE_UPGRADE: [&str; 2] = ["upgrade", "--with-new-pkgs"];
+
+/// The environment for `zyvon-update --apply` after pkx's own apt update
+/// and upgrade: when both succeeded, zyvon-update skips its second apt pass
+/// (versions that do not know ZYVON_APT_DONE ignore it).
+fn release_layer_env(apt_ok: bool) -> Option<(&'static str, &'static str)> {
+    apt_ok.then_some(("ZYVON_APT_DONE", "1"))
 }
 
 /// `pkx -Syu [pkg...]` — refresh lists, upgrade everything, apply the OS
@@ -1158,38 +1627,51 @@ fn cmd_update(args: &[String]) {
     preflight();
     let mut rc = 0;
     if apt_update() != 0 {
-        eprintln!("pkx: apt update failed");
+        stop_if_disk_full();
+        eprintln!("pkx: apt update failed: the package lists were not refreshed");
         rc = 1;
     }
     let p = parse_opts(args);
-    let mut argv: Vec<&str> = vec!["upgrade"];
+    let mut argv: Vec<&str> = UPDATE_UPGRADE.to_vec();
     argv.extend(p.apt.iter().map(String::as_str));
     if apt(&argv) != 0 {
+        stop_if_disk_full();
         eprintln!("pkx: apt upgrade failed");
         rc = 1;
     }
     let _ = apt(&["install", "-f"]);
     if find_in_path("zyvon-update") {
         println!("[zyvon] applying the OS release layer…");
-        if run(&["zyvon-update", "--apply"], true) != 0 {
+        let mut cmd = Command::new("zyvon-update");
+        cmd.arg("--apply");
+        if let Some((k, v)) = release_layer_env(rc == 0) {
+            cmd.env(k, v);
+        }
+        if !cmd.status().map(|st| st.success()).unwrap_or(false) {
             eprintln!("pkx: OS release layer failed (packages are still updated)");
+            rc = 1;
         }
     }
     if !p.names.is_empty() {
         cmd_install(args);
     }
-    rebuild_aur();
+    rebuild_aur(rc == 0);
     if rc != 0 {
+        eprintln!("pkx: the update did not finish: see the errors above");
         exit(rc);
     }
 }
 
 /// Upgrade the AUR packages that have a newer version in the AUR (the
 /// wrapper compares installed vs AUR versions; -git packages need --devel).
-fn rebuild_aur() {
+/// `apt_ok`: apt's part went without errors; only then does it end with
+/// "up to date" / "update complete".
+fn rebuild_aur(apt_ok: bool) {
     let pkgs = aur_installed();
     if pkgs.is_empty() {
-        println!("[ok] system is up to date (no AUR packages installed)");
+        if apt_ok {
+            println!("[ok] system is up to date (no AUR packages installed)");
+        }
         return;
     }
     let Some(pacman_bin) = aur_backend() else {
@@ -1206,7 +1688,7 @@ fn rebuild_aur() {
     }
     if run(&argv, true) != 0 {
         eprintln!("pkx: some AUR packages could not be upgraded (the installed versions are kept)");
-    } else {
+    } else if apt_ok {
         println!("[ok] update complete");
     }
 }
@@ -1703,7 +2185,51 @@ fn debget_install(pkg: &str) -> bool {
     // not prevent an install that may still be cached.
     let _ = run(&["deb-get", "update"], true);
     println!("[deb-get] installing {pkg}…");
-    run(&["deb-get", "install", pkg], true) == 0
+    let mut cmd = Command::new("deb-get");
+    cmd.args(["install", pkg]);
+    if let Some((k, v)) = debget_env(stdin_is_tty()) {
+        cmd.env(k, v);
+    }
+    let ok = match cmd.status() {
+        Ok(st) => st.code() == Some(0),
+        Err(e) => {
+            eprintln!("pkx: failed to run deb-get: {e}");
+            false
+        }
+    };
+    // The app's own package may have added a second definition of the
+    // repository deb-get just added (Warp, TeamViewer).
+    fix_apt_sources();
+    ok
+}
+
+/// Packages that need a second dpkg architecture: Debian's Steam depends
+/// on steam-libs-i386 (32-bit games), which apt cannot even consider until
+/// dpkg knows i386 ("pkx -i steam" failed as "not in Debian or the AUR").
+fn foreign_arch_for(pkg: &str) -> Option<&'static str> {
+    match pkg {
+        "steam-installer" | "steam-libs-i386" => Some("i386"),
+        _ => None,
+    }
+}
+
+/// Add a dpkg architecture (once) and refresh the lists for it.
+fn ensure_foreign_arch(arch: &str) -> bool {
+    let (_, out) = capture(&["dpkg", "--print-foreign-architectures"]);
+    if out.lines().any(|l| l.trim() == arch) {
+        return true;
+    }
+    println!("[prep] adding the {arch} architecture (32-bit libraries)…");
+    run(&["dpkg", "--add-architecture", arch], true) == 0 && apt_update() == 0
+}
+
+/// deb-get asks before it installs an app with a licence to accept
+/// (Chrome, …). With nobody at a terminal that question reads end-of-file,
+/// counts as "no", and the install failed; deb-get skips it under
+/// DEBIAN_FRONTEND=noninteractive — the install command is the consent, as
+/// with apt -y. At a terminal the user is asked, as deb-get intends.
+fn debget_env(tty: bool) -> Option<(&'static str, &'static str)> {
+    (!tty).then_some(("DEBIAN_FRONTEND", "noninteractive"))
 }
 
 /// Map a command token to an operation (pure — unit-tested, used by main).
@@ -1887,6 +2413,58 @@ mod tests {
     }
 
     #[test]
+    fn apt_sources_conflicts() {
+        let err = "E: Conflicting values set for option Signed-By regarding source https://releases.warp.dev/linux/deb/ stable: /usr/share/keyrings/warp-terminal-archive-keyring.gpg != /etc/apt/trusted.gpg.d/warpdotdev.gpg\nE: The list of sources could not be read.\n";
+        assert_eq!(apt_conflict_uris(err), vec!["https://releases.warp.dev/linux/deb".to_string()]);
+        assert!(apt_conflict_uris("W: Target Packages is configured multiple times\n").is_empty());
+
+        let uri = "https://releases.warp.dev/linux/deb";
+        let debget = "Types: deb\nURIs: https://releases.warp.dev/linux/deb\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /usr/share/keyrings/warp-terminal-archive-keyring.gpg\n";
+        let vendor = "### THIS FILE IS AUTOMATICALLY CONFIGURED ###\n# You may comment out this entry.\n\nTypes: deb\nURIs: https://releases.warp.dev/linux/deb/\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/trusted.gpg.d/warpdotdev.gpg\n";
+        assert_eq!(sources_entry(debget, uri, true).as_deref(), Some("/usr/share/keyrings/warp-terminal-archive-keyring.gpg"));
+        assert_eq!(sources_entry(vendor, uri, true).as_deref(), Some("/etc/apt/trusted.gpg.d/warpdotdev.gpg"));
+        assert_eq!(sources_entry(debget, "https://example.org/deb", true), None);
+
+        // Switched off: the stanza says Enabled: no and no longer counts.
+        let off = sources_disable(debget, uri, true, "pkx switched this off");
+        assert!(off.starts_with("# pkx switched this off\n\n"));
+        assert!(off.contains("Enabled: no\nTypes: deb\n"));
+        assert_eq!(sources_entry(&off, uri, true), None);
+        // Only the stanza for that repository; another one stays on.
+        let two = format!("{debget}\nTypes: deb\nURIs: https://example.org/deb\nSuites: x\nComponents: main\nEnabled: yes\n");
+        let off2 = sources_disable(&two, uri, true, "off");
+        assert_eq!(sources_entry(&off2, uri, true), None);
+        assert_eq!(sources_entry(&off2, "https://example.org/deb", true).as_deref(), Some(""));
+
+        // One-line format, with options.
+        let list = "deb [arch=amd64 signed-by=/usr/share/keyrings/x.gpg] https://releases.warp.dev/linux/deb stable main\ndeb https://example.org/deb x main\n";
+        assert_eq!(sources_entry(list, uri, false).as_deref(), Some("/usr/share/keyrings/x.gpg"));
+        let off3 = sources_disable(list, uri, false, "off");
+        assert_eq!(sources_entry(&off3, uri, false), None);
+        assert!(sources_entry(&off3, "https://example.org/deb", false).is_some());
+
+        // The vendor's own file stays over deb-get's copy, a file whose key
+        // is there over one whose key is not, a base list over everything.
+        let t = std::time::UNIX_EPOCH;
+        let later = t + std::time::Duration::from_secs(60);
+        let def = |path: &str, extra, key_missing, debget, modified| SourceDef {
+            path: path.into(),
+            extra,
+            key_missing,
+            debget,
+            modified,
+        };
+        let defs = [def("dg", true, false, true, later), def("vendor", true, false, false, t)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "vendor");
+        let defs = [def("dg", true, false, true, t), def("vendor", true, true, false, t)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "dg");
+        let defs = [def("a", true, false, false, t), def("base", false, true, false, t)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "base");
+        let defs = [def("old", true, false, false, t), def("new", true, false, false, later)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "new");
+    }
+
+    #[test]
     fn successors_and_gone_names() {
         assert_eq!(successor("ntop").map(|s| s.0), Some("ntopng"));
         assert_eq!(successor("youtube-dl").map(|s| s.0), Some("yt-dlp"));
@@ -1899,6 +2477,18 @@ mod tests {
         assert_eq!(successor("fd"), None);
         assert!(gone("python2").is_some());
         assert!(gone("python3").is_none());
+        assert!(gone("skype").is_some_and(|w| w.contains("Teams")));
+        assert_eq!(successor("steam").map(|s| s.0), Some("steam-installer"));
+        assert_eq!(foreign_arch_for("steam-installer"), Some("i386"));
+        assert_eq!(foreign_arch_for("firefox-esr"), None);
+        assert!(provides_name("fortune", "fortune"));
+        assert!(provides_name("cookie, fortune (= 1:1.99)", "fortune"));
+        assert!(!provides_name("fortune-mod, fortunes", "fortune"));
+        assert!(!provides_name("", "fortune"));
+        // Vendor apps under their deb-get names.
+        assert_eq!(successor("vscodium").map(|s| s.0), Some("codium"));
+        assert_eq!(successor("vivaldi").map(|s| s.0), Some("vivaldi-stable"));
+        assert_eq!(successor("microsoft-edge").map(|s| s.0), Some("microsoft-edge-stable"));
         // No successor points at another renamed or gone name, and every
         // old name is listed once.
         for (i, (old, new, _)) in SUCCESSORS.iter().enumerate() {
@@ -1906,6 +2496,48 @@ mod tests {
             assert!(gone(new).is_none(), "{new} is gone");
             assert!(!SUCCESSORS[..i].iter().any(|(o, _, _)| o == old), "{old} twice");
         }
+    }
+
+    #[test]
+    fn package_lists_age() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 * 86400);
+        let days = |d: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(d * 86400));
+        assert!(!lists_stale(now, days(99), days(10)), "the stamp decides");
+        assert!(lists_stale(now, days(80), days(99)), "an old stamp is stale");
+        assert!(!lists_stale(now, None, days(98)));
+        assert!(lists_stale(now, None, days(50)));
+        assert!(!lists_stale(now, None, days(200_000)), "a future index time is not stale");
+        assert!(lists_stale(now, None, None));
+    }
+
+    #[test]
+    fn a_full_disk_stops_with_the_reason() {
+        let free = |p: &str| match p {
+            "/" => Some(5000),
+            "/var" => Some(12),
+            _ => None,
+        };
+        assert_eq!(
+            low_space(&SPACE_PATHS, free).as_deref(),
+            Some("the disk is full (/var: 12 MB free)")
+        );
+        assert_eq!(low_space(&SPACE_PATHS, |_| Some(LOW_SPACE_MB)), None);
+        assert_eq!(low_space(&SPACE_PATHS, |_| None), None, "an unreadable path is not full");
+        assert!(free_mb("/").is_some(), "statvfs works");
+        assert!(no_space_message(
+            "E: You don't have enough free space in /var/cache/apt/archives/."
+        ));
+        assert!(no_space_message(
+            "E: Write error - write (28: No space left on device)"
+        ));
+        assert!(!no_space_message("E: Unable to locate package nothere"));
+    }
+
+    #[test]
+    fn update_installs_new_kernels_and_tells_zyvon_update() {
+        assert_eq!(UPDATE_UPGRADE, ["upgrade", "--with-new-pkgs"]);
+        assert_eq!(release_layer_env(true), Some(("ZYVON_APT_DONE", "1")));
+        assert_eq!(release_layer_env(false), None);
     }
 
     #[test]
@@ -2091,5 +2723,27 @@ mod tests {
         assert!(debget_search("absent", manifest).is_empty());
         // The URL header line must never match as a package.
         assert!(debget_search("raw.githubusercontent", manifest).is_empty());
+    }
+
+    #[test]
+    fn debget_licence_question_without_a_terminal() {
+        // No terminal: deb-get must not ask (the answer would be EOF = no).
+        assert_eq!(debget_env(false), Some(("DEBIAN_FRONTEND", "noninteractive")));
+        // At a terminal the user answers deb-get's question.
+        assert_eq!(debget_env(true), None);
+    }
+
+    #[test]
+    fn vendor_apps_have_their_aur_name() {
+        // Every renamed vendor app the AUR knows under another name.
+        for (typed, deb) in [("chrome", "google-chrome-stable"), ("vscode", "code"), ("spotify", "spotify-client"), ("brave", "brave-browser")] {
+            assert_eq!(successor(typed).map(|(n, _)| n), Some(deb));
+            assert_ne!(aur_name(deb), deb, "{deb} needs an AUR name");
+        }
+        assert_eq!(aur_name("google-chrome-stable"), "google-chrome");
+        assert_eq!(aur_name("code"), "visual-studio-code-bin");
+        // Everything else keeps its name.
+        assert_eq!(aur_name("yay"), "yay");
+        assert_eq!(aur_name("ntopng"), "ntopng");
     }
 }
