@@ -1246,15 +1246,32 @@ TCF
     say "repaired /etc/tmpfiles.d/debian.conf"
 fi
 
-# ── 10. The live image's default account ──────────────────────
+# ── 10. The live image's default account (once) ───────────────
 # Older installers copied the live account (zyvon/zyvon, zyvun/zyvun,
 # promptli/promptli — all in sudo, reachable over SSH) onto the installed
 # system next to the user's own account. Remove it only when it is
 # clearly that leftover: another real user exists, its password is still
 # the factory default (its own name), and nobody is logged in as it.
 # Not by process: Docker containers often run as uid 1000 too.
+# Installers since 1.41.2 / 2.5.2 / 3.5.1 / 4.6.1 remove it themselves:
+# there an account called zyvon is the user's OWN (the installer's default
+# name and password) and must never go when a second user is added. So
+# this runs once per machine, and never on machines those installers made.
+LIVE_ACCOUNT_CHECK=0
+if [ ! -e "$M/live-account-1" ]; then
+    IV=$(sed -n 's/.*"version": *"\([0-9.]*\)".*/\1/p' /etc/zyvon/install.json 2>/dev/null | head -1)
+    case "$IV" in
+        1.*) IV_FIXED=1.41.2 ;; 2.*) IV_FIXED=2.5.2 ;;
+        3.*) IV_FIXED=3.5.1 ;; 4.*) IV_FIXED=4.6.1 ;; *) IV_FIXED= ;;
+    esac
+    if [ -z "$IV_FIXED" ] || ! dpkg --compare-versions "$IV" ge "$IV_FIXED" 2>/dev/null; then
+        LIVE_ACCOUNT_CHECK=1
+    fi
+    : > "$M/live-account-1"
+fi
 REAL_USERS=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 {print $1}')
 for lu in zyvon zyvun promptli; do
+    [ "$LIVE_ACCOUNT_CHECK" = 1 ] || break
     id "$lu" >/dev/null 2>&1 || continue
     printf '%s\n' $REAL_USERS | grep -qvx "$lu" || continue
     h=$(getent shadow "$lu" | cut -d: -f2)
