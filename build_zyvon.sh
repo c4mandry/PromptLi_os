@@ -1582,7 +1582,7 @@ cat > "$INCLUDES/usr/local/bin/zyvon-fetch" << 'X'; chmod +x "$INCLUDES/usr/loca
 LOGO=/usr/share/zyvon/logo.txt
 [ -r "$LOGO" ] || exit 0
 E=$(printf '\033')
-W="$E[97m"; P="$E[38;2;215;10;108m"; R="$E[0m"
+W="${E}[97m"; P="${E}[38;2;215;10;108m"; R="${E}[0m"
 # Only PRETTY_NAME, read in a subshell: os-release also sets LOGO=zyvon,
 # which would replace the logo path above.
 PRETTY_NAME=$(. /etc/os-release 2>/dev/null; printf '%s' "$PRETTY_NAME")
