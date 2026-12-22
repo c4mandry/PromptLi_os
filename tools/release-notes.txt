@@ -3,6 +3,8 @@ New command `zyvon-driver`: checks the computer and installs the drivers it is m
 NVIDIA cards at full speed: driver 620 for GTX 16, RTX 20 and newer, 580 for the GTX 750 to the 10 series (they ran on the slow open driver)
 `pkx -i nvidia-driver` installs the version that works; Debian's did not build for the zyvon kernel and left the PC without a graphics driver
 New command `zyvon-wifi`: pick a network from the list, type the password; also in the installer. Wi-Fi needed a cable first before
+Saved Wi-Fi networks move to NetworkManager by themselves when a desktop (GNOME, KDE) brings it
+Screens run at their highest refresh rate in every graphical session; one started from a login screen stayed at 60 Hz
 Firmware from this autumn instead of spring 2025: recent Wi-Fi, network and graphics chips start
 Hardware video decoding for Intel and AMD graphics is in the image
 Editions with the zyvon kernel bring its headers: DKMS drivers can be built, and they survive updates
