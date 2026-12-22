@@ -361,6 +361,9 @@ pyside2|python3-pyside2.qtcore python3-pyside2.qtgui python3-pyside2.qtwidgets|l
 libopenshot|libopenshot25t64 python3-openshot|libopenshot-dev
 cmark|cmark libcmark0.30.2|libcmark-dev
 python-opengl|python3-opengl|-
+python-pyserial|python3-serial|-
+python-wxpython|python3-wxgtk4.0|-
+python-pychromecast|python3-pychromecast python3-casttube|-
 nodejs|nodejs|-
 npm|npm|-
 yarn|yarnpkg|-
@@ -449,6 +452,39 @@ contents_fetch() {
     [ -s "$CONTENTS" ]
 }
 
+# arch_files_evidence: Arch package file list (stdin) → the Debian paths
+# that would show which Debian package has the same thing: "R path" =
+# runtime evidence, "L path" = a shared library (weighs most), "D path" =
+# build (-dev) evidence. Arch's /usr/lib becomes Debian's multiarch
+# directory, and site-packages Debian's dist-packages (python-pyserial is
+# python3-serial, python-wxpython python3-wxgtk4.0: before this they
+# matched nothing and an AUR -git rebuild of wxWidgets was chosen).
+arch_files_evidence() {
+    awk -v ml=usr/lib/x86_64-linux-gnu '
+        /\/$/ { next }
+        /^usr\/lib\/lib[^\/]*\.so\.[0-9]/ { f=substr($0, 9); print "L " ml "/" f; print "L usr/lib/" f; next }
+        /^usr\/lib\/lib[^\/]*\.so$/       { f=substr($0, 9); print "D " ml "/" f; next }
+        /^usr\/lib\/pkgconfig\/.*\.pc$/    { f=substr($0, 19); print "D " ml "/pkgconfig/" f; print "D usr/share/pkgconfig/" f; next }
+        /^usr\/share\/pkgconfig\/.*\.pc$/  { print "D " $0; next }
+        /^usr\/include\//                   { if (h++ < 3) print "D " $0; next }
+        /^usr\/bin\/[^\/]+$/                { if (b++ < 3) print "R " $0; next }
+        /^usr\/lib\/python3\.[0-9]+\/site-packages\/([^\/]+\/__init__|[^\/]+)\.py$/ {
+            if (py++ < 3) { f=$0; sub(/^usr\/lib\/python3\.[0-9]+\/site-packages\//, "", f); print "R usr/lib/python3/dist-packages/" f }
+            next }
+        /^usr\/lib\/[^\/]+\/.+\.so$/        { if (m++ < 3) { f=substr($0, 9); print "R " ml "/" f; print "R " $0 } next }'
+}
+
+# python_module_package: Arch file list (stdin) of a Python package → the
+# Debian python3-<module> package for the modules it installs, if apt has one.
+python_module_package() {
+    local _mod _c
+    for _mod in $(sed -nE 's#^usr/lib/python3\.[0-9]+/site-packages/([A-Za-z0-9_]+)(/__init__)?\.py$#\1#p' | sort -u | head -n 3); do
+        _c="python3-$(printf '%s' "$_mod" | tr '[:upper:]_' '[:lower:]-')"
+        if apt_has "$_c"; then printf '%s\n' "$_c"; return 0; fi
+    done
+    return 1
+}
+
 # arch_learn <arch-name>: look it up and append "name|runtime|dev" to the
 # learned map. Fails (prints nothing) when it is not an official package
 # or nothing of it exists in Debian.
@@ -468,31 +504,26 @@ arch_learn() {
     _files=$(curl -fsS --max-time 30 "https://archlinux.org/packages/$_repo/$_arch/$_n/files/json/" 2>/dev/null \
         | jq -r '.files[]' 2>/dev/null) || return 1
     [ -n "$_files" ] || return 1
-    contents_fetch || return 1
-    _ml=usr/lib/x86_64-linux-gnu
-    # "R path" = runtime evidence, "D path" = build (-dev) evidence, with
-    # Arch's /usr/lib translated to Debian's multiarch directory.
-    _want=$(printf '%s\n' "$_files" | awk -v ml="$_ml" '
-        /\/$/ { next }
-        /^usr\/lib\/lib[^\/]*\.so\.[0-9]/ { f=substr($0, 9); print "L " ml "/" f; print "L usr/lib/" f; next }
-        /^usr\/lib\/lib[^\/]*\.so$/       { f=substr($0, 9); print "D " ml "/" f; next }
-        /^usr\/lib\/pkgconfig\/.*\.pc$/    { f=substr($0, 19); print "D " ml "/pkgconfig/" f; print "D usr/share/pkgconfig/" f; next }
-        /^usr\/share\/pkgconfig\/.*\.pc$/  { print "D " $0; next }
-        /^usr\/include\//                   { if (h++ < 3) print "D " $0; next }
-        /^usr\/bin\/[^\/]+$/                { if (b++ < 3) print "R " $0; next }
-        /^usr\/lib\/[^\/]+\/.+\.so$/        { if (m++ < 3) { f=substr($0, 9); print "R " ml "/" f; print "R " $0 } next }')
-    [ -n "$_want" ] || return 1
-    _hits=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$_want" '
-        BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) { k = substr(w[i], 3); kind[k] = substr(w[i], 1, 1) } }
-        ($1 in kind) { m = split($NF, p, ","); for (i = 1; i <= m; i++) { sub(/.*\//, "", p[i]); print kind[$1], p[i] } }')
-    [ -n "$_hits" ] || { _miss; return 1; }
-    # The package most of the evidence points at, per kind.
-    # (a shared library outweighs programs: gtk4 → libgtk-4-1, not -bin)
-    _rt=$(printf '%s\n' "$_hits" | awk '$1 == "L" { c[$2] += 10 } $1 == "R" { c[$2]++ } END { for (p in c) print c[p], p }' | sort -rn | awk 'NR == 1 { print $2 }')
-    _dev=$(printf '%s\n' "$_hits" | awk '$1 == "D" { c[$2]++ } END { for (p in c) print c[p], p }' | sort -rn | awk 'NR == 1 { print $2 }')
-    [ -n "$_rt" ] || _rt="$_dev"
-    [ -n "$_rt" ] || return 1
-    { [ -z "$_dev" ] || [ "$_dev" = "$_rt" ]; } && _dev="-"
+    # A Python package: Debian names it after the module it installs
+    # (python-pyserial is python3-serial, python-lark-parser python3-lark).
+    _rt=""; _dev="-"
+    case "$_n" in python-*) _rt=$(printf '%s\n' "$_files" | python_module_package) ;; esac
+    if [ -z "$_rt" ]; then
+        contents_fetch || return 1
+        _want=$(printf '%s\n' "$_files" | arch_files_evidence)
+        [ -n "$_want" ] || return 1
+        _hits=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$_want" '
+            BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) { k = substr(w[i], 3); kind[k] = substr(w[i], 1, 1) } }
+            ($1 in kind) { m = split($NF, p, ","); for (i = 1; i <= m; i++) { sub(/.*\//, "", p[i]); print kind[$1], p[i] } }')
+        [ -n "$_hits" ] || { _miss; return 1; }
+        # The package most of the evidence points at, per kind.
+        # (a shared library outweighs programs: gtk4 → libgtk-4-1, not -bin)
+        _rt=$(printf '%s\n' "$_hits" | awk '$1 == "L" { c[$2] += 10 } $1 == "R" { c[$2]++ } END { for (p in c) print c[p], p }' | sort -rn | awk 'NR == 1 { print $2 }')
+        _dev=$(printf '%s\n' "$_hits" | awk '$1 == "D" { c[$2]++ } END { for (p in c) print c[p], p }' | sort -rn | awk 'NR == 1 { print $2 }')
+        [ -n "$_rt" ] || _rt="$_dev"
+        [ -n "$_rt" ] || return 1
+        { [ -z "$_dev" ] || [ "$_dev" = "$_rt" ]; } && _dev="-"
+    fi
     mkdir -p "$ZYVON_STATE" 2>/dev/null
     if [ -w "$ZYVON_STATE" ] && ! grep -q "^$_n|" "$LEARNED_MAP" 2>/dev/null; then
         printf '%s|%s|%s\n' "$_n" "$_rt" "$_dev" >> "$LEARNED_MAP"
@@ -1357,14 +1388,16 @@ code_deps_packages() {
 
 # glibc_too_new <root> <pkgname>: prints the newest glibc a program of the
 # package needs when that is newer than this system's (prebuilt for a
-# newer Arch: megasync-bin and masterpdfeditor need glibc 2.42, Debian 13
-# has 2.41; they installed, then failed with "GLIBC_2.42 not found").
+# newer Arch: masterpdfeditor needs glibc 2.42, Debian 13 has 2.41; it
+# installed, then failed with "GLIBC_2.42 not found"). The package's own
+# libraries that its programs load count too: megasync-bin's program was
+# fine, its bundled FFmpeg in /opt/megasync/lib needed glibc 2.44.
 glibc_too_new() {
-    local _r _pn _sys _f _v _max _l _t
+    local _r _pn _sys _f _v _max _t _l _lib _list _new _n _i
     _r="$1"; _pn="${2%-bin}"
     _sys=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc 2\.\([0-9]*\).*/\1/p')
     [ -n "$_sys" ] || return 1
-    _max=0
+    _list=$(mktemp) || return 1
     for _f in "$_r"/usr/bin/* "$_r"/usr/sbin/* "$_r"/usr/games/* "$_r"/opt/*/bin/* "$_r"/opt/*/"$_pn" "$_r"/opt/"$_pn"/*; do
         if [ -L "$_f" ]; then
             _t=$(readlink "$_f")
@@ -1372,9 +1405,36 @@ glibc_too_new() {
         fi
         [ -f "$_f" ] || continue
         [ "$(head -c 4 "$_f" 2>/dev/null | tail -c 3)" = ELF ] || continue
+        grep -qFx -- "$_f" "$_list" || printf '%s\n' "$_f" >> "$_list"
+    done
+    # the libraries of the package that those programs load, and theirs
+    _new=$(cat "$_list"); _i=0
+    while [ -n "$_new" ] && [ "$_i" -lt 8 ] && command -v objdump >/dev/null 2>&1; do
+        _i=$((_i + 1))
+        _n=$(printf '%s\n' "$_new" | while IFS= read -r _f; do
+                 objdump -p "$_f" 2>/dev/null | awk '$1 == "NEEDED" { print $2 }'
+             done | sort -u)
+        _new=""
+        for _l in $_n; do
+            _lib=$(find "$_r" -name "$_l" \( -type f -o -type l \) 2>/dev/null | head -n 1)
+            [ -n "$_lib" ] || continue
+            if [ -L "$_lib" ]; then
+                _t=$(readlink "$_lib")
+                case "$_t" in /*) _lib="$_r$_t" ;; *) _lib="$(dirname "$_lib")/$_t" ;; esac
+            fi
+            [ -f "$_lib" ] || continue
+            grep -qFx -- "$_lib" "$_list" && continue
+            printf '%s\n' "$_lib" >> "$_list"
+            _new="$_new$_lib
+"
+        done
+    done
+    _max=0
+    while IFS= read -r _f; do
         _v=$(grep -aoE 'GLIBC_2\.[0-9]+' "$_f" 2>/dev/null | sed 's/GLIBC_2\.//' | sort -n | tail -n 1)
         [ -n "$_v" ] && [ "$_v" -gt "$_max" ] && _max=$_v
-    done
+    done < "$_list"
+    rm -f "$_list"
     [ "$_max" -gt "$_sys" ] || return 1
     printf '2.%s 2.%s\n' "$_max" "$_sys"
 }
