@@ -4,6 +4,8 @@
 #   tests/pacman-wrapper-official.sh [path/to/pacman-wrapper]
 #  * arch_official_base finds the package base in Arch's package search
 #  * a name Arch does not have is not found
+#  * a prebuilt package's AUR-only dependencies are built first (protonup-qt's
+#    python-steam); mapped, library and already provided ones are not
 #  * aur_clone takes an official base from Arch's own PKGBUILD repository,
 #    an AUR base from the AUR
 set -u
@@ -51,5 +53,23 @@ aur_clone ncspot "$T/d1" && aur_clone yay "$T/d2"
     && ok "an official base is cloned from Arch's PKGBUILD repository" || bad "official clone: $(cat "$GITLOG")"
 [ "$(sed -n 2p "$GITLOG")" = "https://aur.example/yay.git" ] \
     && ok "an AUR base is cloned from the AUR" || bad "AUR clone: $(cat "$GITLOG")"
+
+# A prebuilt package with five dependencies: one AUR-only, the rest not.
+eval "$(sed -n '/^chaotic_aur_deps()/,/^}/p' "$W")"
+cat > "$T/bin/bsdtar" <<'F'
+#!/bin/sh
+printf 'depend = python-steam>=2\ndepend = python-requests\ndepend = libfoo.so=1-64\ndepend = sh\ndepend = python-gone\n'
+F
+chmod +x "$T/bin/bsdtar"
+resolve_runtime() { case "$1" in python-requests) echo python3-requests ;; esac; }
+aur_side_provides() { return 1; }
+work_init() { :; }; work_cleanup() { :; }; log() { :; }
+aur_provider() { case "$1" in python-steam|python-gone) printf '%s' "$1" ;; *) return 1 ;; esac; }
+gone_runtime() { [ "$1" = python-gone ]; }
+aur_install() { echo "$* asdeps=$PACMAN_ASDEPS" >> "$T/built"; }
+PACMAN_ASDEPS=0; : > "$T/built"
+chaotic_aur_deps "$T/x.pkg.tar.zst"
+[ "$(cat "$T/built")" = "python-steam asdeps=1" ] && [ "$PACMAN_ASDEPS" = 0 ] \
+    && ok "only the AUR-only dependency is built, as a dependency" || bad "chaotic deps built: $(cat "$T/built")"
 
 [ "$fails" -eq 0 ] && echo "all ok" || { echo "$fails FAILED"; exit 1; }

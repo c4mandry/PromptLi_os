@@ -2061,10 +2061,34 @@ chaotic_fallback() {
     log ":: $_pkg could not be built — installing the prebuilt Chaotic-AUR package"
     _dest="/var/tmp/$_file"
     curl -sfL --max-time 600 "https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64/$_file" -o "$_dest" || return 1
+    chaotic_aur_deps "$_dest"
     install_arch_archive "$_dest" explicit
     _rc=$?
     rm -f "$_dest"
     return $_rc
+}
+
+# chaotic_aur_deps <archive>: the dependencies of a prebuilt package that
+# only the AUR has (protonup-qt's python-steam) are built and installed
+# first; install_arch_archive drops what it cannot map, and the program
+# then dies with "No module named 'steam'".
+chaotic_aur_deps() {
+    local _d _dn _p _aps
+    _aps="$PACMAN_ASDEPS"; PACMAN_ASDEPS=1
+    for _d in $(bsdtar -xOf "$1" .PKGINFO 2>/dev/null | sed -n 's/^depend = //p'); do
+        _dn="${_d%%[<>=]*}"
+        case "$_dn" in *.so|*.so.*|rust|cargo|rustup) continue ;; esac
+        [ -n "$(resolve_runtime "$_dn")" ] && continue
+        aur_side_provides "$_dn" && continue
+        command -v "$_dn" >/dev/null 2>&1 && continue
+        work_init
+        if _p=$(aur_provider "$_dn") && ! gone_runtime "$_p" >/dev/null; then
+            log ":: $_dn is only in the AUR — building it first"
+            aur_install "$_p" || warn "$_dn could not be built (the program may lack it)"
+        fi
+        work_cleanup
+    done
+    PACMAN_ASDEPS="$_aps"
 }
 
 # aur_has_any <name>: the AUR has <name> or <name>-bin — or cannot be asked
