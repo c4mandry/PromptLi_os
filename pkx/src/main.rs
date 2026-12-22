@@ -130,6 +130,8 @@ unsafe extern "C" {
     fn libc_signal(sig: i32, handler: usize) -> usize;
     #[link_name = "isatty"]
     fn libc_isatty(fd: i32) -> i32;
+    #[link_name = "statvfs"]
+    fn libc_statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
 }
 
 /// Is someone at a terminal to answer questions (stdin is a tty)?
@@ -215,17 +217,100 @@ fn apt(argv: &[&str]) -> i32 {
         "-y",
     ];
     args.extend_from_slice(argv);
-    match Command::new("apt-get")
+    // stderr passes through pkx, which notes apt running out of disk space.
+    let mut child = match Command::new("apt-get")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .env("APT_LISTCHANGES_FRONTEND", "none")
         .args(&args)
-        .status()
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(st) => st.code().unwrap_or(1),
+        Ok(c) => c,
         Err(e) => {
             eprintln!("pkx: failed to run apt-get: {e}");
+            return -1;
+        }
+    };
+    if let Some(mut err) = child.stderr.take() {
+        let mut buf = [0u8; 4096];
+        // The end of the previous read, so a message split across two
+        // reads is still seen.
+        let mut tail: Vec<u8> = Vec::new();
+        loop {
+            let n = match std::io::Read::read(&mut err, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let mut stderr = std::io::stderr();
+            let _ = stderr.write_all(&buf[..n]);
+            let _ = stderr.flush();
+            tail.extend_from_slice(&buf[..n]);
+            if no_space_message(&String::from_utf8_lossy(&tail)) {
+                APT_NO_SPACE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let keep = tail.len().saturating_sub(200);
+            tail.drain(..keep);
+        }
+    }
+    match child.wait() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("pkx: apt-get: {e}");
             -1
         }
+    }
+}
+
+/// Set when apt said the disk is full: every later source would fail the
+/// same way (the AUR step died at "mktemp: No space left on device" and pkx
+/// then reported only "could not install").
+static APT_NO_SPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn no_space_message(text: &str) -> bool {
+    text.contains("No space left on device") || text.contains("You don't have enough free space")
+}
+
+/// Below this much free space where installs write, pkx does not start:
+/// apt cannot unpack, the AUR cannot build, and every step fails in turn.
+const LOW_SPACE_MB: u64 = 200;
+const SPACE_PATHS: [&str; 4] = ["/", "/var", "/var/cache/apt/archives", "/var/tmp"];
+
+/// Free space in MB on the filesystem holding `path` — as root, including
+/// the blocks reserved for root, as apt counts it.
+fn free_mb(path: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(path).ok()?;
+    // struct statvfs: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, …
+    // (unsigned long / 64-bit counts), 112 bytes on 64-bit Linux.
+    let mut buf = [0u64; 16];
+    if unsafe { libc_statvfs(c.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let unit = if buf[1] != 0 { buf[1] } else { buf[0] };
+    let blocks = if unsafe { libc_geteuid() } == 0 { buf[3] } else { buf[4] };
+    Some(blocks.saturating_mul(unit) / (1024 * 1024))
+}
+
+/// "the disk is full (/var: 12 MB free)" for the first of `paths` with
+/// less than LOW_SPACE_MB free.
+fn low_space(paths: &[&str], free: impl Fn(&str) -> Option<u64>) -> Option<String> {
+    paths.iter().find_map(|p| {
+        free(p)
+            .filter(|mb| *mb < LOW_SPACE_MB)
+            .map(|mb| format!("the disk is full ({p}: {mb} MB free)"))
+    })
+}
+
+/// Stop when the disk is full — before starting, and after a step failed —
+/// with the reason, instead of trying every other source in turn.
+fn stop_if_disk_full() {
+    let why = low_space(&SPACE_PATHS, free_mb).or_else(|| {
+        APT_NO_SPACE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| "apt ran out of disk space".to_string())
+    });
+    if let Some(why) = why {
+        eprintln!("pkx: {why}: free some space first (see `df -h`; `sudo pkx clean` removes cached downloads), then run this again");
+        exit(1);
     }
 }
 
@@ -546,6 +631,7 @@ fn fix_apt_sources() -> bool {
 /// and an empty /var/lib/apt/lists makes every package look like "not in
 /// Debian", wrongly sending everything to the AUR.
 fn preflight() {
+    stop_if_disk_full();
     fix_apt_sources();
     let broken = Command::new("dpkg")
         .arg("--audit")
@@ -1314,6 +1400,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             argv.extend(&apt_flags);
             argv.push(&arg);
             if apt(&argv) != 0 {
+                stop_if_disk_full();
                 eprintln!("pkx: apt could not install {pkg}");
                 failed = true;
             }
@@ -1374,6 +1461,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             if apt(&argv) == 0 && (pkg_installed(pkg) || pkg_provided(pkg)) {
                 ok = true;
             } else {
+                stop_if_disk_full();
                 eprintln!("pkx: apt could not install {pkg} — trying other sources");
             }
         }
@@ -1394,6 +1482,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                 {
                     ok = true;
                 } else {
+                    stop_if_disk_full();
                     eprintln!("pkx: deb-get failed for {pkg} — trying the AUR");
                 }
             }
@@ -1425,8 +1514,11 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
                 unsafe { env::remove_var("ZYVON_NO_SESSION_SETUP") };
                 if rc == 0 {
                     ok = true;
-                } else if aur_exists(apkg) == Some(true) {
-                    eprintln!("pkx: AUR build failed for {apkg}");
+                } else {
+                    stop_if_disk_full();
+                    if aur_exists(apkg) == Some(true) {
+                        eprintln!("pkx: AUR build failed for {apkg}");
+                    }
                 }
             } else {
                 eprintln!("pkx: no AUR backend (zyvon pacman wrapper) is installed");
@@ -1455,6 +1547,7 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
         }
 
         if !ok {
+            stop_if_disk_full();
             eprintln!("pkx: could not install '{pkg}' (apt, deb-get, AUR, Chaotic-AUR)");
             failed = true;
         } else {
@@ -1508,11 +1601,12 @@ fn cmd_upgrade(args: &[String]) {
     argv.extend(p.apt.iter().map(String::as_str));
     argv.extend(p.names.iter().map(String::as_str));
     if apt(&argv) != 0 {
+        stop_if_disk_full();
         eprintln!("pkx: apt upgrade failed");
         exit(1);
     }
     let _ = apt(&["install", "-f"]);
-    rebuild_aur();
+    rebuild_aur(true);
 }
 
 /// apt-get upgrade with --with-new-pkgs: a Debian kernel security update
@@ -1533,13 +1627,15 @@ fn cmd_update(args: &[String]) {
     preflight();
     let mut rc = 0;
     if apt_update() != 0 {
-        eprintln!("pkx: apt update failed");
+        stop_if_disk_full();
+        eprintln!("pkx: apt update failed: the package lists were not refreshed");
         rc = 1;
     }
     let p = parse_opts(args);
     let mut argv: Vec<&str> = UPDATE_UPGRADE.to_vec();
     argv.extend(p.apt.iter().map(String::as_str));
     if apt(&argv) != 0 {
+        stop_if_disk_full();
         eprintln!("pkx: apt upgrade failed");
         rc = 1;
     }
@@ -1559,18 +1655,23 @@ fn cmd_update(args: &[String]) {
     if !p.names.is_empty() {
         cmd_install(args);
     }
-    rebuild_aur();
+    rebuild_aur(rc == 0);
     if rc != 0 {
+        eprintln!("pkx: the update did not finish: see the errors above");
         exit(rc);
     }
 }
 
 /// Upgrade the AUR packages that have a newer version in the AUR (the
 /// wrapper compares installed vs AUR versions; -git packages need --devel).
-fn rebuild_aur() {
+/// `apt_ok`: apt's part went without errors; only then does it end with
+/// "up to date" / "update complete".
+fn rebuild_aur(apt_ok: bool) {
     let pkgs = aur_installed();
     if pkgs.is_empty() {
-        println!("[ok] system is up to date (no AUR packages installed)");
+        if apt_ok {
+            println!("[ok] system is up to date (no AUR packages installed)");
+        }
         return;
     }
     let Some(pacman_bin) = aur_backend() else {
@@ -1587,7 +1688,7 @@ fn rebuild_aur() {
     }
     if run(&argv, true) != 0 {
         eprintln!("pkx: some AUR packages could not be upgraded (the installed versions are kept)");
-    } else {
+    } else if apt_ok {
         println!("[ok] update complete");
     }
 }
@@ -2407,6 +2508,29 @@ mod tests {
         assert!(lists_stale(now, None, days(50)));
         assert!(!lists_stale(now, None, days(200_000)), "a future index time is not stale");
         assert!(lists_stale(now, None, None));
+    }
+
+    #[test]
+    fn a_full_disk_stops_with_the_reason() {
+        let free = |p: &str| match p {
+            "/" => Some(5000),
+            "/var" => Some(12),
+            _ => None,
+        };
+        assert_eq!(
+            low_space(&SPACE_PATHS, free).as_deref(),
+            Some("the disk is full (/var: 12 MB free)")
+        );
+        assert_eq!(low_space(&SPACE_PATHS, |_| Some(LOW_SPACE_MB)), None);
+        assert_eq!(low_space(&SPACE_PATHS, |_| None), None, "an unreadable path is not full");
+        assert!(free_mb("/").is_some(), "statvfs works");
+        assert!(no_space_message(
+            "E: You don't have enough free space in /var/cache/apt/archives/."
+        ));
+        assert!(no_space_message(
+            "E: Write error - write (28: No space left on device)"
+        ));
+        assert!(!no_space_message("E: Unable to locate package nothere"));
     }
 
     #[test]
