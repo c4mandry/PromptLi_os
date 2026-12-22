@@ -346,6 +346,17 @@ cat > "$INCLUDES/usr/local/bin/zyvon-fast" << 'X'; chmod +x "$INCLUDES/usr/local
 # Keeps: kernel, bootloader, pacman/AUR (makedeb, mist), installer/updater,
 # networking, fastfetch, the login shell.
 set -eu
+case "${1:-}" in
+    '') ;;
+    -h|--help)
+        echo "Usage: zyvon-fast"
+        echo "FAST mode: removes the python tools, fzf, eza, bat, ripgrep, fd, zoxide,"
+        echo "btop, tmux, htop, man pages and docs, and masks optional timers."
+        echo "pacman/AUR, the installer, networking and your shell stay."
+        echo "zyvon-norm brings everything back."
+        exit 0 ;;
+    *) echo "zyvon-fast: unknown argument: $1 (zyvon-fast --help)" >&2; exit 2 ;;
+esac
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
 if [ -e /etc/zyvon/fast ]; then
@@ -398,7 +409,7 @@ done
 if dpkg -s wpasupplicant >/dev/null 2>&1; then
     rm -f /etc/systemd/system/wpa_supplicant.service
 fi
-# One getty only (tty1), no fbterm — plain console login.
+# Plain Debian getty on tty1 (no zyvon-getty drop-in), no fbterm.
 mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nNAutoVTs=6\n' > /etc/systemd/logind.conf.d/zyvon.conf
 rm -rf /etc/systemd/system/getty@tty1.service.d
@@ -417,9 +428,8 @@ touch /etc/zyvon/fast
 rm -f /etc/zyvon/norm
 
 echo ""
-echo "✅ FAST mode active — python tools, docs removed;"
-echo "   pacman/AUR kept; systemd services masked; one plain getty."
-echo "   Reboot for full effect. Restore with: zyvon-norm"
+echo "FAST mode active: python tools and docs removed, optional timers masked;"
+echo "pacman/AUR kept. Reboot for full effect. Restore with: zyvon-norm"
 X
 
 cat > "$INCLUDES/usr/local/bin/zyvon-norm" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-norm"
@@ -429,6 +439,15 @@ cat > "$INCLUDES/usr/local/bin/zyvon-norm" << 'X'; chmod +x "$INCLUDES/usr/local
 # ISO when booted from it, otherwise a fresh ISO is downloaded from the
 # website.
 set -eu
+case "${1:-}" in
+    '') ;;
+    -h|--help)
+        echo "Usage: zyvon-norm"
+        echo "NORM mode: puts back what zyvon-fast removed (packages from the"
+        echo "internet, zyvon tools from the live ISO or a fresh ISO download)."
+        exit 0 ;;
+    *) echo "zyvon-norm: unknown argument: $1 (zyvon-norm --help)" >&2; exit 2 ;;
+esac
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 
 if [ ! -e /etc/zyvon/fast ]; then
@@ -518,8 +537,8 @@ for KEY in PRETTY_NAME VERSION; do
 done
 
 echo ""
-echo "✅ NORM mode restored — tools back; apt timers re-enabled."
-echo "   fastfetch now shows '(norm)'. Reboot for full effect."
+echo "NORM mode restored: tools back, apt timers on."
+echo "fastfetch now shows '(norm)'. Reboot for full effect."
 X
 
 # pacman: translation wrapper — Debian packages via apt, AUR packages built
@@ -989,6 +1008,16 @@ cat > "$INCLUDES/usr/local/sbin/zyvon-migrate" << 'X'; chmod 755 "$INCLUDES/usr/
 # promptLi release to the current names and defaults. Safe to run again.
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+case "${1:-}" in
+    '') ;;
+    -h|--help)
+        echo "Usage: zyvon-migrate"
+        echo "Brings a machine installed from an older release in line with this one"
+        echo "(names, settings, services). pkx -Syu and every boot run it; running it"
+        echo "again is safe."
+        exit 0 ;;
+    *) echo "zyvon-migrate: unknown argument: $1 (zyvon-migrate --help)" >&2; exit 2 ;;
+esac
 [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
 M=/var/lib/zyvon/migrate
 mkdir -p "$M" /etc/zyvon /var/lib/zyvon
@@ -1852,7 +1881,11 @@ cat > "$INCLUDES/usr/local/bin/zyvon-console-font" << 'X'; chmod +x "$INCLUDES/u
 #   zyvon-console-font auto     choose by screen width again (default)
 CONF=/etc/zyvon/console-font
 if [ -n "${1:-}" ]; then
-    case "$1" in 16|24|32|auto) ;; *) echo "usage: zyvon-console-font [16|24|32|auto]" >&2; exit 2 ;; esac
+    case "$1" in
+        16|24|32|auto) ;;
+        -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "usage: zyvon-console-font [16|24|32|auto]" >&2; exit 2 ;;
+    esac
     [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
     echo "$1" > "$CONF"
 fi
@@ -1905,7 +1938,17 @@ X
 cat > "$INCLUDES/usr/local/bin/zyvon-mouse" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-mouse"
 #!/bin/sh
 # zyvon OS — console mouse check + repair (gpm).
-[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+case "${1:-}" in
+    '') TTY=$(tty 2>/dev/null) || TTY='' ;;
+    --tty) TTY=${2:-} ;;   # from the sudo below: sudo runs us in its own pty
+    -h|--help)
+        echo "Usage: zyvon-mouse"
+        echo "Checks the console mouse: lists the mice, installs gpm if needed,"
+        echo "(re)starts it, and lets you test the mouse for 5 seconds."
+        exit 0 ;;
+    *) echo "zyvon-mouse: unknown argument: $1 (zyvon-mouse --help)" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || exec sudo "$0" --tty "$TTY"
 echo "Mice the kernel sees:"
 awk '/^N: Name=/{n=$0} /^H: Handlers=.*mouse/{sub(/^N: Name=/,"",n); print "  " n}' /proc/bus/input/devices
 [ -e /dev/input/mice ] || echo "  [!] /dev/input/mice is missing (kernel without mousedev)"
@@ -1939,11 +1982,11 @@ if [ -t 0 ]; then
     else echo "nothing received - is the mouse plugged in?"; fi
 fi
 # Make the pointer the bright pink block on this console right away.
-case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) printf '\033]P5d70a53\033]PDd70a53\033[?176;0m' ;; esac
+case "$TTY" in /dev/tty[0-9]*) printf '\033]P5d70a53\033]PDd70a53\033[?176;0m' ;; esac
 echo "The pointer is a bright pink block, one character in size; it shows when"
 echo "the mouse moves and hides while you type. Left drag selects, middle click"
 echo "pastes."
-case "$(tty 2>/dev/null)" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
+case "$TTY" in /dev/tty[0-9]*) ;; *) echo "(It appears on the local screen, not in an SSH session.)" ;; esac
 X
 
 # Machines installed from an ISO without gpm (2.x before 2.5) get it on
@@ -2552,6 +2595,7 @@ U="$HOME/.config/zyvon/tips-off"; G=/etc/zyvon/tips-off
 case "${1:-}" in
     "") cat /etc/zyvon/tips; exit 0 ;;
     off|on) ;;
+    -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) echo "usage: zyvon-tips [on|off] [--all]" >&2; exit 2 ;;
 esac
 if [ "${2:-}" = --all ]; then
@@ -2575,6 +2619,7 @@ case "${1:-}" in
     "") if command -v fastfetch >/dev/null 2>&1; then exec fastfetch; else exec zyvon-fetch; fi ;;
     off) mkdir -p "${F%/*}" && : > "$F"; echo "Logo: off in new terminals (zyvon-logo on brings it back)." ;;
     on) rm -f "$F"; echo "Logo: on." ;;
+    -h|--help) sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) echo "usage: zyvon-logo [on|off]" >&2; exit 2 ;;
 esac
 X

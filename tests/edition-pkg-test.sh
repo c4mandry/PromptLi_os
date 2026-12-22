@@ -165,6 +165,9 @@ chk kb-pam "grep -q \"^session.*pam_exec.so quiet /usr/local/bin/zyvon-kb --pam\
 chk kb-help "sh -n /usr/local/bin/zyvon-kb && zyvon-kb --help | grep -q \"login prompt is always US\" && ! zyvon-kb --bogus 2>/dev/null && ! zyvon-kb xx 2>/dev/null && grep -qx XKBLAYOUT=.us. /etc/default/keyboard"
 chk kb-layout "zyvon-kb et && grep -qx ee /etc/zyvon/keymap && zcat /var/lib/zyvon/kb-user.kmap.gz | grep -q U+00f5 && grep -qx XKBLAYOUT=.us. /etc/default/keyboard && zyvon-kb | grep -q Estonian && zyvon-kb us && ! test -e /var/lib/zyvon/kb-user.kmap.gz"
 chk kb-pam-run "PAM_TYPE=open_session PAM_TTY=tty1 zyvon-kb --pam && PAM_TYPE=close_session PAM_TTY=tty1 zyvon-kb --pam"
+# -h/--help answers before any sudo; unknown arguments exit 2 (zyvon-fast
+# --help used to purge the packages).
+chk help-first "(for c in zyvon-fast zyvon-norm zyvon-mouse zyvon-migrate zyvon-console-font zyvon-tips zyvon-logo zyvon-kb zyvon-term; do \$c --help | grep -q . || exit 1; \$c --bogus >/dev/null 2>&1; [ \$? = 2 ] || exit 1; done)"
 case "$ED" in
   2)
     chk term-plain-server "! dpkg -s foot && ! dpkg -s cage" ;;
