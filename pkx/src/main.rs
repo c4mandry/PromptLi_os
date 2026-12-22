@@ -253,11 +253,275 @@ fn ensure_tools(tools: &[(&str, &str)]) -> bool {
     apt(&args) == 0
 }
 
+/// The repositories apt names in "Conflicting values set for option
+/// Signed-By regarding source <URI> <suite>: <a> != <b>" errors (any
+/// option), without a trailing "/". apt reads no source at all while one
+/// such conflict exists, so every install fails.
+fn apt_conflict_uris(stderr: &str) -> Vec<String> {
+    let mut uris: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        if !line.contains("Conflicting values set for option") {
+            continue;
+        }
+        let Some(src) = line.split(" regarding source ").nth(1) else {
+            continue;
+        };
+        if let Some(uri) = src.split_whitespace().next() {
+            let uri = uri.trim_end_matches('/').to_string();
+            if !uris.contains(&uri) {
+                uris.push(uri);
+            }
+        }
+    }
+    uris
+}
+
+/// The stanzas of a deb822 .sources file, as line-index ranges
+/// (blank lines separate them).
+fn deb822_stanzas(lines: &[&str]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim().is_empty() {
+            if let Some(s) = start.take() {
+                out.push(s..i);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push(s..lines.len());
+    }
+    out
+}
+
+/// The value of a deb822 field in one stanza (case-insensitive name,
+/// continuation lines included).
+fn deb822_field(lines: &[&str], r: &std::ops::Range<usize>, name: &str) -> Option<String> {
+    let mut val: Option<String> = None;
+    for l in &lines[r.clone()] {
+        if l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with(' ') || l.starts_with('\t') {
+            if let Some(v) = val.as_mut() {
+                v.push(' ');
+                v.push_str(l.trim());
+            }
+            continue;
+        }
+        if val.is_some() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                val = Some(v.trim().to_string());
+            }
+        }
+    }
+    val
+}
+
+/// A one-line "deb [opts] URI suite comps" entry's URI and its signed-by.
+fn list_entry(line: &str) -> Option<(String, Option<String>)> {
+    let l = line.trim();
+    let rest = l.strip_prefix("deb-src ").or_else(|| l.strip_prefix("deb "))?.trim_start();
+    let (opts, rest) = match rest.strip_prefix('[') {
+        Some(r) => r.split_once(']').map(|(o, r)| (o, r.trim_start()))?,
+        None => ("", rest),
+    };
+    let uri = rest.split_whitespace().next()?.trim_end_matches('/').to_string();
+    let signed = opts
+        .split_whitespace()
+        .find_map(|o| o.strip_prefix("signed-by="))
+        .map(String::from);
+    Some((uri, signed))
+}
+
+/// Does this sources file define `uri`? Returns its Signed-By (a path,
+/// an inline key, or "" when it names none).
+fn sources_entry(text: &str, uri: &str, deb822: bool) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if deb822 {
+        for r in deb822_stanzas(&lines) {
+            if deb822_field(&lines, &r, "Enabled").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+                continue;
+            }
+            let uris = deb822_field(&lines, &r, "URIs").unwrap_or_default();
+            if uris.split_whitespace().any(|u| u.trim_end_matches('/') == uri) {
+                return Some(deb822_field(&lines, &r, "Signed-By").unwrap_or_default());
+            }
+        }
+        None
+    } else {
+        lines
+            .iter()
+            .filter_map(|l| list_entry(l))
+            .find(|(u, _)| u == uri)
+            .map(|(_, s)| s.unwrap_or_default())
+    }
+}
+
+/// The same file with every entry for `uri` switched off: "Enabled: no" in
+/// a deb822 stanza, a comment for a one-line entry. `why` goes in a comment.
+fn sources_disable(text: &str, uri: &str, deb822: bool, why: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    if deb822 {
+        let hit: Vec<std::ops::Range<usize>> = deb822_stanzas(&lines)
+            .into_iter()
+            .filter(|r| {
+                deb822_field(&lines, r, "URIs")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .any(|u| u.trim_end_matches('/') == uri)
+            })
+            .collect();
+        out.push(format!("# {why}"));
+        out.push(String::new());
+        for (i, l) in lines.iter().enumerate() {
+            if hit.iter().any(|r| r.start == i) {
+                out.push("Enabled: no".to_string());
+            }
+            let enabled_line = l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("Enabled"));
+            if enabled_line && hit.iter().any(|r| r.contains(&i)) {
+                continue;
+            }
+            out.push((*l).to_string());
+        }
+    } else {
+        for l in &lines {
+            match list_entry(l) {
+                Some((u, _)) if u == uri => out.push(format!("# {why}: {}", l.trim())),
+                _ => out.push((*l).to_string()),
+            }
+        }
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// One file that defines a conflicting repository.
+struct SourceDef {
+    path: String,
+    /// Under sources.list.d (pkx edits only those, never the base lists).
+    extra: bool,
+    /// Its Signed-By names a keyring that is not there.
+    key_missing: bool,
+    /// Written by deb-get (its name is in /etc/deb-get/aptrepos).
+    debget: bool,
+    modified: std::time::SystemTime,
+}
+
+/// Which definition stays: a base list over sources.list.d, one whose key
+/// exists, the vendor's own file over the copy deb-get wrote (the vendor's
+/// package rewrites its file on every update, deb-get does not), then the
+/// newest.
+fn sources_keeper(defs: &[SourceDef]) -> usize {
+    let mut best = 0;
+    for (i, d) in defs.iter().enumerate().skip(1) {
+        let b = &defs[best];
+        let rank = |x: &SourceDef| (!x.extra, !x.key_missing, !x.debget, x.modified);
+        if rank(d) > rank(b) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// apt stops reading every source when two files define one repository
+/// with different keys. deb-get adds its own file for a vendor repository
+/// and some vendor packages then add theirs (Warp: warp-terminal.sources
+/// next to warpdotdev.sources); after that every apt install failed with
+/// "The list of sources could not be read". Keep one definition, switch
+/// the others off, and say so. Returns true when something was changed.
+fn fix_apt_sources() -> bool {
+    let mut changed = false;
+    for _ in 0..8 {
+        let Ok(out) = Command::new("apt-cache").arg("policy").output() else {
+            return changed;
+        };
+        let uris = apt_conflict_uris(&String::from_utf8_lossy(&out.stderr));
+        if uris.is_empty() {
+            return changed;
+        }
+        let debget_repos: Vec<String> = std::fs::read_to_string("/etc/deb-get/aptrepos")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(String::from))
+            .collect();
+        let mut files: Vec<(String, bool)> = vec![("/etc/apt/sources.list".into(), false)];
+        if let Ok(rd) = std::fs::read_dir("/etc/apt/sources.list.d") {
+            let mut names: Vec<String> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path().to_string_lossy().into_owned())
+                .filter(|p| p.ends_with(".list") || p.ends_with(".sources"))
+                .collect();
+            names.sort();
+            files.extend(names.into_iter().map(|p| (p, true)));
+        }
+        let mut progress = false;
+        for uri in &uris {
+            let mut defs: Vec<SourceDef> = Vec::new();
+            for (path, extra) in &files {
+                let Ok(text) = std::fs::read_to_string(path) else { continue };
+                let Some(key) = sources_entry(&text, uri, path.ends_with(".sources")) else {
+                    continue;
+                };
+                let stem = std::path::Path::new(path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                defs.push(SourceDef {
+                    path: path.clone(),
+                    extra: *extra,
+                    key_missing: key.starts_with('/') && !std::path::Path::new(&key).exists(),
+                    debget: *extra && debget_repos.contains(&stem),
+                    modified: std::fs::metadata(path)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH),
+                });
+            }
+            if defs.len() < 2 {
+                continue;
+            }
+            let keep = sources_keeper(&defs);
+            for (i, d) in defs.iter().enumerate() {
+                if i == keep || !d.extra {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&d.path) else { continue };
+                let why = format!(
+                    "pkx switched this off: {} defines the same repository with another key, and apt reads no source while both are on",
+                    defs[keep].path
+                );
+                let new = sources_disable(&text, uri, d.path.ends_with(".sources"), &why);
+                if std::fs::write(&d.path, new).is_ok() {
+                    println!(
+                        "[prep] apt: {} and {} both define {uri} with different keys (apt then reads no source at all) — kept {}, switched off the copy in {}",
+                        defs[keep].path, d.path, defs[keep].path, d.path
+                    );
+                    changed = true;
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            eprintln!("pkx: apt cannot read its sources (conflicting definitions of {}) — see apt-cache policy", uris.join(", "));
+            return changed;
+        }
+    }
+    changed
+}
+
 /// Repair an interrupted dpkg run and make sure apt actually has lists.
 /// Without this, a half-configured package makes every later install fail
 /// and an empty /var/lib/apt/lists makes every package look like "not in
 /// Debian", wrongly sending everything to the AUR.
 fn preflight() {
+    fix_apt_sources();
     let broken = Command::new("dpkg")
         .arg("--audit")
         .output()
@@ -1758,13 +2022,17 @@ fn debget_install(pkg: &str) -> bool {
     if let Some((k, v)) = debget_env(stdin_is_tty()) {
         cmd.env(k, v);
     }
-    match cmd.status() {
+    let ok = match cmd.status() {
         Ok(st) => st.code() == Some(0),
         Err(e) => {
             eprintln!("pkx: failed to run deb-get: {e}");
             false
         }
-    }
+    };
+    // The app's own package may have added a second definition of the
+    // repository deb-get just added (Warp, TeamViewer).
+    fix_apt_sources();
+    ok
 }
 
 /// deb-get asks before it installs an app with a licence to accept
@@ -1954,6 +2222,58 @@ mod tests {
         assert_eq!(zyvon_extra_in(d, "Duxdm"), None);
         assert_eq!(zyvon_extra_in(d, ""), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apt_sources_conflicts() {
+        let err = "E: Conflicting values set for option Signed-By regarding source https://releases.warp.dev/linux/deb/ stable: /usr/share/keyrings/warp-terminal-archive-keyring.gpg != /etc/apt/trusted.gpg.d/warpdotdev.gpg\nE: The list of sources could not be read.\n";
+        assert_eq!(apt_conflict_uris(err), vec!["https://releases.warp.dev/linux/deb".to_string()]);
+        assert!(apt_conflict_uris("W: Target Packages is configured multiple times\n").is_empty());
+
+        let uri = "https://releases.warp.dev/linux/deb";
+        let debget = "Types: deb\nURIs: https://releases.warp.dev/linux/deb\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /usr/share/keyrings/warp-terminal-archive-keyring.gpg\n";
+        let vendor = "### THIS FILE IS AUTOMATICALLY CONFIGURED ###\n# You may comment out this entry.\n\nTypes: deb\nURIs: https://releases.warp.dev/linux/deb/\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/trusted.gpg.d/warpdotdev.gpg\n";
+        assert_eq!(sources_entry(debget, uri, true).as_deref(), Some("/usr/share/keyrings/warp-terminal-archive-keyring.gpg"));
+        assert_eq!(sources_entry(vendor, uri, true).as_deref(), Some("/etc/apt/trusted.gpg.d/warpdotdev.gpg"));
+        assert_eq!(sources_entry(debget, "https://example.org/deb", true), None);
+
+        // Switched off: the stanza says Enabled: no and no longer counts.
+        let off = sources_disable(debget, uri, true, "pkx switched this off");
+        assert!(off.starts_with("# pkx switched this off\n\n"));
+        assert!(off.contains("Enabled: no\nTypes: deb\n"));
+        assert_eq!(sources_entry(&off, uri, true), None);
+        // Only the stanza for that repository; another one stays on.
+        let two = format!("{debget}\nTypes: deb\nURIs: https://example.org/deb\nSuites: x\nComponents: main\nEnabled: yes\n");
+        let off2 = sources_disable(&two, uri, true, "off");
+        assert_eq!(sources_entry(&off2, uri, true), None);
+        assert_eq!(sources_entry(&off2, "https://example.org/deb", true).as_deref(), Some(""));
+
+        // One-line format, with options.
+        let list = "deb [arch=amd64 signed-by=/usr/share/keyrings/x.gpg] https://releases.warp.dev/linux/deb stable main\ndeb https://example.org/deb x main\n";
+        assert_eq!(sources_entry(list, uri, false).as_deref(), Some("/usr/share/keyrings/x.gpg"));
+        let off3 = sources_disable(list, uri, false, "off");
+        assert_eq!(sources_entry(&off3, uri, false), None);
+        assert!(sources_entry(&off3, "https://example.org/deb", false).is_some());
+
+        // The vendor's own file stays over deb-get's copy, a file whose key
+        // is there over one whose key is not, a base list over everything.
+        let t = std::time::UNIX_EPOCH;
+        let later = t + std::time::Duration::from_secs(60);
+        let def = |path: &str, extra, key_missing, debget, modified| SourceDef {
+            path: path.into(),
+            extra,
+            key_missing,
+            debget,
+            modified,
+        };
+        let defs = [def("dg", true, false, true, later), def("vendor", true, false, false, t)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "vendor");
+        let defs = [def("dg", true, false, true, t), def("vendor", true, true, false, t)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "dg");
+        let defs = [def("a", true, false, false, t), def("base", false, true, false, t)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "base");
+        let defs = [def("old", true, false, false, t), def("new", true, false, false, later)];
+        assert_eq!(defs[sources_keeper(&defs)].path, "new");
     }
 
     #[test]
