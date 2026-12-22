@@ -227,6 +227,7 @@ chk earlyoom-on "dpkg -s earlyoom && [ -e /etc/systemd/system/multi-user.target.
 EA=$(sed -n "s|^ExecStart=/usr/bin/earlyoom ||p" /etc/systemd/system/earlyoom.service.d/zyvon.conf | sed "s/[\$][\$]/\$/g")
 eval "timeout 2 earlyoom $EA --dryrun" >/tmp/eo 2>&1; EARC=$?
 chk earlyoom-args "test $EARC = 124" || cat /tmp/eo
+chk earlyoom-ram-only "grep -q \"swap free <= 100.00%\" /tmp/eo"
 chk memory-tunables "grep -qx \"vm.page-cluster = 0\" /etc/sysctl.d/90-zyvon.conf && grep -q lru_gen/min_ttl_ms /etc/tmpfiles.d/zyvon-memory.conf"
 echo ===BOOT
 # The image: boot-speed defaults, but still a working live USB.

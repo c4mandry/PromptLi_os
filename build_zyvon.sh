@@ -1001,11 +1001,16 @@ swap-priority = 100
 X
 cat > "$INCLUDES/etc/systemd/system/earlyoom.service.d/zyvon.conf" << 'X'
 [Service]
-# zyvon: at 4 % free RAM and 10 % free swap, end the biggest process
-# (browsers and compilers first) instead of letting the system freeze.
-# Never systemd, a login, SSH, sudo or the display.
+# zyvon: at 4 % free RAM, end the biggest process (browsers and compilers
+# first) instead of letting the system freeze. Never systemd, a login, SSH,
+# sudo or the display. Free swap does not count (-s 100): zram and the disk
+# swap partition together are several times the RAM, so "10 % swap free"
+# came only after minutes of swapping to disk; until then the kernel
+# thrashed (logins and SSH frozen for 20-40 s, journald killed by its
+# watchdog). zram still takes what it can compress: RAM only runs below
+# 4 % once that is no longer enough.
 ExecStart=
-ExecStart=/usr/bin/earlyoom -r 0 -m 4 -s 10 --avoid "^(systemd.*|sshd.*|login|agetty|sudo|Xorg|Xwayland|cage|foot|duxdm|dbus-broker.*|zyvon-.*)$$" --prefer "^(Web Content|Isolated Web Co|chromium|chrome|firefox.*|electron|node|rustc|cc1plus|java)$$"
+ExecStart=/usr/bin/earlyoom -r 0 -m 4 -s 100 --avoid "^(systemd.*|sshd.*|login|agetty|sudo|Xorg|Xwayland|cage|foot|duxdm|dbus-broker.*|zyvon-.*)$$" --prefer "^(Web Content|Isolated Web Co|chromium|chrome|firefox.*|electron|node|rustc|cc1plus|java)$$"
 X
 cat > "$INCLUDES/etc/tmpfiles.d/zyvon-memory.conf" << 'X'
 # zyvon OS: zram already compresses swapped memory; zswap in front of it
