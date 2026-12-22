@@ -1,0 +1,9 @@
+Updates survive a power cut: every file is put in place only once it is complete. A cut could leave empty system files before.
+`pkx -Syu` says so when the update server could not be reached, instead of "updated"
+The installer has an SSH step. SSH is off in new installs, except on the Server edition, and needs a password of your own; installed systems keep their setting
+A freshly installed disk also starts in another PC: the fallback boot loader was missing its configuration and stopped at "grub>"
+More AUR apps install: small packages Arch ships itself, a current Node.js for builds, JetBrains IDEs, Proton GE, ProtonUp-Qt, Stremio, ONLYOFFICE, Notion and many more
+pkx stops with "the disk is full" instead of trying every source
+Low memory: the biggest program is ended before the whole system freezes
+Live USB: no SSH login with the published password
+Keyboard layout, console fonts and boot time: many small fixes
