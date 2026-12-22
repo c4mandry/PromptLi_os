@@ -305,16 +305,6 @@ const VERSION_MARKERS: &[&str] = &[
     "etc/os-release",
 ];
 
-/// Kernel images (boot/vmlinuz-*) are replaced through a temporary file and
-/// a rename. tar unlinks the old file before it writes the new one, and a
-/// power cut before the data reached the disk left /boot without the
-/// kernel GRUB boots — editions 1 and 4 ship exactly one kernel, and every
-/// payload carries it.
-fn is_kernel_image(name: &str) -> bool {
-    let name = name.strip_prefix("./").unwrap_or(name);
-    name.starts_with("boot/vmlinuz-") && !name.ends_with('/')
-}
-
 /// One entry of `tar -tv`: its type ('-' file, 'd' dir, 'l' symlink, …)
 /// and its name as stored in the archive.
 #[derive(Debug, Clone, PartialEq)]
@@ -424,80 +414,15 @@ fn sync_disks(root: &Path) {
     let _ = c.status();
 }
 
-/// Extract everything but the version markers, then the kernel images
-/// through a temporary file + rename. Fails (and changes no version) when
-/// tar reports any error: a full disk, a damaged archive, …
-fn extract_payload(tarball: &Path, root: &Path, members: &[Member]) -> io::Result<()> {
-    let mut cmd = tar_cmd();
-    cmd.args(["--zstd", "-xf"]).arg(tarball).arg("-C").arg(root).arg("--anchored");
+/// Install everything but the version markers. Fails, and changes nothing
+/// at all, when tar reports any error: a full disk, a damaged archive, …
+fn extract_payload(tarball: &Path, root: &Path) -> io::Result<()> {
+    let mut select = vec!["--anchored".to_string()];
     for m in VERSION_MARKERS {
-        cmd.arg(format!("--exclude={m}")).arg(format!("--exclude=./{m}"));
+        select.push(format!("--exclude={m}"));
+        select.push(format!("--exclude=./{m}"));
     }
-    cmd.arg("--exclude=boot/vmlinuz-*").arg("--exclude=./boot/vmlinuz-*");
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(tar_error("extracting the update payload failed", &out));
-    }
-    for m in members.iter().filter(|m| is_kernel_image(&m.name)) {
-        if m.kind == '-' {
-            replace_from_payload(tarball, root, &m.name)?;
-        } else {
-            // Not a plain file (a link): extract it the usual way.
-            let out = tar_cmd()
-                .args(["--zstd", "-xf"])
-                .arg(tarball)
-                .arg("-C")
-                .arg(root)
-                .arg(&m.name)
-                .output()?;
-            if !out.status.success() {
-                return Err(tar_error("extracting the kernel failed", &out));
-            }
-        }
-    }
-    sync_disks(root);
-    Ok(())
-}
-
-/// Write one payload file next to its destination, flush it to the disk,
-/// then rename it over the old one (atomic: the old file stays complete
-/// until the new one is).
-fn replace_from_payload(tarball: &Path, root: &Path, name: &str) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let rel = name.strip_prefix("./").unwrap_or(name);
-    let dest = root.join(rel);
-    let file_name = dest
-        .file_name()
-        .ok_or_else(|| io::Error::other(format!("bad name in the payload: {name}")))?
-        .to_string_lossy()
-        .into_owned();
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = dest.with_file_name(format!(".{file_name}.zyvon-new"));
-    let file = std::fs::File::create(&tmp)?;
-    let status = tar_cmd()
-        .args(["--zstd", "-xOf"])
-        .arg(tarball)
-        .arg(name)
-        .stdout(file.try_clone()?)
-        .stderr(std::process::Stdio::piped())
-        .output()?;
-    if !status.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(tar_error(&format!("extracting {rel} failed"), &status));
-    }
-    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, &dest).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    // Make the rename itself durable.
-    if let Some(dir) = dest.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    install_staged(tarball, root, &select, "extracting the update payload failed")
 }
 
 /// The version markers, last of all.
@@ -509,18 +434,145 @@ fn extract_markers(tarball: &Path, root: &Path, members: &[Member]) -> io::Resul
     if present.is_empty() {
         return Ok(());
     }
+    install_staged(tarball, root, &present, "writing the new version failed")
+}
+
+/// Extract into a private directory on the same filesystem as `root`,
+/// flush that to the disk, and only then rename each file over the old one.
+///
+/// Extracting straight over the system is not safe against a power cut:
+/// tar unlinks the old file and writes a new one, and ext4 writes the new
+/// data up to 30 s later. A power cut in that window left zero-length files
+/// (pkx, zyvon-update, /etc/os-release, …: a test VM cut 32 s into an
+/// update had 59 of them). A rename is atomic and its data is already on
+/// the disk: after a power cut every file is either the old or the new one.
+///
+/// `select` goes to tar after the archive: excludes, or member names.
+fn install_staged(tarball: &Path, root: &Path, select: &[String], what: &str) -> io::Result<()> {
+    let stage = stage_dir(root)?;
     let out = tar_cmd()
         .args(["--zstd", "-xf"])
         .arg(tarball)
         .arg("-C")
-        .arg(root)
-        .args(&present)
+        .arg(&stage.0)
+        .args(select)
         .output()?;
     if !out.status.success() {
-        return Err(tar_error("writing the new version failed", &out));
+        return Err(tar_error(what, &out));
     }
-    sync_disks(root);
+    sync_disks(&stage.0); // the new files are on the disk …
+    move_tree(&stage.0, root)?; // … before any old one is replaced
+    sync_disks(root); // and the renames are too
     Ok(())
+}
+
+const STAGE_PREFIX: &str = ".zyvon-stage";
+
+/// A fresh private staging directory on the filesystem of `root`:
+/// root/var/tmp when that is the same filesystem (it is on a normal
+/// install), else root itself. Stages a power cut left behind go first.
+fn stage_dir(root: &Path) -> io::Result<WorkDir> {
+    use std::os::unix::fs::MetadataExt;
+    let var_tmp = root.join("var/tmp");
+    let base = match (std::fs::metadata(&var_tmp), std::fs::metadata(root)) {
+        (Ok(v), Ok(r)) if v.is_dir() && v.dev() == r.dev() => var_tmp,
+        _ => root.to_path_buf(),
+    };
+    remove_stale_stages(&base, std::time::Duration::from_secs(3600));
+    WorkDir::new_in(&base, STAGE_PREFIX)
+}
+
+/// Remove staging directories older than `age` (left by a power cut or a
+/// kill; a running update's own stage is younger). Only real directories
+/// owned by this user, never what a symlink points to.
+fn remove_stale_stages(base: &Path, age: std::time::Duration) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(me) = std::fs::metadata("/proc/self") else { return };
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for e in entries.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(&format!("{STAGE_PREFIX}.")) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d > age);
+        if meta.is_dir() && meta.uid() == me.uid() && old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Move the extracted tree `from` over `to`: directories are created (or
+/// kept, like a symlinked /lib), everything else is renamed into place.
+fn move_tree(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&src)?;
+        if !meta.is_dir() {
+            place(&src, &dst, &meta)?;
+            continue;
+        }
+        // A directory that exists (also through a symlink, such as
+        // /lib -> usr/lib) is kept as it is. (Its mode too: tar creates
+        // the parents of /etc/zyvon/bashrc with the umask, and that must
+        // never end up on /etc.)
+        match std::fs::metadata(&dst) {
+            Ok(d) if d.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} is in the way of a directory of the update",
+                    dst.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&dst)?;
+                std::os::unix::fs::chown(&dst, Some(meta.uid()), Some(meta.gid()))?;
+                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+            }
+            Err(e) => return Err(e),
+        }
+        move_tree(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// Rename one staged file (or symlink) over `dst`. When `dst` is on
+/// another filesystem (a separate /boot, say), copy it next to `dst`,
+/// flush it, and rename that.
+fn place(src: &Path, dst: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", dst.display()));
+    match std::fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+        Err(e) => return Err(named(e)),
+    }
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dst.with_file_name(format!(".{name}.zyvon-new"));
+    let _ = std::fs::remove_file(&tmp);
+    let copied = (|| {
+        if meta.file_type().is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(src)?, &tmp)?;
+            std::os::unix::fs::lchown(&tmp, Some(meta.uid()), Some(meta.gid()))?;
+        } else if meta.is_file() {
+            std::fs::copy(src, &tmp)?; // the data and the mode
+            std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()))?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+        } else {
+            return Err(io::Error::other("not a file or a symlink"));
+        }
+        std::fs::rename(&tmp, dst)
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copied.map_err(named)
 }
 
 /// Download `url` to `dest` through `dest.part`, so a failed or stopped
@@ -755,7 +807,7 @@ fn apply_update_payload(
     );
 
     println!("Applying update payload ...");
-    if let Err(e) = extract_payload(tarball, Path::new("/"), &members) {
+    if let Err(e) = extract_payload(tarball, Path::new("/")) {
         let _ = std::fs::remove_file(tarball);
         return Err(e);
     }
@@ -1095,15 +1147,6 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
     }
 
     #[test]
-    fn kernel_images() {
-        assert!(is_kernel_image("boot/vmlinuz-7.3.8-zyvon"));
-        assert!(is_kernel_image("./boot/vmlinuz-6.12.122+deb13-amd64"));
-        assert!(!is_kernel_image("boot/"));
-        assert!(!is_kernel_image("boot/initrd.img-7.3.8-zyvon"));
-        assert!(!is_kernel_image("usr/lib/boot/vmlinuz-x"));
-    }
-
-    #[test]
     fn payload_must_match_the_announced_release() {
         let sh = "export ZYVON_VERSION=4.7.2\n";
         let os4 = "VERSION_ID=\"4.7.2\"\nVARIANT_ID=edition-4\n";
@@ -1185,6 +1228,8 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
         write(&src.join("etc/zyvon/zyvon-os-release"), NEW_OS);
         write(&src.join("boot/vmlinuz-7.3.8-zyvon"), &"new kernel\n".repeat(4096));
         write(&src.join("usr/local/bin/pkx"), "new pkx\n");
+        write(&src.join("usr/lib/zyvon/new-dir/file"), "in a new directory\n");
+        std::os::unix::fs::symlink("pkx", src.join("usr/local/bin/pacman-pkx")).unwrap();
         let tarball = dir.join("payload.tar.zst");
         let out = tar_cmd()
             .args(["--zstd", "-cf"])
@@ -1205,7 +1250,21 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
             write(&root.join(m), OLD_SH);
         }
         write(&root.join("boot/vmlinuz-7.3.8-zyvon"), "old kernel\n");
+        write(&root.join("usr/local/bin/pkx"), "old pkx\n");
+        std::fs::create_dir_all(root.join("var/tmp")).unwrap();
         root
+    }
+
+    /// Nothing but the system files: no staging directory left anywhere.
+    fn assert_no_stage_left(root: &Path) {
+        for dir in [root.to_path_buf(), root.join("var/tmp")] {
+            let left: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(STAGE_PREFIX))
+                .collect();
+            assert!(left.is_empty(), "{left:?} left in {}", dir.display());
+        }
     }
 
     #[test]
@@ -1219,7 +1278,7 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
             Some(NEW_SH)
         );
 
-        extract_payload(&tarball, &root, &members).unwrap();
+        extract_payload(&tarball, &root).unwrap();
         // Everything else is new, the version is still the old one.
         assert_eq!(read(&root.join("usr/local/bin/pkx")), "new pkx\n");
         assert_eq!(read(&root.join("boot/vmlinuz-7.3.8-zyvon")), "new kernel\n".repeat(4096));
@@ -1233,6 +1292,7 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
             .filter(|n| n != "vmlinuz-7.3.8-zyvon")
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_no_stage_left(&root);
 
         extract_markers(&tarball, &root, &members).unwrap();
         assert_eq!(read(&root.join("etc/profile.d/zyvon-version.sh")), NEW_SH);
@@ -1245,17 +1305,95 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
         let t = TestDir::new("damaged");
         let tarball = make_payload(&t.0);
         let root = make_root(&t.0);
-        let members = payload_members(&tarball).unwrap();
         // Cut the archive: what a full disk or a stopped download leaves.
         let bytes = std::fs::read(&tarball).unwrap();
         let cut = t.0.join("cut.tar.zst");
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
 
-        assert!(extract_payload(&cut, &root, &members).is_err());
+        assert!(extract_payload(&cut, &root).is_err());
         for m in VERSION_MARKERS {
             assert_eq!(read(&root.join(m)), OLD_SH);
         }
+        // Nothing at all was replaced: the files tar did manage to read
+        // stayed in the stage, and the stage is gone.
+        assert_eq!(read(&root.join("usr/local/bin/pkx")), "old pkx\n");
+        assert_eq!(read(&root.join("boot/vmlinuz-7.3.8-zyvon")), "old kernel\n");
+        assert_no_stage_left(&root);
         assert!(payload_members(&cut).is_err());
+    }
+
+    #[test]
+    fn files_are_renamed_into_place_never_rewritten() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let t = TestDir::new("rename");
+        let tarball = make_payload(&t.0);
+        let root = make_root(&t.0);
+        // A hard link keeps the old inode reachable: rewriting the file in
+        // place (what leaves it empty after a power cut) would show here.
+        let old = t.0.join("old-pkx");
+        std::fs::hard_link(root.join("usr/local/bin/pkx"), &old).unwrap();
+        let old_ino = std::fs::metadata(&old).unwrap().ino();
+
+        extract_payload(&tarball, &root).unwrap();
+        assert_eq!(read(&old), "old pkx\n");
+        let new = std::fs::metadata(root.join("usr/local/bin/pkx")).unwrap();
+        assert_ne!(new.ino(), old_ino);
+        assert_eq!(read(&root.join("usr/local/bin/pkx")), "new pkx\n");
+        // New directories, symlinks.
+        assert_eq!(read(&root.join("usr/lib/zyvon/new-dir/file")), "in a new directory\n");
+        let d = std::fs::metadata(root.join("usr/lib/zyvon/new-dir")).unwrap();
+        assert!(d.is_dir());
+        let src_dir = std::fs::metadata(t.0.join("src/usr/lib/zyvon/new-dir")).unwrap();
+        assert_eq!(d.permissions().mode() & 0o7777, src_dir.permissions().mode() & 0o7777);
+        assert_eq!(
+            std::fs::read_link(root.join("usr/local/bin/pacman-pkx")).unwrap(),
+            Path::new("pkx")
+        );
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_kept() {
+        // merged /usr: lib -> usr/lib; payloads carry lib/modules/...
+        let t = TestDir::new("symdir");
+        let src = t.0.join("src");
+        write(&src.join("lib/modules/7.3.8-zyvon/modules.dep"), "new dep\n");
+        let tarball = t.0.join("payload.tar.zst");
+        let out = tar_cmd()
+            .args(["--zstd", "-cf"])
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&src)
+            .arg("lib")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let root = make_root(&t.0);
+        write(&root.join("usr/lib/modules/7.3.8-zyvon/modules.dep"), "old dep\n");
+        std::os::unix::fs::symlink("usr/lib", root.join("lib")).unwrap();
+
+        extract_payload(&tarball, &root).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("lib")).unwrap().file_type().is_symlink());
+        assert_eq!(read(&root.join("usr/lib/modules/7.3.8-zyvon/modules.dep")), "new dep\n");
+    }
+
+    #[test]
+    fn stale_stages_go_fresh_ones_stay() {
+        let t = TestDir::new("stale");
+        let base = t.0.join("var/tmp");
+        let stale = base.join(format!("{STAGE_PREFIX}.1.ab.0"));
+        let fresh = base.join(format!("{STAGE_PREFIX}.2.cd.0"));
+        let other = base.join("someone-elses");
+        for d in [&stale, &fresh, &other] {
+            write(&d.join("usr/local/bin/pkx"), "x");
+        }
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::open(&stale).unwrap().set_modified(hour_ago).unwrap();
+        std::fs::File::open(&other).unwrap().set_modified(hour_ago).unwrap();
+
+        remove_stale_stages(&base, std::time::Duration::from_secs(3600));
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
     }
 
     #[test]
