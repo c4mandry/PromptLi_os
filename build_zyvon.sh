@@ -2526,19 +2526,21 @@ caller_vt() {
     return 1
 }
 
+# Console logins only; nothing to do (US, no layout loaded) costs no
+# program start.
 pam() {
     t=${PAM_TTY#/dev/}
     case $t in tty[1-9]|tty[1-5][0-9]|tty6[0-3]) ;; *) return 0 ;; esac
-    [ -c "/dev/$t" ] && [ "$(id -u)" = 0 ] || return 0
+    [ -c "/dev/$t" ] || return 0
     case ${PAM_TYPE:-} in
         open_session)
             chosen || return 0
-            ready || return 0
+            [ "$(id -u)" = 0 ] && ready || return 0
             loadkeys -q -C "/dev/$t" "$UMAP" >/dev/null 2>&1 || return 0
             mkdir -p "$RUN" && echo "$PPID" > "$RUN/$t"
             ;;
         close_session)
-            [ -e "$RUN/$t" ] || return 0
+            [ -e "$RUN/$t" ] && [ "$(id -u)" = 0 ] || return 0
             rm -f "$RUN/$t"
             in_use || restore "/dev/$t"
             ;;
