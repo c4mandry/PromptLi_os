@@ -8,9 +8,15 @@ use serde::{Deserialize, Serialize};
 pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
     "/run/live/medium/live/filesystem.squashfs",
     "/lib/live/mount/medium/live/filesystem.squashfs",
+    // Booted with toram=filesystem.squashfs: only that file is copied to
+    // RAM, at the root of the medium.
+    "/run/live/medium/filesystem.squashfs",
+    // The running system's read-only layer, mounted (copied with rsync).
+    // /run/live/rootfs itself only holds that mount: rsync -x of it copied
+    // an empty directory.
+    "/run/live/rootfs/filesystem.squashfs",
     "/run/live/rootfs",
     "/lib/live/mount/rootfs",
-    // Fallback: the installer may have been given the path directly.
 ];
 
 /// Default website base URL used for enrollment.

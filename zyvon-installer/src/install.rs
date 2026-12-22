@@ -121,6 +121,17 @@ pub fn find_live_root() -> io::Result<PathBuf> {
 /// Where the new system is mounted while it is installed.
 const TARGET_DIR: &str = "/mnt/zyvon-target";
 
+/// A squashfs image file (unpacked with unsquashfs), as opposed to a
+/// mounted root directory (copied with rsync), even when it is named
+/// filesystem.squashfs.
+fn is_squashfs_image(p: &Path) -> bool {
+    p.is_file()
+        && (p.extension().is_some_and(|e| e == "squashfs")
+            || run("file", &[p.to_str().unwrap_or("")])
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("Squashfs"))
+                .unwrap_or(false))
+}
+
 /// Run the full install. `progress` is called between steps (the TUI renders it).
 pub fn run_install(
     opts: &InstallOptions,
@@ -154,6 +165,8 @@ fn install_steps(
     // Checked again right before the wipe: the disk must exist and must
     // not be in use (the live medium, mounted, swap, …).
     let disk = crate::disk::target_disk(&opts.disk)?;
+    // The system to copy must be there before the disk is erased.
+    let live_root = find_live_root()?;
 
     progress("Partitioning disk");
     let parts: PartitionResult = partition_disk(&disk, opts.layout, &opts.hostname, opts.swap)?;
@@ -168,13 +181,7 @@ fn install_steps(
 
     // ── Unpack the live root ──────────────────────────────
     progress("Extracting filesystem");
-    let live_root = find_live_root()?;
-
-    if live_root.extension().map(|e| e == "squashfs").unwrap_or(false)
-        || run("file", &[live_root.to_str().unwrap_or("")])
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Squashfs"))
-            .unwrap_or(false)
-    {
+    if is_squashfs_image(&live_root) {
         // unsquashfs into the target. Force-overwrite to be idempotent.
         // Output is captured (not streamed) so it can't corrupt the TUI.
         run(
@@ -865,6 +872,19 @@ mod username_tests {
         }
         std::fs::write(z.join("zone.tab"), "# not a zone\n").unwrap();
         root
+    }
+
+    #[test]
+    fn a_mounted_squashfs_is_copied_not_unpacked() {
+        let dir = std::env::temp_dir().join(format!("zyvon-live-test-{}", std::process::id()));
+        let mounted = dir.join("rootfs/filesystem.squashfs");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let image = dir.join("medium/filesystem.squashfs");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&image, b"hsqs").unwrap();
+        assert!(!is_squashfs_image(&mounted));
+        assert!(is_squashfs_image(&image));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
