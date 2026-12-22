@@ -85,6 +85,8 @@ echo ""
 # /dev/pts, etc.). Build under a real filesystem (/ is ext4) instead.
 BUILD_DIR="/var/tmp/zyvon-build-${VERSION}"
 OUTPUT_DIR="${ZYVON_OUTPUT_DIR:-$HOME/zyvon-os-output}"
+# Absolute: the build cd's into BUILD_DIR before it writes the ISO here.
+OUTPUT_DIR=$(realpath -m -s -- "$OUTPUT_DIR")
 
 # Safety: the script does `rm -rf "$OUTPUT_DIR"` at start. Refuse to run
 # when OUTPUT_DIR points at the directory the live website serves (its
@@ -102,6 +104,27 @@ esac
 # Absolute path of this repo — captured BEFORE any `cd` so the build can
 # find sibling sources (the Rust installer binary) from anywhere.
 SCRIPT_DIR_REPO="$(cd "$(dirname "$0")" && pwd)"
+
+# The same wipe must never hit a directory that holds anything else: a
+# top-level dir, or one that is (or contains) a home, this repo or its
+# output/ (kernel .debs; the live site on the main checkout), the build dir,
+# or an input of this build.
+_out=$(realpath -m -- "$OUTPUT_DIR")
+if [ "$(dirname "$_out")" = / ]; then
+    echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR is a top-level directory; the build wipes it." >&2
+    exit 1
+fi
+_sudo_home=$(getent passwd "${SUDO_USER:-}" 2>/dev/null | cut -d: -f6 || true)
+for _keep in "$HOME" "$_sudo_home" "$SCRIPT_DIR_REPO/output" "$BUILD_DIR" "${ZYVON_KERNEL_DEB:-}" \
+             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_BOOTKEY_BIN:-}"; do
+    [ -n "$_keep" ] || continue
+    case "$(realpath -m -- "$_keep")/" in
+        "$_out"/*)
+            echo "ERROR: OUTPUT_DIR=$OUTPUT_DIR holds $_keep; the build wipes it." >&2
+            echo "       Use a staging dir (e.g. ZYVON_OUTPUT_DIR=/var/tmp/output-$EDITION)." >&2
+            exit 1 ;;
+    esac
+done
 
 # ── Check that we are on x86_64 ──────────────────────────
 ARCH=$(uname -m)
