@@ -1021,6 +1021,20 @@ SYSTEMD_CHANGED=0
 homes() {
     awk -F: '($3 == 0 || ($3 >= 1000 && $3 < 65534)) && $6 != "" && $6 != "/" && $6 != "/nonexistent" {print $1 ":" $6}' /etc/passwd
 }
+# as_owner HOME CMD...: run CMD as the owner of HOME (root only in /root).
+# Root never writes into a user's home itself: it would follow any symlink
+# the user left there (to /etc/shadow, /etc/profile.d, ...).
+as_owner() {
+    _h=$1; shift
+    _u=$(stat -c %u "$_h" 2>/dev/null) || return 1
+    _g=$(stat -c %g "$_h") || return 1
+    if [ "$_u" = 0 ]; then
+        [ "$_h" = /root ] || return 1
+        "$@"
+    else
+        setpriv --reuid="$_u" --regid="$_g" --clear-groups -- "$@"
+    fi
+}
 
 # At boot this runs before the login prompt. Steps 1-3 search /etc,
 # /usr/local and every home (half a second on a real disk): at boot they
@@ -1120,13 +1134,13 @@ if [ -d /var/lib/promptli ]; then
     cp -an /var/lib/promptli/. /var/lib/zyvon/ 2>/dev/null; rm -rf /var/lib/promptli && say "/var/lib/promptli merged into /var/lib/zyvon"
 fi
 rm -f /etc/zyvon/promptli-os-release /etc/zyvon/zyvun-os-release
-# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon.
+# Per user: ~/.config/zyvun or ~/.config/promptli -> ~/.config/zyvon
+# (as the user, see as_owner).
 homes | while IFS=: read -r u h; do
     for o in "$h/.config/zyvun" "$h/.config/promptli"; do
         [ -d "$o" ] && [ ! -L "$o" ] || continue
-        mkdir -p "$h/.config/zyvon" && cp -an "$o/." "$h/.config/zyvon/" 2>/dev/null \
-            && chown -R "$(stat -c %u:%g "$h")" "$h/.config/zyvon" && rm -rf "$o" \
-            && say "$o merged into $h/.config/zyvon"
+        as_owner "$h" sh -c 'mkdir -p "$1/.config/zyvon" && cp -an "$2/." "$1/.config/zyvon/" 2>/dev/null && rm -rf "$2"' \
+            sh "$h" "$o" && say "$o merged into $h/.config/zyvon"
     done
 done
 
@@ -1176,17 +1190,18 @@ if [ "$ED" != 4 ] && [ ! -e "$M/shell-bash-1" ] && [ -x /bin/bash ]; then
             *) continue ;;
         esac
         [ -d "$h" ] || continue
-        own=$(stat -c %u:%g "$h")
-        if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
-            if [ -f "$h/.bashrc" ]; then
-                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+        # (as the user, see as_owner)
+        if ! as_owner "$h" grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+            if as_owner "$h" test -f "$h/.bashrc"; then
+                printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' \
+                    | as_owner "$h" tee -a "$h/.bashrc" >/dev/null
             else
-                cp /etc/skel/.bashrc "$h/.bashrc"
+                as_owner "$h" cp /etc/skel/.bashrc "$h/.bashrc"
             fi
-            chown "$own" "$h/.bashrc"
         fi
-        if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
-            cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+        if ! as_owner "$h" test -f "$h/.profile" && ! as_owner "$h" test -f "$h/.bash_profile" \
+           && [ -f /etc/skel/.profile ]; then
+            as_owner "$h" cp /etc/skel/.profile "$h/.profile"
         fi
     done
     sed -i -E 's|^SHELL=(/usr)?/bin/(dash|sh)$|SHELL=/bin/bash|' /etc/default/useradd 2>/dev/null
@@ -1200,14 +1215,13 @@ fi
 if [ ! -e "$M/logo-1" ] && [ -f /etc/fastfetch/config.jsonc ]; then
     homes | while IFS=: read -r u h; do
         [ -d "$h" ] || continue
-        own=$(stat -c %u:%g "$h")
-        c="$h/.config/fastfetch/config.jsonc"
-        if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
-            cp -f "$c" "$c.old"
-        fi
-        mkdir -p "$h/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
-        chown -R "$own" "$h/.config/fastfetch"
-        rm -f "$h/.config/zyvon/logo-off"
+        # (as the user, see as_owner)
+        as_owner "$h" sh -c 'c="$1/.config/fastfetch/config.jsonc"
+            if [ -f "$c" ] && ! grep -q /usr/share/zyvon/logo.txt "$c"; then
+                cp -f "$c" "$c.old"
+            fi
+            mkdir -p "$1/.config/fastfetch" && cp -f /etc/fastfetch/config.jsonc "$c"
+            rm -f "$1/.config/zyvon/logo-off"' sh "$h"
     done
     : > "$M/logo-1"
     say "new zyvon logo on for every user"
