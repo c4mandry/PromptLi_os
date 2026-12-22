@@ -135,11 +135,11 @@ pub fn run_install(
         ));
     }
 
+    // Checked again right before the wipe: the disk must exist and must
+    // not be in use (the live medium, mounted, swap, …).
+    let disk = crate::disk::target_disk(&opts.disk)?;
+
     progress("Partitioning disk");
-    let disk = crate::disk::discover_disks(1024 * 1024 * 1024)?
-        .into_iter()
-        .find(|d| d.name == opts.disk)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "target disk disappeared"))?;
     let parts: PartitionResult = partition_disk(&disk, opts.layout, &opts.hostname, opts.swap)?;
 
     progress("Mounting root");
@@ -580,8 +580,6 @@ fn create_user(
 }
 
 fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
-    // Determine the parent disk device of the root partition.
-    let disk_dev = physical_disk(&parts.root);
 
     // grub-install needs the host's devices inside the target chroot
     // (the static /dev of the fresh root has no /dev/vda etc.).
@@ -626,7 +624,7 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
         PartitionScheme::Bios => {
             let script = format!(
                 "grub-install --target=i386-pc --recheck {disk} && update-grub",
-                disk = disk_dev
+                disk = parts.disk
             );
             run("chroot", &[root.to_str().unwrap_or(""), "/bin/sh", "-c", &script])
         }
@@ -653,7 +651,7 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
             Err(e) => {
                 install_log(&format!("warning: zyvon-boot-tune efi failed: {e}"));
                 if let Some(esp) = &parts.esp {
-                    let disk = physical_disk(esp);
+                    let disk = parts.disk.as_str();
                     let part: String = esp
                         .chars()
                         .rev()
@@ -664,7 +662,7 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
                         .collect();
                     let _ = run(
                         "efibootmgr",
-                        &["-q", "-c", "-d", &disk, "-p", &part, "-L", "zyvon OS", "-l",
+                        &["-q", "-c", "-d", disk, "-p", &part, "-L", "zyvon OS", "-l",
                           "\\EFI\\zyvon\\shimx64.efi"],
                     );
                 }
@@ -685,21 +683,6 @@ fn install_log(msg: &str) {
         .append(true)
         .open("/tmp/zyvon-install.log")
         .and_then(|mut f| writeln!(f, "{}", msg.trim_end()));
-}
-
-/// Strip a trailing partition suffix to get the physical disk, e.g.
-/// /dev/sda1 -> /dev/sda, /dev/nvme0n1p2 -> /dev/nvme0n1.
-fn physical_disk(part: &str) -> String {
-    // nvme/virtio/mmcblk use `pN` partition suffix.
-    if let Some(idx) = part.rfind('p') {
-        let suffix = &part[idx + 1..];
-        if suffix.chars().all(|c| c.is_ascii_digit()) {
-            return part[..idx].to_string();
-        }
-    }
-    // Everything else: strip trailing digits.
-    let trimmed = part.trim_end_matches(|c: char| c.is_ascii_digit());
-    trimmed.to_string()
 }
 
 fn install_updater_files(root: &Path) -> io::Result<()> {

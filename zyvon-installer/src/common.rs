@@ -144,9 +144,47 @@ pub struct Disk {
     pub size_bytes: u64,
     pub model: String,
     pub removable: bool,
+    /// How it is attached: "usb", "nvme", "sata", … (empty in most VMs).
+    pub tran: String,
+    /// What is on it now, e.g. `2 partitions: vfat "EFI", ext4`.
+    pub contents: String,
+    /// Why it cannot be installed to (in use, read-only, too small).
+    pub unusable: Option<String>,
 }
 
 impl Disk {
+    pub fn usable(&self) -> bool {
+        self.unusable.is_none()
+    }
+
+    /// "Samsung SSD 980, NVMe" — model and connection, for the disk list.
+    pub fn kind(&self) -> String {
+        let bus = match self.tran.as_str() {
+            "" if self.name.starts_with("vd") => "virtio".to_string(),
+            "" if self.name.starts_with("mmcblk") => "SD/eMMC".to_string(),
+            "nvme" => "NVMe".to_string(),
+            t => t.to_ascii_uppercase(),
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if !self.model.is_empty() {
+            parts.push(self.model.clone());
+        }
+        if !bus.is_empty() {
+            parts.push(bus);
+        }
+        if self.removable && self.tran != "usb" {
+            parts.push("removable".to_string());
+        }
+        parts.join(", ")
+    }
+
+    /// "nvme0n1, 476.9 GB, Samsung SSD 980, NVMe — 2 partitions: vfat, ext4"
+    pub fn describe(&self) -> String {
+        let kind = self.kind();
+        let kind = if kind.is_empty() { String::new() } else { format!(", {kind}") };
+        format!("{}, {}{kind} — {}", self.name, self.size_human(), self.contents)
+    }
+
     pub fn size_human(&self) -> String {
         let mut v = self.size_bytes as f64;
         let units = ["B", "KB", "MB", "GB", "TB"];

@@ -246,15 +246,18 @@ fn run_installer(args: &[String]) -> i32 {
 
     // ── Interactive: guided TUI ──
     if disk_flag.is_none() {
-        let disks = match disk::discover_disks(1024 * 1024 * 1024) {
+        let disks = match disk::discover_disks() {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("Failed to discover disks: {e}");
                 return 1;
             }
         };
-        if disks.is_empty() {
-            eprintln!("No suitable disks found (need ≥1 GB, non-loop).");
+        if !disks.iter().any(|d| d.usable()) {
+            eprintln!("No disk to install to.");
+            for d in &disks {
+                eprintln!("  {}: {}", d.describe(), d.unusable.as_deref().unwrap_or(""));
+            }
             return 1;
         }
         return match ui::run(disks) {

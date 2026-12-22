@@ -163,7 +163,8 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
     let mut screen = Screen::Menu;
     let mut menu_state = ListState::default();
     menu_state.select(Some(0));
-    let mut disk_sel = 0usize;
+    // The cursor starts on the first disk that can be installed to.
+    let mut disk_sel = disks.iter().position(|d| d.usable()).unwrap_or(0);
     let mut picker_sel = 0usize;
     let mut driver_sel = 0usize;
     let mut input = Input::None;
@@ -270,6 +271,10 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     if item.action == MenuAction::Install {
                         if cfg.disk.is_empty() {
                             screen = Screen::Disk; // no disk chosen yet — go pick one
+                        } else if needs_review(&disks, &cfg.disk) {
+                            // Data on the disk, or more than one disk to pick
+                            // from: show what gets erased first.
+                            screen = Screen::Review;
                         } else {
                             start_install(terminal, &mut cfg, &mut progress_lines);
                             screen = Screen::Done;
@@ -292,8 +297,11 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     }
                 }
                 KeyCode::Enter => {
-                    if let Some(d) = disks.get(disk_sel) {
+                    // A disk in use (the live medium, mounted, …) cannot be
+                    // chosen; the screen says why.
+                    if let Some(d) = disks.get(disk_sel).filter(|d| d.usable()) {
                         cfg.disk = d.name.clone();
+                        cfg.disk_info = d.describe();
                         screen = Screen::Menu;
                     }
                 }
@@ -415,8 +423,12 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
                     screen = Screen::Menu;
                 }
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    start_install(terminal, &mut cfg, &mut progress_lines);
-                    screen = Screen::Done;
+                    if cfg.disk.is_empty() {
+                        screen = Screen::Disk; // nothing chosen yet
+                    } else {
+                        start_install(terminal, &mut cfg, &mut progress_lines);
+                        screen = Screen::Done;
+                    }
                 }
                 _ => {}
             },
@@ -426,6 +438,16 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>>
             },
         }
     }
+}
+
+/// "Install now" starts at once only on a machine with one usable disk
+/// that holds nothing; otherwise the review screen shows the disk first.
+fn needs_review(disks: &[Disk], chosen: &str) -> bool {
+    let usable = disks.iter().filter(|d| d.usable()).count();
+    let blank = disks
+        .iter()
+        .any(|d| d.name == chosen && d.contents == "no partitions");
+    usable != 1 || !blank
 }
 
 fn current_value(screen: Screen, cfg: &Config) -> String {
@@ -726,33 +748,52 @@ fn draw_disk_select(f: &mut ratatui::Frame, area: Rect, disks: &[Disk], cfg: &Co
         .iter()
         .map(|d| {
             let chosen = if d.name == cfg.disk { "  ●" } else { "" };
-            let mut label = format!("  {:<10} {:>8}  {}{}", d.name, d.size_human(), d.model, chosen);
-            if d.removable {
-                label.push_str("  (removable)");
+            let label = format!("  {:<10} {:>9}  {}{}", d.name, d.size_human(), d.kind(), chosen);
+            match &d.unusable {
+                None => ListItem::new(Line::from(Span::raw(label))),
+                Some(why) => ListItem::new(Line::from(vec![
+                    Span::styled(label, Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!("  [{why}]"), Style::default().fg(Color::DarkGray)),
+                ])),
             }
-            ListItem::new(Line::from(Span::raw(label)))
         })
         .collect();
 
-    let warning = if disks.is_empty() {
-        "No usable disks found (need ≥1 GB, non-loop)."
-    } else {
-        "WARNING: the chosen disk is completely erased."
+    // The highlighted disk: what is on it, and whether it can be chosen.
+    let sel = sel.min(disks.len().saturating_sub(1));
+    let (detail, warning) = match disks.get(sel) {
+        None => (String::new(), "No disks found.".to_string()),
+        Some(d) => match &d.unusable {
+            Some(why) => (
+                format!(" {}: {}", d.name, d.contents),
+                format!(" Cannot install to {}: {why}.", d.name),
+            ),
+            None => (
+                format!(" {}: {}", d.name, d.contents),
+                format!(" WARNING: everything on {} is erased.", d.name),
+            ),
+        },
     };
 
     let list = List::new(items)
         .block(list_block(" Select target disk "))
         .highlight_style(Style::default().bg(ACCENT).fg(Color::Black))
-        .highlight_symbol("▸ ");
+        .highlight_symbol("▶ ");
     let mut state = ListState::default();
-    state.select(Some(sel.min(disks.len().saturating_sub(1))));
+    state.select(Some(sel));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(2)])
         .split(area);
     f.render_stateful_widget(list, chunks[0], &mut state);
-    f.render_widget(Paragraph::new(Span::styled(warning, Style::default().fg(DANGER))), chunks[1]);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::raw(detail)),
+            Line::from(Span::styled(warning, Style::default().fg(DANGER))),
+        ]),
+        chunks[1],
+    );
 }
 
 fn draw_layout(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
@@ -863,8 +904,9 @@ fn draw_review(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
         })
         .collect();
     text.push(Line::from(""));
+    let target = if cfg.disk.is_empty() { "THE TARGET DISK".to_string() } else { cfg.disk.clone() };
     text.push(Line::from(Span::styled(
-        " ⚠ ALL DATA ON THE TARGET DISK WILL BE DESTROYED.",
+        format!(" ! ALL DATA ON {target} WILL BE DESTROYED."),
         Style::default().fg(DANGER).add_modifier(Modifier::BOLD),
     )));
     text.push(Line::from(""));
@@ -953,4 +995,34 @@ fn edit_text(buf: &mut String, key: crossterm::event::KeyEvent) -> Edit {
 /// Non-interactive step printer (used by the `--disk` unattended path).
 pub fn print_step(s: &str) {
     eprintln!("\x1b[1;38;2;217;72;0m  ▸ {}\x1b[0m", s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(name: &str, contents: &str, unusable: Option<&str>) -> Disk {
+        Disk {
+            name: name.to_string(),
+            size_bytes: 64 << 30,
+            model: String::new(),
+            removable: false,
+            tran: String::new(),
+            contents: contents.to_string(),
+            unusable: unusable.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn install_now_shows_the_disk_unless_it_is_the_only_blank_one() {
+        let stick = disk("sda", "2 partitions: iso9660, vfat", Some("in use: live medium"));
+        let blank = disk("vda", "no partitions", None);
+        let windows = disk("nvme0n1", "4 partitions: vfat, ntfs, …", None);
+        // A VM with one empty disk (and the stick): straight to the install.
+        assert!(!needs_review(&[stick.clone(), blank.clone()], "vda"));
+        // Data on the disk: review first.
+        assert!(needs_review(&[stick.clone(), windows.clone()], "nvme0n1"));
+        // Two disks to choose from: review first, even for the blank one.
+        assert!(needs_review(&[blank, windows, stick], "vda"));
+    }
 }
