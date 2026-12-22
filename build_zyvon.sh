@@ -20,6 +20,13 @@ if [ -z "${VERSION:-}" ]; then
     echo "error: set VERSION=<edition>.<minor>.<patch> or build from an edition branch (1.x, 2.x, 3.x, 4.x)" >&2
     exit 2
 fi
+# The major number is the edition and only 1-4 exist; the version also names
+# the build dir that is wiped below. Anything else (5.0.0, 1.42, a stray
+# space or slash) would build a mislabelled image or touch the wrong path.
+if ! [[ "$VERSION" =~ ^[1-4]\.[0-9]+\.[0-9]+([-+~][0-9A-Za-z.]+)?$ ]]; then
+    echo "error: VERSION=$VERSION: use <edition>.<minor>.<patch> with edition 1-4 (e.g. 1.42.1)" >&2
+    exit 2
+fi
 EDITION="${VERSION%%.*}"
 case "$EDITION" in
     2) EDITION_NAME="Server" ;;
