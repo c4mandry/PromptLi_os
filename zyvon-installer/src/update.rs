@@ -116,24 +116,30 @@ pub fn run_fix_identity() -> io::Result<i32> {
         }
     }
 
-    // Fallback for older installs: patch the key fields from the version we
-    // detected (profile.d). The edition name is preserved when possible.
-    let variant = std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("VARIANT="))
-                .map(|l| l.trim().to_string())
-        })
-        .unwrap_or_else(|| "VARIANT=\"Fun\"".to_string());
-    let pretty = format!("PRETTY_NAME=\"zyvon OS {current} (Fun)\"");
-    let content = format!(
-        "NAME=\"zyvon OS\"\n{pretty}\nVERSION_ID=\"{current}\"\nVERSION=\"{current} (Fun)\"\nID=zyvon\nID_LIKE=debian\n{variant}\n"
-    );
-    std::fs::write(osrel, content)?;
+    // Fallback for older installs: rebuild the key fields from the version
+    // detected (profile.d). Its major number is the edition.
+    std::fs::write(osrel, fallback_os_release(&current))?;
     println!("✓ /etc/os-release repaired (version {current}).");
     println!("   Now run:  sudo pkx -Syu");
     Ok(0)
+}
+
+/// A minimal zyvon /etc/os-release for `version`. The edition follows the
+/// major version (it was always "Fun", and without VARIANT_ID a Server was
+/// treated as a desktop: zyvon-boot-tune then dropped its serial console).
+fn fallback_os_release(version: &str) -> String {
+    let edition = version.split('.').next().unwrap_or("1");
+    let name = match edition {
+        "2" => "Server",
+        "3" => "Stable",
+        "4" => "Fast",
+        _ => "Fun",
+    };
+    format!(
+        "PRETTY_NAME=\"zyvon OS {version} ({name})\"\nNAME=\"zyvon OS\"\nVERSION_ID=\"{version}\"\n\
+         VERSION=\"{version} ({name})\"\nID=zyvon\nID_LIKE=debian\nVARIANT=\"{name}\"\n\
+         VARIANT_ID=edition-{edition}\n"
+    )
 }
 
 pub fn run_check(state: Option<InstallState>) -> io::Result<i32> {
@@ -1034,6 +1040,17 @@ mod tests {
         assert!(!same_edition("1.34.1", "2.0.4"));
         assert!(!same_edition("3.0.0", "4.0.0"));
         assert!(!same_edition("1.0.0", "10.0.0")); // leading digits differ
+    }
+
+    #[test]
+    fn identity_fallback_keeps_the_edition() {
+        let server = fallback_os_release("2.6.1");
+        assert!(server.contains("VARIANT_ID=edition-2\n"), "{server}");
+        assert!(server.contains("PRETTY_NAME=\"zyvon OS 2.6.1 (Server)\""), "{server}");
+        assert_eq!(crate::common::edition_of_os_release(&server).as_deref(), Some("2"));
+        assert_eq!(crate::common::os_release_value(&server, "VERSION_ID").as_deref(), Some("2.6.1"));
+        assert!(fallback_os_release("4.7.1").contains("(Fast)"));
+        assert!(fallback_os_release("1.42.1").contains("VARIANT=\"Fun\""));
     }
 
     #[test]
