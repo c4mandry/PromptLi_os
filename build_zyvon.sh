@@ -1722,7 +1722,10 @@ end
 # Console login (tty1-tty12): the plain TTY. Only after `zyvon-term on`
 # does the login open the modern terminal (foot full screen); ending that
 # logs out, and if it cannot start the plain console stays.
-if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR; and test -x /usr/local/bin/zyvon-term
+# The on-switches are checked here, so a plain login starts no program.
+if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR
+    and begin; test -e ~/.config/zyvon/term-on; or test -e /etc/zyvon/term-on; end
+    and test -x /usr/local/bin/zyvon-term
     /usr/local/bin/zyvon-term auto; and exit
 end
 
@@ -1774,7 +1777,9 @@ fi
 # does the login open the modern terminal (foot full screen, scrollback,
 # emoji); ending that logs out, and if it cannot start this console simply
 # carries on. `zyvon-term` opens it once from here.
+# The on-switches are checked here, so a plain login starts no program.
 if [ "$TERM" = linux ] && [ -n "${XDG_VTNR:-}" ] && shopt -q login_shell \
+   && { [ -e "$HOME/.config/zyvon/term-on" ] || [ -e /etc/zyvon/term-on ]; } \
    && [ -x /usr/local/bin/zyvon-term ]; then
     /usr/local/bin/zyvon-term auto && exit
 fi
@@ -1796,6 +1801,8 @@ bind 'set mark-symlinked-directories on' 2>/dev/null
 bind 'set bell-style none' 2>/dev/null
 bind '"\e[A": history-search-backward' 2>/dev/null
 bind '"\e[B": history-search-forward' 2>/dev/null
+bind '"\eOA": history-search-backward' 2>/dev/null
+bind '"\eOB": history-search-forward' 2>/dev/null
 
 # Tab completion for commands and their options (lazy: each command's
 # completion loads on its first Tab).
@@ -1809,9 +1816,10 @@ fi
 
 # zoxide: "z part-of-a-dir" jumps there. Its init script is cached (one
 # zoxide run per upgrade, not one per shell).
-if command -v zoxide >/dev/null 2>&1; then
+# (hash + BASH_CMDS: the path without a $(...) subshell.)
+if hash zoxide 2>/dev/null; then
     _zc="${XDG_CACHE_HOME:-$HOME/.cache}/zyvon/zoxide.bash"
-    if [ ! -s "$_zc" ] || [ "$(command -v zoxide)" -nt "$_zc" ]; then
+    if [ ! -s "$_zc" ] || [ "${BASH_CMDS[zoxide]}" -nt "$_zc" ]; then
         mkdir -p "${_zc%/*}" && zoxide init bash > "$_zc" 2>/dev/null
     fi
     [ -s "$_zc" ] && . "$_zc"
@@ -1831,10 +1839,22 @@ alias reload='exec bash'
 
 # Prompt: user@host dir (branch) $ — red ✗ and the code after a failure.
 __zyvon_git() {
-    local d=$PWD h
+    local d=$PWD h g
     while [ -n "$d" ]; do
+        g=
         if [ -f "$d/.git/HEAD" ]; then
-            read -r h < "$d/.git/HEAD"
+            g=$d/.git
+        elif [ -f "$d/.git" ]; then
+            # Worktree or submodule: .git holds "gitdir: <the git dir>".
+            read -r h < "$d/.git"
+            case $h in
+                "gitdir: /"*) g=${h#gitdir: } ;;
+                "gitdir: "*) g=$d/${h#gitdir: } ;;
+            esac
+            [ -f "$g/HEAD" ] || g=
+        fi
+        if [ -n "$g" ]; then
+            read -r h < "$g/HEAD"
             case $h in
                 "ref: refs/heads/"*) __zyvon_branch=" (${h#ref: refs/heads/})" ;;
                 *) __zyvon_branch=" (${h:0:7})" ;;
