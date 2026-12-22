@@ -620,8 +620,80 @@ build_home_of() {
 # -lmenu/-lpanel and ncurses.pc ARE the wide-character libraries (ncursesw);
 # on Debian they are the narrow ones, so Arch-targeted builds fail to link
 # (undefined waddnwstr, …). LIBRARY_PATH/PKG_CONFIG_PATH point here first.
+# Two Arch build tools Debian does not have, which PKGBUILDs call without
+# listing them: arch-meson (meson with Arch's defaults) and gendesk (writes
+# the .desktop file of many -bin packages: netbeans-bin, …). They come last
+# on the build PATH, so real ones win.
 ARCHCOMPAT=/var/lib/zyvon/archcompat
+archcompat_tools() {
+    mkdir -p "$ARCHCOMPAT/bin" 2>/dev/null || return 0
+    cat > "$ARCHCOMPAT/bin/arch-meson" <<'EOS'
+#!/bin/sh
+# zyvon OS: Arch's arch-meson — meson setup with Arch's packaging defaults
+exec meson setup --prefix /usr --libexecdir lib --sbindir bin --buildtype plain \
+    --auto-features enabled --wrap-mode nodownload -D b_pie=true -D python.bytecompile=1 "$@"
+EOS
+    cat > "$ARCHCOMPAT/bin/gendesk" <<'EOS'
+#!/bin/sh
+# zyvon OS: a small gendesk — writes <pkgname>.desktop in the current
+# directory from its options, or from the PKGBUILD (default ../PKGBUILD).
+pb=../PKGBUILD; pkgname=""; pkgdesc=""; name=""; gname=""; comment=""
+exec_=""; icon=""; cats=""; mime=""; path=""; term=false; notify=""; custom=""
+while [ $# -gt 0 ]; do
+    o="$1"; v=""; shift
+    case "$o" in
+        -n|-f|-q|--nodownload|--force|--quiet|-nodownload|-force|-quiet) continue ;;
+        --*=*|-*=*) v="${o#*=}"; o="${o%%=*}" ;;
+        -*) case "$o" in
+                *terminal|*startupnotify) v=true ;;
+                *) v="${1-}"; [ $# -gt 0 ] && shift ;;
+            esac ;;
+        *) pb="$o"; continue ;;
+    esac
+    case "${o#-}" in
+        -pkgname|pkgname) pkgname="$v" ;;
+        -pkgdesc|pkgdesc) pkgdesc="$v" ;;
+        -name|name) name="$v" ;;
+        -genericname|genericname) gname="$v" ;;
+        -comment|comment) comment="$v" ;;
+        -exec|exec) exec_="$v" ;;
+        -icon|icon) icon="$v" ;;
+        -categories|categories) cats="$v" ;;
+        -mimetypes|mimetypes|-mimetype|mimetype) mime="$v" ;;
+        -path|path) path="$v" ;;
+        -terminal|terminal) term="$v" ;;
+        -startupnotify|startupnotify) notify="$v" ;;
+        -custom|custom) custom="$v" ;;
+    esac
+done
+if [ -z "$pkgname" ] && [ -f "$pb" ]; then
+    # (a PKGBUILD is bash; pkgname may be an array)
+    pkgname=$(bash -c '. "$1" >/dev/null 2>&1; printf %s "${pkgname[0]}"' gendesk "$pb" 2>/dev/null)
+    [ -n "$pkgdesc" ] || pkgdesc=$(bash -c '. "$1" >/dev/null 2>&1; printf %s "$pkgdesc"' gendesk "$pb" 2>/dev/null)
+fi
+[ -n "$pkgname" ] || { echo "gendesk: no pkgname" >&2; exit 1; }
+[ -n "$name" ] || name=$(printf '%s' "$pkgname" | sed 's/-bin$//; s/^./\U&/')
+{
+    echo "[Desktop Entry]"
+    echo "Version=1.0"
+    echo "Type=Application"
+    echo "Name=$name"
+    [ -n "$gname" ] && echo "GenericName=$gname"
+    echo "Comment=${comment:-$pkgdesc}"
+    echo "Exec=${exec_:-${pkgname%-bin}}"
+    echo "Icon=${icon:-${pkgname%-bin}}"
+    echo "Terminal=$term"
+    [ -n "$notify" ] && echo "StartupNotify=$notify"
+    [ -n "$path" ] && echo "Path=$path"
+    echo "Categories=${cats:-Application;}"
+    [ -n "$mime" ] && echo "MimeType=$mime"
+    if [ -n "$custom" ]; then printf '%s\n' "$custom"; fi
+} > "$pkgname.desktop"
+EOS
+    chmod 755 "$ARCHCOMPAT/bin/arch-meson" "$ARCHCOMPAT/bin/gendesk"
+}
 archcompat_refresh() {
+    archcompat_tools
     mkdir -p "$ARCHCOMPAT/lib" "$ARCHCOMPAT/pkgconfig" 2>/dev/null || return 0
     _ml=/usr/lib/x86_64-linux-gnu
     for _l in ncurses form menu panel ncurses++; do
@@ -643,7 +715,7 @@ run_builder() {
     runuser -u "$BUILD_USER" -- env -i \
         HOME="$BUILD_HOME" USER="$BUILD_USER" LOGNAME="$BUILD_USER" \
         TERM="${TERM:-dumb}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-        PATH="$BUILD_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+        PATH="$BUILD_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$ARCHCOMPAT/bin" \
         MAKEFLAGS="-j$(nproc 2>/dev/null || echo 2)" \
         GOTOOLCHAIN=auto GOFLAGS="-buildvcs=false" DEB_PYTHON_INSTALL_LAYOUT=deb \
         LIBRARY_PATH="$ARCHCOMPAT/lib" PKG_CONFIG_PATH="$ARCHCOMPAT/pkgconfig" \
@@ -694,6 +766,7 @@ work_init() {
     : > "$WORK/apt"; : > "$WORK/flags"
 }
 work_cleanup() {
+    appimage_binfmt_on
     [ -n "$WORK" ] && [ -d "$WORK" ] && [ -z "${PACMAN_KEEP_BUILD:-}" ] && rm -rf --one-file-system "$WORK"
     WORK=""
 }
@@ -969,9 +1042,33 @@ import_pgp_keys() {
     done
 }
 
+# AppImageLauncher registers itself in binfmt_misc for every AppImage
+# (magic "AI\1" / "AI\2" at offset 8). A PKGBUILD that runs
+# "./x.AppImage --appimage-extract" then starts the launcher instead of
+# the AppImage's own runtime and the extraction fails ("This doesn't look
+# like a squashfs image": cura-bin, pcloud-drive). Builds run with such
+# handlers switched off; they are switched on again afterwards, and on exit.
+APPIMAGE_BINFMT=""
+appimage_binfmt_off() {
+    local _f
+    [ "$(id -u)" -eq 0 ] || return 0
+    for _f in /proc/sys/fs/binfmt_misc/*; do
+        case "${_f##*/}" in register|status) continue ;; esac
+        grep -qx enabled "$_f" 2>/dev/null || continue
+        grep -qx 'offset 8' "$_f" || continue
+        grep -qE '^magic 41490[12]' "$_f" || continue
+        if echo 0 > "$_f" 2>/dev/null; then APPIMAGE_BINFMT="$APPIMAGE_BINFMT $_f"; fi
+    done
+}
+appimage_binfmt_on() {
+    local _f
+    for _f in $APPIMAGE_BINFMT; do echo 1 > "$_f" 2>/dev/null; done
+    APPIMAGE_BINFMT=""
+}
+
 # build_base <pkgbase>: makepkg, then install the wanted packages from it.
 build_base() {
-    local _base _dir _mk _wanted _ok _art _an _why _deb
+    local _base _dir _mk _wanted _ok _art _an _why _deb _opt _pi _pass
     _base="$1"
     _dir="$WORK/build/$_base"
     [ -d "$_dir" ] || { aur_clone "$_base" "$_dir" && srcinfo_ensure "$_dir"; } || return 1
@@ -981,23 +1078,47 @@ build_base() {
     archcompat_refresh
     log ":: building $_base (makepkg as $BUILD_USER)"
     _mk="$REAL_MAKEPKG --nodeps --nocheck --noconfirm --noprogressbar --force --cleanbuild"
+    appimage_binfmt_off
     if ! run_builder "$_dir" "$_mk"; then
         warn "makepkg failed for $_base — retrying without PGP verification"
         if ! run_builder "$_dir" "$_mk --skippgpcheck"; then
+            appimage_binfmt_on
             warn "build failed for $_base"
             return 1
         fi
     fi
+    appimage_binfmt_on
 
     _wanted=$(awk -v b="$_base" '$1 == b { print $2 }' "$WORK/wanted" | sort -u)
-    _ok=0
+    # Optional parts built with it: the JetBrains IDEs put their Java
+    # runtime in a split package (goland-jre) that goland only lists in
+    # optdepends — without it the IDE says "Cannot find a runtime".
+    _opt=""
     for _art in "$_dir"/*.pkg.tar*; do
         [ -f "$_art" ] || continue
         case "$_art" in *.sig) continue ;; esac
-        _an=$(bsdtar -xOf "$_art" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p' | head -1)
-        printf '%s\n' "$_wanted" | grep -qx "$_an" || continue
-        _why=$(awk -v n="$_an" '$2 == n { print $3; exit }' "$WORK/wanted")
-        install_arch_archive "$_art" "$_why" && _ok=1
+        _pi=$(bsdtar -xOf "$_art" .PKGINFO 2>/dev/null)
+        printf '%s\n' "$_wanted" | grep -qx "$(printf '%s\n' "$_pi" | sed -n 's/^pkgname = //p' | head -1)" || continue
+        _opt="$_opt $(printf '%s\n' "$_pi" | sed -n 's/^optdepend = \([^:<>= ]*\).*/\1/p' | tr '\n' ' ')"
+    done
+    _ok=0
+    for _pass in wanted optional; do
+        for _art in "$_dir"/*.pkg.tar*; do
+            [ -f "$_art" ] || continue
+            case "$_art" in *.sig) continue ;; esac
+            _an=$(bsdtar -xOf "$_art" .PKGINFO 2>/dev/null | sed -n 's/^pkgname = //p' | head -1)
+            if [ "$_pass" = wanted ]; then
+                printf '%s\n' "$_wanted" | grep -qx "$_an" || continue
+                _why=$(awk -v n="$_an" '$2 == n { print $3; exit }' "$WORK/wanted")
+                install_arch_archive "$_art" "$_why" && _ok=1
+            else
+                [ "$_ok" -eq 1 ] || break
+                printf '%s\n' "$_wanted" | grep -qx "$_an" && continue
+                printf '%s\n' $_opt | grep -qx "$_an" || continue
+                log ":: also installing $_an (built with it; listed as optional)"
+                install_arch_archive "$_art" dep || warn "optional part $_an could not be installed"
+            fi
+        done
     done
     for _deb in "$_dir"/*.deb; do
         [ -f "$_deb" ] || continue
@@ -1095,7 +1216,13 @@ shlib_depends() {
         # shellcheck disable=SC2086
         if (cd "$_t" && xargs -r -d '\n' dpkg-shlibdeps -O --ignore-missing-info --warnings=0 $_libdirs -e < elfs) \
                 > "$_t/out" 2> "$_t/err"; then
-            sed -n 's/^shlibs:Depends=//p' "$_t/out" | tr ',' '\n' | sed 's/^ *//' | join_list
+            # A library's symbols file can carry a version its own
+            # package substitutes at build time: libkrb5support0 says
+            # "(= ${binary:Version})". Here there is nothing to substitute
+            # it with, and dpkg-deb refuses the literal, so the constraint
+            # goes (the package still depends on the library).
+            sed -n 's/^shlibs:Depends=//p' "$_t/out" | tr ',' '\n' \
+                | sed -e 's/^ *//' -e 's/ *([^)]*\$[{][^)]*)//g' | join_list
             break
         fi
         # dpkg-shlibdeps: error: cannot find library libssl.so.4 needed by
