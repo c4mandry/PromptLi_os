@@ -230,7 +230,32 @@ fn apt(argv: &[&str]) -> i32 {
 }
 
 fn apt_update() -> i32 {
-    apt(&["update"])
+    let rc = apt(&["update"]);
+    if rc == 0 {
+        let _ = std::fs::create_dir_all("/var/lib/zyvon");
+        let _ = std::fs::write(LISTS_STAMP, b"");
+    }
+    rc
+}
+
+/// Touched after every successful apt update. The lists' own file times
+/// are the servers' Last-Modified dates: old for a quiet repository, and
+/// one repository dates its index in the year 2446, which made every
+/// install refresh the lists first (pkx counted a future time as stale).
+const LISTS_STAMP: &str = "/var/lib/zyvon/apt-lists-refreshed";
+
+/// Are the package lists older than a week? pkx's own stamp decides; a
+/// system without one goes by the newest index file, where a time in the
+/// future counts as now.
+fn lists_stale(
+    now: std::time::SystemTime,
+    stamp: Option<std::time::SystemTime>,
+    newest: Option<std::time::SystemTime>,
+) -> bool {
+    stamp
+        .or(newest)
+        .map(|t| now.duration_since(t).unwrap_or_default().as_secs() > 7 * 24 * 60 * 60)
+        .unwrap_or(true)
 }
 
 /// Install the tools a backend needs. Returns false when apt could not
@@ -532,6 +557,7 @@ fn preflight() {
         let _ = run(&["dpkg", "--configure", "-a"], false);
         let _ = apt(&["install", "-f"]);
     }
+    let now = std::time::SystemTime::now();
     let mut newest: Option<std::time::SystemTime> = None;
     let mut has_lists = false;
     if let Ok(rd) = std::fs::read_dir("/var/lib/apt/lists") {
@@ -549,13 +575,10 @@ fn preflight() {
             }
         }
     }
+    let stamp = std::fs::metadata(LISTS_STAMP).and_then(|m| m.modified()).ok();
     // Stale lists make a package look absent from Debian, which used to
     // send installs down the AUR path for no reason. Refresh after a week.
-    let stale = newest
-        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-        .map(|age| age.as_secs() > 7 * 24 * 60 * 60)
-        .unwrap_or(true);
-    if !has_lists || stale {
+    if !has_lists || lists_stale(now, stamp, newest) {
         println!("[prep] apt lists are missing or stale — refreshing…");
         let _ = apt_update();
     }
@@ -604,6 +627,25 @@ fn pkg_in_apt(pkg: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Does an installed package provide `pkg`? apt installs a name that only
+/// exists as another package's Provides (fortune → fortune-mod); pkx then
+/// found no package "fortune", called the install failed and went on to
+/// a doomed AUR build.
+fn pkg_provided(pkg: &str) -> bool {
+    let (st, out) = capture(&["dpkg-query", "-W", "-f=${db:Status-Abbrev}${Provides}\n"]);
+    st == 0
+        && out
+            .lines()
+            .any(|l| l.starts_with("ii") && provides_name(l.get(3..).unwrap_or(""), pkg))
+}
+
+/// Is `name` in a Provides field ("fortune, foo (= 1.0)")?
+fn provides_name(provides: &str, name: &str) -> bool {
+    provides
+        .split(',')
+        .any(|p| p.split_whitespace().next() == Some(name))
 }
 
 fn pkg_installed(pkg: &str) -> bool {
@@ -970,7 +1012,8 @@ const SUCCESSORS: &[(&str, &str, &str)] = &[
     ("kde", "kde-standard", "The KDE Plasma desktop with its standard apps is kde-standard"),
     ("budgie", "budgie-desktop", "The Budgie desktop is budgie-desktop"),
     ("poetry", "python3-poetry", "Debian's Poetry is python3-poetry"),
-    ("fortune", "fortune-mod", "Debian's fortune is the fortune-mod package"),
+    ("openshot", "openshot-qt", "Debian's OpenShot is openshot-qt"),
+    ("steam", "steam-installer", "Debian's Steam is steam-installer (from contrib; it adds 32-bit libraries)"),
     ("mgba", "mgba-qt", "Debian's mGBA is mgba-qt (or mgba-sdl)"),
     // Not in Debian 13: the AUR package under its AUR name.
     ("telegram", "telegram-desktop-bin", "Debian 13 has no Telegram; telegram-desktop-bin is the official build"),
@@ -1316,13 +1359,19 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             }
         }
 
+        if let Some(arch) = foreign_arch_for(pkg) {
+            if !ok && !ensure_foreign_arch(arch) {
+                eprintln!("pkx: could not add the {arch} architecture that {pkg} needs");
+            }
+        }
+
         // 1. apt (Debian repositories).
         if !ok && pkg_in_apt(pkg) {
             println!("[apt] installing {pkg}…");
             let mut argv: Vec<&str> = vec!["install"];
             argv.extend(&apt_flags);
             argv.push(pkg);
-            if apt(&argv) == 0 && pkg_installed(pkg) {
+            if apt(&argv) == 0 && (pkg_installed(pkg) || pkg_provided(pkg)) {
                 ok = true;
             } else {
                 eprintln!("pkx: apt could not install {pkg} — trying other sources");
@@ -1466,6 +1515,18 @@ fn cmd_upgrade(args: &[String]) {
     rebuild_aur();
 }
 
+/// apt-get upgrade with --with-new-pkgs: a Debian kernel security update
+/// is a new package (linux-image-<new ABI>), which plain "upgrade" keeps
+/// back for ever. (It still never removes a package.)
+const UPDATE_UPGRADE: [&str; 2] = ["upgrade", "--with-new-pkgs"];
+
+/// The environment for `zyvon-update --apply` after pkx's own apt update
+/// and upgrade: when both succeeded, zyvon-update skips its second apt pass
+/// (versions that do not know ZYVON_APT_DONE ignore it).
+fn release_layer_env(apt_ok: bool) -> Option<(&'static str, &'static str)> {
+    apt_ok.then_some(("ZYVON_APT_DONE", "1"))
+}
+
 /// `pkx -Syu [pkg...]` — refresh lists, upgrade everything, apply the OS
 /// release layer, refresh AUR builds, then install any extra packages.
 fn cmd_update(args: &[String]) {
@@ -1476,7 +1537,7 @@ fn cmd_update(args: &[String]) {
         rc = 1;
     }
     let p = parse_opts(args);
-    let mut argv: Vec<&str> = vec!["upgrade"];
+    let mut argv: Vec<&str> = UPDATE_UPGRADE.to_vec();
     argv.extend(p.apt.iter().map(String::as_str));
     if apt(&argv) != 0 {
         eprintln!("pkx: apt upgrade failed");
@@ -1485,8 +1546,14 @@ fn cmd_update(args: &[String]) {
     let _ = apt(&["install", "-f"]);
     if find_in_path("zyvon-update") {
         println!("[zyvon] applying the OS release layer…");
-        if run(&["zyvon-update", "--apply"], true) != 0 {
+        let mut cmd = Command::new("zyvon-update");
+        cmd.arg("--apply");
+        if let Some((k, v)) = release_layer_env(rc == 0) {
+            cmd.env(k, v);
+        }
+        if !cmd.status().map(|st| st.success()).unwrap_or(false) {
             eprintln!("pkx: OS release layer failed (packages are still updated)");
+            rc = 1;
         }
     }
     if !p.names.is_empty() {
@@ -2035,6 +2102,26 @@ fn debget_install(pkg: &str) -> bool {
     ok
 }
 
+/// Packages that need a second dpkg architecture: Debian's Steam depends
+/// on steam-libs-i386 (32-bit games), which apt cannot even consider until
+/// dpkg knows i386 ("pkx -i steam" failed as "not in Debian or the AUR").
+fn foreign_arch_for(pkg: &str) -> Option<&'static str> {
+    match pkg {
+        "steam-installer" | "steam-libs-i386" => Some("i386"),
+        _ => None,
+    }
+}
+
+/// Add a dpkg architecture (once) and refresh the lists for it.
+fn ensure_foreign_arch(arch: &str) -> bool {
+    let (_, out) = capture(&["dpkg", "--print-foreign-architectures"]);
+    if out.lines().any(|l| l.trim() == arch) {
+        return true;
+    }
+    println!("[prep] adding the {arch} architecture (32-bit libraries)…");
+    run(&["dpkg", "--add-architecture", arch], true) == 0 && apt_update() == 0
+}
+
 /// deb-get asks before it installs an app with a licence to accept
 /// (Chrome, …). With nobody at a terminal that question reads end-of-file,
 /// counts as "no", and the install failed; deb-get skips it under
@@ -2290,6 +2377,13 @@ mod tests {
         assert!(gone("python2").is_some());
         assert!(gone("python3").is_none());
         assert!(gone("skype").is_some_and(|w| w.contains("Teams")));
+        assert_eq!(successor("steam").map(|s| s.0), Some("steam-installer"));
+        assert_eq!(foreign_arch_for("steam-installer"), Some("i386"));
+        assert_eq!(foreign_arch_for("firefox-esr"), None);
+        assert!(provides_name("fortune", "fortune"));
+        assert!(provides_name("cookie, fortune (= 1:1.99)", "fortune"));
+        assert!(!provides_name("fortune-mod, fortunes", "fortune"));
+        assert!(!provides_name("", "fortune"));
         // Vendor apps under their deb-get names.
         assert_eq!(successor("vscodium").map(|s| s.0), Some("codium"));
         assert_eq!(successor("vivaldi").map(|s| s.0), Some("vivaldi-stable"));
@@ -2301,6 +2395,25 @@ mod tests {
             assert!(gone(new).is_none(), "{new} is gone");
             assert!(!SUCCESSORS[..i].iter().any(|(o, _, _)| o == old), "{old} twice");
         }
+    }
+
+    #[test]
+    fn package_lists_age() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 * 86400);
+        let days = |d: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(d * 86400));
+        assert!(!lists_stale(now, days(99), days(10)), "the stamp decides");
+        assert!(lists_stale(now, days(80), days(99)), "an old stamp is stale");
+        assert!(!lists_stale(now, None, days(98)));
+        assert!(lists_stale(now, None, days(50)));
+        assert!(!lists_stale(now, None, days(200_000)), "a future index time is not stale");
+        assert!(lists_stale(now, None, None));
+    }
+
+    #[test]
+    fn update_installs_new_kernels_and_tells_zyvon_update() {
+        assert_eq!(UPDATE_UPGRADE, ["upgrade", "--with-new-pkgs"]);
+        assert_eq!(release_layer_env(true), Some(("ZYVON_APT_DONE", "1")));
+        assert_eq!(release_layer_env(false), None);
     }
 
     #[test]

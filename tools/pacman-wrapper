@@ -1972,12 +1972,20 @@ full_update() {
     local _f _up _extra
     _f=0
     apt_update || _f=1
-    apt_do upgrade || _f=1
+    # --with-new-pkgs: a kernel security update is a new linux-image-<abi>
+    # package, which plain "upgrade" keeps back for ever.
+    apt_do upgrade --with-new-pkgs || _f=1
     apt_do install -f || true
     dpkg --configure -a >/dev/null 2>&1 || true
     if command -v zyvon-update >/dev/null 2>&1; then
         log ":: applying the zyvon OS release layer"
-        zyvon-update --apply || warn "zyvon OS release layer failed (packages are still updated)"
+        # Our apt update + upgrade just succeeded: zyvon-update need not
+        # repeat them (versions that do not know the variable ignore it).
+        if [ "$_f" -eq 0 ]; then
+            ZYVON_APT_DONE=1 zyvon-update --apply || { warn "zyvon OS release layer failed (packages are still updated)"; _f=1; }
+        else
+            zyvon-update --apply || { warn "zyvon OS release layer failed (packages are still updated)"; _f=1; }
+        fi
     fi
     if [ -n "$(aur_installed_list)" ]; then
         ensure_tools
