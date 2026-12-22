@@ -141,9 +141,9 @@ struct EditState {
     refused: bool,
 }
 
-pub fn run(disks: Vec<Disk>) -> io::Result<Option<Config>> {
+pub fn run(disks: Vec<Disk>, cfg: Config) -> io::Result<Option<Config>> {
     let mut terminal = init_terminal()?;
-    let result = run_loop(&mut terminal, disks);
+    let result = run_loop(&mut terminal, disks, cfg);
     cleanup_terminal(&mut terminal)?;
     result
 }
@@ -169,8 +169,7 @@ fn cleanup_terminal(_t: &mut Term) -> io::Result<()> {
     Ok(())
 }
 
-fn run_loop(terminal: &mut Term, disks: Vec<Disk>) -> io::Result<Option<Config>> {
-    let mut cfg = Config::default();
+fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Result<Option<Config>> {
     let mut screen = Screen::Menu;
     let mut menu_state = ListState::default();
     menu_state.select(Some(0));
