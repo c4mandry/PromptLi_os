@@ -53,7 +53,7 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=1.1.0
+VERSION=1.1.1
 # Bump TUNE when `apply` gains a step that machines tuned before need.
 TUNE=3
 CONF=/etc/zyvon/boot.conf
