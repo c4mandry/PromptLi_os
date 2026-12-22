@@ -807,7 +807,7 @@ work_init() {
     mkdir -p "$WORK/info" "$WORK/build"
     chown "$BUILD_USER" "$WORK/build" 2>/dev/null || true
     : > "$WORK/planned"; : > "$WORK/bases"; : > "$WORK/order"; : > "$WORK/wanted"
-    : > "$WORK/apt"; : > "$WORK/flags"
+    : > "$WORK/apt"; : > "$WORK/flags"; : > "$WORK/official"
 }
 work_cleanup() {
     appimage_binfmt_on
@@ -863,11 +863,27 @@ aur_provider() {
     printf '%s' "$_p"
 }
 
+# arch_official_base <name>: the package base of an official Arch package
+# (lite-xl, ncspot, anki, pinta: nothing in Debian, nothing in the AUR);
+# fails when Arch's repositories do not have it either.
+arch_official_base() {
+    local _oj
+    case "$1" in ""|*[!a-zA-Z0-9@._+-]*) return 1 ;; esac
+    [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 1
+    _oj=$(curl -fsS --max-time 15 "https://archlinux.org/packages/search/json/?name=$(urlenc "$1")" 2>/dev/null) || return 1
+    printf '%s' "$_oj" | jq -re --arg n "$1" '[.results[] | select(.pkgname == $n)][0].pkgbase // empty' 2>/dev/null
+}
+
+# Official Arch packages are built from the PKGBUILD Arch itself keeps;
+# the bases listed in $WORK/official come from there, not from the AUR.
 aur_clone() {
     _base="$1"; _dir="$2"
+    _url="$AUR_URL/${_base}.git"
+    grep -qx "$_base" "$WORK/official" 2>/dev/null \
+        && _url="https://gitlab.archlinux.org/archlinux/packaging/packages/${_base}.git"
     rm -rf "$_dir"
     for _i in 1 2 3; do
-        if git clone -q --depth 1 "$AUR_URL/${_base}.git" "$_dir" >/dev/null 2>&1 \
+        if git clone -q --depth 1 "$_url" "$_dir" >/dev/null 2>&1 \
            && [ -f "$_dir/PKGBUILD" ]; then
             chown -R "$BUILD_USER" "$_dir" 2>/dev/null || true
             return 0
@@ -1002,14 +1018,23 @@ gone_runtime() {
 # aur_plan <pkgname> <explicit|dep>: clone its pkgbase, plan its deps
 # (recursively), then queue the pkgbase — dependencies always come first.
 aur_plan() {
-    local _name _why _base _dir _d _gone
+    local _name _why _base _dir _d _gone _ai
     _name="$1"; _why="$2"
     grep -qx "$_name" "$WORK/planned" && return 0
     if _gone=$(gone_runtime "$_name"); then
         warn "$_name: $_gone"
         return 1
     fi
-    aur_info "$_name" || { [ $? -eq 2 ] && return 2; return 1; }
+    aur_info "$_name"; _ai=$?
+    if [ "$_ai" -ne 0 ]; then
+        [ "$_ai" -eq 2 ] && return 2
+        # Not in the AUR: a name typed by the user may be an official
+        # Arch package that Debian lacks, built from Arch's own PKGBUILD.
+        [ "$_why" = explicit ] && _base=$(arch_official_base "$_name") || return 1
+        log ":: $_name is an official Arch package (base $_base): building it from Arch's PKGBUILD"
+        jq -nc --arg n "$_name" --arg b "$_base" '{Name: $n, PackageBase: $b}' > "$WORK/info/$_name"
+        printf '%s\n' "$_base" >> "$WORK/official"
+    fi
     printf '%s\n' "$_name" >> "$WORK/planned"
     _base=$(aur_field "$_name" PackageBase); [ -n "$_base" ] || _base="$_name"
     printf '%s %s %s\n' "$_base" "$_name" "$_why" >> "$WORK/wanted"
@@ -2049,6 +2074,7 @@ aur_has_any() {
     if [ "$_ah" -eq 1 ] && [ "${1%-bin}" = "$1" ]; then
         aur_info "$1-bin"; _ah=$?
     fi
+    [ "$_ah" -eq 1 ] && arch_official_base "$1" >/dev/null && _ah=0
     work_cleanup
     [ "$_ah" -ne 1 ]
 }
@@ -2241,7 +2267,7 @@ install_pkgs() {
         # Neither <pkg> nor <pkg>-bin is in the AUR: say so in seconds
         # instead of installing a compiler toolchain first, for nothing.
         if ! aur_has_any "$_pkg"; then
-            warn "'$_pkg' is not in Debian or the AUR"
+            warn "'$_pkg' is not in Debian, the AUR or Arch's repositories"
             [ -z "${PACMAN_NO_CHAOTIC:-}" ] && chaotic_fallback "$_pkg" && continue
             _failed=1; continue
         fi
