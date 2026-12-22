@@ -159,6 +159,12 @@ chk term-not-here "! zyvon-term auto </dev/null"
 chk term-hook-bash "grep -q \"zyvon-term auto && exit\" /etc/zyvon/bashrc && bash -n /etc/zyvon/bashrc"
 # A console login is the plain TTY; the modern terminal opens only on request.
 chk term-default-plain "zyvon-term status | grep -q \"At console login: off\" && zyvon-term status | grep -q \"plain TTY\""
+# Console keyboard: US at the login prompt, the chosen layout after login
+# (PAM runs zyvon-kb; no /dev/ttyN in this chroot, so nothing is loaded).
+chk kb-pam "grep -q \"^session.*pam_exec.so quiet /usr/local/bin/zyvon-kb --pam\" /etc/pam.d/login && ! test -e /etc/zyvon/autostart.d/15-keymap.sh"
+chk kb-help "sh -n /usr/local/bin/zyvon-kb && zyvon-kb --help | grep -q \"login prompt is always US\" && ! zyvon-kb --bogus 2>/dev/null && ! zyvon-kb xx 2>/dev/null && grep -qx XKBLAYOUT=.us. /etc/default/keyboard"
+chk kb-layout "zyvon-kb et && grep -qx ee /etc/zyvon/keymap && zcat /var/lib/zyvon/kb-user.kmap.gz | grep -q U+00f5 && grep -qx XKBLAYOUT=.us. /etc/default/keyboard && zyvon-kb | grep -q Estonian && zyvon-kb us && ! test -e /var/lib/zyvon/kb-user.kmap.gz"
+chk kb-pam-run "PAM_TYPE=open_session PAM_TTY=tty1 zyvon-kb --pam && PAM_TYPE=close_session PAM_TTY=tty1 zyvon-kb --pam"
 case "$ED" in
   2)
     chk term-plain-server "! dpkg -s foot && ! dpkg -s cage" ;;

@@ -1360,6 +1360,44 @@ if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/ter
     fi
 fi
 
+# ── 16. Console keyboard: US at the login prompt, yours after login ──
+# zyvon-kb now runs from PAM at console login and logout (as root, no
+# sudo). The old per-shell hook (autostart.d/15-keymap.sh) called
+# `sudo -n zyvon-kb`, which never worked with a password. Checked at every
+# run: a `login` package update with a new /etc/pam.d/login drops the line.
+if [ -f /etc/pam.d/login ] && [ -x /usr/local/bin/zyvon-kb ] && \
+   ! grep -q 'zyvon-kb --pam' /etc/pam.d/login; then
+    if grep -q '^@include common-session$' /etc/pam.d/login; then
+        sed -i '/^@include common-session$/a session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' /etc/pam.d/login
+    else
+        echo 'session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' >> /etc/pam.d/login
+    fi
+    say "console keyboard: your layout after login, US at the login prompt (zyvon-kb)"
+fi
+grep -qs 'sudo -n zyvon-kb' /etc/zyvon/autostart.d/15-keymap.sh && rm -f /etc/zyvon/autostart.d/15-keymap.sh
+# Older zyvon-kb versions wrote their argument into /etc/vconsole.conf AND
+# /etc/default/keyboard (console names: "et" is Amharic in XKB) and
+# `zyvon-kb --help` wrote "--help" there: the login prompt must be US.
+if [ ! -e "$M/keymap-1" ]; then
+    KMV=$(sed -n 's/^KEYMAP=//p' /etc/vconsole.conf 2>/dev/null | tr -d '"' | head -n1)
+    XL=$(sed -n 's/^XKBLAYOUT=//p' /etc/default/keyboard 2>/dev/null | tr -d '"' | head -n1)
+    if [ -n "$XL" ] && [ "$XL" != us ] && { [ "$XL" = "$KMV" ] || [ "${XL#-}" != "$XL" ]; }; then
+        sed -i -e 's/^XKBLAYOUT=.*/XKBLAYOUT="us"/' -e 's/^XKBVARIANT=.*/XKBVARIANT=""/' /etc/default/keyboard
+        sed -i 's/^KEYMAP=.*/KEYMAP=us/' /etc/vconsole.conf 2>/dev/null
+        case "$XL" in
+            -*) ;;
+            *) [ -s /etc/zyvon/keymap ] || echo "$XL" > /etc/zyvon/keymap ;;
+        esac
+        HOME=/nonexistent setupcon --force --save-only >/dev/null 2>&1 || true
+        # At boot nobody is logged in yet: load US for the login prompt now.
+        if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ]; then
+            HOME=/nonexistent setupcon -k --force >/dev/null 2>&1 || true
+        fi
+        say "console keyboard: login prompt back to US (was $XL)"
+    fi
+    : > "$M/keymap-1"
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
@@ -1631,7 +1669,7 @@ if status is-login; and test "$TERM" = linux; and set -q XDG_VTNR; and test -x /
     /usr/local/bin/zyvon-term auto; and exit
 end
 
-# zyvon autostart (logo, tips, keymap) in every new terminal: login shells
+# zyvon autostart (logo, tips) in every new terminal: login shells
 # and top-level shells (a new terminal window), not in a shell started from
 # another shell. The scripts are POSIX sh; `sh script` is not interactive,
 # so tell them explicitly (ZYVON_AUTOSTART=1) or their guard skips them.
@@ -1770,7 +1808,7 @@ unset _pc
 # Plain console: visible, blinking text cursor.
 [ "$TERM" = linux ] && printf '\033[?25h\033[?12h'
 
-# zyvon autostart (logo, tips, keymap) in every new terminal: login shells
+# zyvon autostart (logo, tips) in every new terminal: login shells
 # and top-level shells (a new terminal window) — not in a shell started
 # from another shell. Drop scripts in /etc/zyvon/autostart.d/ or
 # ~/.config/zyvon/autostart.d/.
@@ -2027,25 +2065,19 @@ cell() {
     PX=$(awk -v w="$CW" 'BEGIN { printf "%.3f", w / 0.6 }')
 }
 
-# Keyboard layout for Wayland (XKB) from the console setting: zyvon-kb's
-# choice, else /etc/default/keyboard. Console names → XKB (et → ee, ...).
+# Keyboard layout for Wayland (XKB): the layout you have after login
+# (zyvon-kb writes it as XKB settings to /etc/default/keyboard.zyvon when
+# you log in on a console), else the login layout.
 keyboard() {
     XKBLAYOUT='' XKBVARIANT='' XKBOPTIONS='' XKBMODEL=''
-    [ -r /etc/default/keyboard ] && . /etc/default/keyboard
-    K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null)
-    [ -n "$K" ] && XKBLAYOUT=$K XKBVARIANT=
-    L=${XKBLAYOUT%%,*}
-    case $L in
-        et) L=ee ;;
-        uk) L=gb ;;
-        cf) L=ca ;;
-        sg|sf|fr_CH|de_CH) L=ch ;;
-        jp106) L=jp ;;
-        br-abnt2) L=br ;;
-        se-*|no-*|dk-*|fi-*|de-*|fr-*|es-*|it-*|pt-*|pl*|hu*|cz-*|sk-*|ru*|ua*|lv*|lt*) L=${L%%[-0-9]*} ;;
-    esac
-    [ -n "$L" ] && [ -e "/usr/share/X11/xkb/symbols/$L" ] || { L=us; XKBVARIANT=; }
-    export XKB_DEFAULT_LAYOUT="$L"
+    if [ -r /etc/default/keyboard.zyvon ] && [ "$(grep -m1 . /etc/zyvon/keymap 2>/dev/null)" != us ]; then
+        . /etc/default/keyboard.zyvon
+    elif [ -r /etc/default/keyboard ]; then
+        . /etc/default/keyboard
+    fi
+    L=${XKBLAYOUT##*,}
+    [ -n "$L" ] && [ -e "/usr/share/X11/xkb/symbols/$L" ] || { XKBLAYOUT=us XKBVARIANT='' XKBOPTIONS=''; }
+    export XKB_DEFAULT_LAYOUT="$XKBLAYOUT"
     [ -n "$XKBVARIANT" ] && export XKB_DEFAULT_VARIANT="$XKBVARIANT"
     [ -n "$XKBOPTIONS" ] && export XKB_DEFAULT_OPTIONS="$XKBOPTIONS"
     [ -n "$XKBMODEL" ] && export XKB_DEFAULT_MODEL="$XKBMODEL"
@@ -2220,42 +2252,259 @@ selection-background=8a0736
 scrollback-indicator=000000 d70a53
 X
 
-# ── zyvon-kb: switch console keymap AFTER login ────────
-# The password prompt always runs on the US/POSIX layout (predictable). This
-# switches the live console to a localized layout once you're in — so local
-# characters work without ever risking a scrambled password prompt.
+# ── zyvon-kb: the console keyboard layout ───────────────
+# The login prompt always uses US (/etc/default/keyboard), so a password
+# never depends on a layout. The layout chosen in the installer (or with
+# zyvon-kb) is loaded by PAM when someone logs in on a console and the
+# login layout comes back at logout (pam_exec line in /etc/pam.d/login,
+# added by the customize hook and by zyvon-migrate).
 cat > "$INCLUDES/usr/local/bin/zyvon-kb" << 'X'; chmod +x "$INCLUDES/usr/local/bin/zyvon-kb"
 #!/bin/sh
-# zyvon OS — set the console keymap (after login).
-#   zyvon-kb et      → Estonian
-#   zyvon-kb us      → US (default, back to the login layout)
-#   zyvon-kb         → show current layout
-set -e
-if [ "$(id -u)" != 0 ]; then exec sudo -E "$0" "$@"; fi
-K="${1:-}"
-if [ -z "$K" ]; then
-    echo "Current console keymap: $(grep -m1 KEYMAP= /etc/vconsole.conf 2>/dev/null | cut -d= -f2)"
+# shellcheck disable=SC3013  # test -nt: dash and bash have it
+# zyvon-kb — keyboard layout of the text console.
+# The login prompt always uses console-setup's layout from
+# /etc/default/keyboard (US), so a password never depends on a layout.
+# The layout in /etc/zyvon/keymap (installer, zyvon-kb) is loaded when
+# someone logs in on a console and the login layout comes back at logout:
+# /etc/pam.d/login runs "zyvon-kb --pam" as root for every console login.
+# The layout is compiled once by setupcon from /etc/default/keyboard.zyvon
+# (setupcon variant "zyvon") into /var/lib/zyvon/kb-user.kmap.gz.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+KM=/etc/zyvon/keymap
+CONF=/etc/default/keyboard.zyvon
+LIB=/var/lib/zyvon
+UMAP=$LIB/kb-user.kmap.gz
+LMAP=$LIB/kb-login.kmap.gz
+RUN=/run/zyvon-kb
+XKB=/usr/share/X11/xkb
+# Layouts without Latin letters also get US (Alt+Shift switches).
+NONLATIN=" am ara bd bg by eg ge gr il in iq ir kg kh kz la lk ma mk mm mn mv np pk rs ru sy th tj ua uz "
+
+usage() {
+    echo "Usage: zyvon-kb [LAYOUT[:VARIANT] | -l | -h]"
+    echo "  zyvon-kb                  show the console layouts"
+    echo "  zyvon-kb ee               Estonian after login (et works too)"
+    echo "  zyvon-kb de:nodeadkeys    a layout with a variant"
+    echo "  zyvon-kb us               US after login too (the default)"
+    echo "  zyvon-kb -l               list the layout names"
+    echo "The login prompt is always US. Your layout is loaded when you log in"
+    echo "on a console (tty1-6) and US comes back when you log out."
+}
+
+# Console (kbd) names → XKB layout L and variant V; 1 if unknown.
+to_xkb() {
+    case $1 in ''|[!a-zA-Z]*|*[!a-zA-Z0-9_.:-]*|*:*:*) return 1 ;; esac
+    L=${1%%:*} V=
+    case $1 in *:*) V=${1#*:} ;; esac
+    case $L in
+        et|est) L=ee ;;
+        uk) L=gb ;;
+        cf) L=ca ;;
+        sg|sg-latin1|de_CH|de_CH-latin1) L=ch ;;
+        sf|sf-latin1|fr_CH|fr_CH-latin1) L=ch V=${V:-fr} ;;
+        jp106) L=jp ;;
+        br-abnt|br-abnt2) L=br ;;
+        trq) L='tr' ;;
+        trf) L='tr' V=${V:-f} ;;
+        slovene) L=si ;;
+        croat) L=hr ;;
+        la-latin1) L=latam ;;
+        dvorak) L=us V=${V:-dvorak} ;;
+        colemak) L=us V=${V:-colemak} ;;
+        *-nodeadkeys) L=${L%%-*} V=${V:-nodeadkeys} ;;
+    esac
+    # de-latin1, pl2, ru4, cz-qwertz, lt.baltic → de, pl, ru, cz, lt
+    [ -f "$XKB/symbols/$L" ] || L=${L%%[-._0-9]*}
+    [ -n "$L" ] && [ -f "$XKB/symbols/$L" ] || return 1
+    [ -z "$V" ] || grep -qF "xkb_symbols \"$V\"" "$XKB/symbols/$L" || return 1
+}
+
+# "Estonian", "German (no dead keys)" from XKB's own list.
+desc() {
+    if [ -n "$2" ]; then
+        sed -n "/^! variant/,/^! /s/^  $2  *$1: //p" "$XKB/rules/base.lst" 2>/dev/null | head -n1
+    else
+        sed -n "/^! layout/,/^! /s/^  $1  *//p" "$XKB/rules/base.lst" 2>/dev/null | head -n1
+    fi
+}
+
+name() {   # ee (Estonian)
+    d=$(desc "$1" "$2")
+    echo "$1${2:+:$2}${d:+ ($d)}"
+}
+
+# compile VARIANT FILE: setupcon reads /etc/default/keyboard[.VARIANT].
+compile() {
+    mkdir -p "$LIB" || return 1
+    rm -f "$2.new"
+    if HOME=/nonexistent setupcon --save-keyboard "$2.new" ${1:+"$1"} >/dev/null 2>&1 \
+        && [ -s "$2.new" ]; then
+        mv -f "$2.new" "$2"
+    else
+        rm -f "$2.new"
+        return 1
+    fi
+}
+
+# setupcon config for L/V, then the compiled keymap.
+build() {
+    LL=$L VV=$V OO=
+    case $NONLATIN in *" $L "*) LL="us,$L" VV=",$V" OO=grp:alt_shift_toggle ;; esac
+    cat > "$CONF.new" << C || return 1
+# Console layout after login, written by zyvon-kb (setupcon variant
+# "zyvon"). The login prompt uses /etc/default/keyboard.
+XKBMODEL="pc105"
+XKBLAYOUT="$LL"
+XKBVARIANT="$VV"
+XKBOPTIONS="$OO"
+BACKSPACE="guess"
+CHARMAP="UTF-8"
+C
+    mv -f "$CONF.new" "$CONF" && compile zyvon "$UMAP"
+}
+
+# The chosen layout; 1 when it is US (nothing to load).
+chosen() {
+    K=
+    [ -r "$KM" ] && read -r K < "$KM"
+    case $K in ''|us) return 1 ;; esac
+}
+
+# The installer only writes /etc/zyvon/keymap: build the rest once.
+ready() {
+    if [ ! -s "$CONF" ] || [ "$KM" -nt "$CONF" ]; then
+        to_xkb "$K" && build
+    elif [ ! -s "$UMAP" ] || [ "$CONF" -nt "$UMAP" ]; then
+        compile zyvon "$UMAP"
+    fi
+}
+
+# Put the login layout back: the keymap console-setup loads at boot.
+restore() {
+    B=$(sed -n "s/^loadkeys '\([^']*\)'.*/\1/p" /etc/console-setup/cached_setup_keyboard.sh 2>/dev/null | head -n1)
+    if [ -z "$B" ] || [ ! -s "$B" ]; then
+        B=$LMAP
+        if [ ! -s "$B" ] || [ /etc/default/keyboard -nt "$B" ]; then
+            compile "" "$B" || return 1
+        fi
+    fi
+    loadkeys -q -C "$1" "$B" >/dev/null 2>&1
+}
+
+# Is a VT session still using the layout? (marker holds a session pid)
+in_use() {
+    for f in "$RUN"/tty*; do
+        [ -f "$f" ] || continue
+        p=
+        read -r p < "$f"
+        [ -n "$p" ] && [ -d "/proc/$p" ] && return 0
+        rm -f "$f"
+    done
+    return 1
+}
+
+# The console this command was typed on (through sudo's pty): sets VT
+# and VTSID from the first ancestor whose terminal is tty1-63.
+caller_vt() {
+    p=$$ n=0
+    while [ "$p" -gt 1 ] && [ $n -lt 10 ]; do
+        st=
+        read -r st < "/proc/$p/stat" 2>/dev/null || return 1
+        # shellcheck disable=SC2086
+        set -- ${st##*) }
+        # $1 state, $2 ppid, $3 pgrp, $4 session, $5 tty_nr
+        if [ $(($5 >> 8)) = 4 ] && [ $(($5 & 255)) -ge 1 ] && [ $(($5 & 255)) -le 63 ]; then
+            VT=tty$(($5 & 255)) VTSID=$4
+            [ -c "/dev/$VT" ]
+            return
+        fi
+        p=$2 n=$((n + 1))
+    done
+    return 1
+}
+
+pam() {
+    t=${PAM_TTY#/dev/}
+    case $t in tty[1-9]|tty[1-5][0-9]|tty6[0-3]) ;; *) return 0 ;; esac
+    [ -c "/dev/$t" ] && [ "$(id -u)" = 0 ] || return 0
+    case ${PAM_TYPE:-} in
+        open_session)
+            chosen || return 0
+            ready || return 0
+            loadkeys -q -C "/dev/$t" "$UMAP" >/dev/null 2>&1 || return 0
+            mkdir -p "$RUN" && echo "$PPID" > "$RUN/$t"
+            ;;
+        close_session)
+            [ -e "$RUN/$t" ] || return 0
+            rm -f "$RUN/$t"
+            in_use || restore "/dev/$t"
+            ;;
+    esac
+    return 0
+}
+
+show() {
+    # shellcheck source=/dev/null
+    LOGIN=$(XKBLAYOUT='' XKBVARIANT=''; . /etc/default/keyboard 2>/dev/null; echo "${XKBLAYOUT:-us}:$XKBVARIANT")
+    v=${LOGIN#*:}
+    case $v in *[!,]*) ;; *) v='' ;; esac
+    echo "Login prompt: $(name "${LOGIN%%:*}" "$v")"
+    if chosen && to_xkb "$K"; then
+        echo "After login:  $(name "$L" "$V")"
+        grep -qs 'zyvon-kb --pam' /etc/pam.d/login || \
+            echo "Not active: /etc/pam.d/login has no zyvon-kb line (sudo zyvon-migrate adds it)."
+    elif [ -n "$K" ] && [ "$K" != us ]; then
+        echo "After login:  $K (unknown layout, not loaded)"
+    else
+        echo "After login:  the same"
+    fi
+}
+
+case ${1:-} in
+    '') show; exit 0 ;;
+    -h|--help|help) usage; exit 0 ;;
+    -l|--list)
+        # "et" means Estonian here (as in the installer), not XKB's Amharic.
+        sed -n '/^! layout/,/^! /{/^  et /d;s/^  \([^ ]\)/\1/p}' "$XKB/rules/base.lst"
+        exit 0 ;;
+    --pam) pam; exit 0 ;;
+    -*) echo "zyvon-kb: unknown option: $1" >&2; usage >&2; exit 2 ;;
+esac
+[ $# = 1 ] || { usage >&2; exit 2; }
+if ! to_xkb "$1"; then
+    echo "zyvon-kb: unknown layout: $1 (zyvon-kb -l lists them)" >&2
+    exit 2
+fi
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$1"
+
+mkdir -p /etc/zyvon "$LIB" || exit 1
+VT='' VTSID=''
+caller_vt || VT=
+if [ "$L" = us ] && [ -z "$V" ]; then
+    echo us > "$KM"
+    rm -f "$CONF" "$UMAP"
+    for f in "$RUN"/tty*; do
+        [ -f "$f" ] || continue
+        restore "/dev/${f##*/}" || { [ -n "$VT" ] && restore "/dev/$VT"; }
+        rm -f "$RUN"/tty*
+        break
+    done
+    echo "After login: us (the same as the login prompt)."
     exit 0
 fi
-# Validate BEFORE touching any config: a bogus layout would corrupt the
-# console-setup cache and break the login keymap (the historical
-# <ffffffff> keypress bug). loadkeys validates against real keymap files.
-if command -v loadkeys >/dev/null 2>&1; then
-    if ! loadkeys "$K" 2>/dev/null; then
-        echo "Unknown keymap: $K (see /usr/share/keymaps)" >&2
-        exit 1
-    fi
+echo "$L${V:+:$V}" > "$KM.new" && mv -f "$KM.new" "$KM" || exit 1
+if ! build; then
+    echo "zyvon-kb: could not build the keymap for $L${V:+:$V} (setupcon failed)" >&2
+    exit 1
 fi
-if grep -q '^KEYMAP=' /etc/vconsole.conf 2>/dev/null; then
-    sed -i "s/^KEYMAP=.*/KEYMAP=$K/" /etc/vconsole.conf
+if [ -n "$VT" ] && loadkeys -q -C "/dev/$VT" "$UMAP" >/dev/null 2>&1; then
+    mkdir -p "$RUN" && echo "$VTSID" > "$RUN/$VT"
+    echo "After login: $(name "$L" "$V"), active now. The login prompt stays US."
 else
-    echo "KEYMAP=$K" >> /etc/vconsole.conf
+    echo "After login: $(name "$L" "$V"), from your next console login. The login prompt stays US."
 fi
-if command -v setupcon >/dev/null 2>&1 && [ -f /etc/default/keyboard ]; then
-    sed -i "s/^XKBLAYOUT=.*/XKBLAYOUT=\"$K\"/" /etc/default/keyboard
-    setupcon --save 2>/dev/null || true
-fi
-echo "Console keymap → $K"
 X
 
 # ── Autostart config system ──────────────────────────────
@@ -2329,22 +2578,6 @@ case "${1:-}" in
     *) echo "usage: zyvon-logo [on|off]" >&2; exit 2 ;;
 esac
 X
-
-# Apply the user's chosen (post-login) keymap on the local console only,
-# if one was recorded by the installer at /etc/zyvon/keymap. The login
-# console stays on US so the password prompt is always predictable.
-cat > "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh" << 'X'
-case "$-${ZYVON_AUTOSTART:-}" in
-    *i*|*1) : ;;
-    *) return 0 2>/dev/null || exit 0 ;;
-esac
-K=$(grep -m1 . /etc/zyvon/keymap 2>/dev/null || true)
-if [ -n "$K" ] && [ "$K" != us ]; then
-    tty | grep -q '^/dev/tty' && command -v zyvon-kb >/dev/null 2>&1 \
-        && sudo -n zyvon-kb "$K" >/dev/null 2>&1 || true
-fi
-X
-chmod +x "$INCLUDES/etc/zyvon/autostart.d/15-keymap.sh"
 
 # ── First-boot setup service ────────────────────────────────
 cat > "$INCLUDES/opt/zyvon/setup.sh" << 'X'; chmod +x "$INCLUDES/opt/zyvon/setup.sh"
@@ -2442,22 +2675,16 @@ cat > config/hooks/normal/9999-zyvon-customize.hook.chroot << 'HOOK'
 echo "⚡ Customizing zyvon OS..."
 
 # ── Console keymap: make console-setup own it ─────────────
-# On Debian, the *console* keymap is derived from /etc/default/keyboard via
-# console-setup (setupcon/ckbcomp), NOT from /etc/vconsole.conf. Setting
-# KEYMAP=et in vconsole.conf without the matching console-setup cache leaves
-# loadkeys with no usable keymap -> every keypress spits <ffffffff> (dead
-# keys / bad codepoints) and colored backgrounds. So: set the layout in
-# /etc/default/keyboard and regenerate the cached keymap so keyboard-setup
-# and console-setup load it at boot. vconsole.conf gets a real KEYMAP= too
-# for systemd-vconsole-setup (harmless and correct if present).
+# On Debian 13 the console keymap comes only from console-setup: at boot
+# keyboard-setup.service loads the keymap compiled (ckbcomp) from
+# /etc/default/keyboard. There is no systemd-vconsole-setup and kbd ships
+# no keymap files, so /etc/vconsole.conf and `loadkeys <name>` do nothing.
 echo "  [*] Setting console keymap (us at login, localized after login)..."
 mkdir -p /etc/default
 # The LOGIN console must be a predictable, dead-key-free layout (US/POSIX)
-# so the password prompt can never be scrambled by a half-applied regional
-# keymap. Users switch to their local layout after login via `zyvon-kb`.
-# (A regional keymap at the login prompt is a classic "password should work
-# but comes back wrong" trap — e.g. AltGr dead keys and shifted symbols
-# landing differently than expected.)
+# so the password prompt can never be scrambled by a regional keymap.
+# The user's layout (/etc/zyvon/keymap) is loaded after login by
+# `zyvon-kb --pam` (below) and undone at logout.
 cat > /etc/default/keyboard << 'KB'
 XKBMODEL="pc105"
 XKBLAYOUT="us"
@@ -2470,9 +2697,19 @@ if [ -f /etc/default/console-setup ]; then
     sed -i '/^FONT=/d' /etc/default/console-setup
     echo 'FONT="zyvon16.psf.gz"' >> /etc/default/console-setup
 fi
-# Regenerate the console keymap cache from the XKB layout above.
+# Regenerate the console keymap cache from the XKB layout above. Only
+# save it: in this chroot a plain --save would also load the keymap and
+# font on whatever console /dev/console is (the build machine's).
 if command -v setupcon >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive setupcon --force --save 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive setupcon --force --save-only 2>/dev/null || true
+fi
+# Console logins: PAM loads the user's layout and puts US back at logout.
+if [ -f /etc/pam.d/login ] && ! grep -q 'zyvon-kb --pam' /etc/pam.d/login; then
+    if grep -q '^@include common-session$' /etc/pam.d/login; then
+        sed -i '/^@include common-session$/a session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' /etc/pam.d/login
+    else
+        echo 'session    optional   pam_exec.so quiet /usr/local/bin/zyvon-kb --pam' >> /etc/pam.d/login
+    fi
 fi
 
 # ── AUR support: makedeb + mist (install AUR packages on Debian) ──
@@ -2612,18 +2849,17 @@ apt-mark manual bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pke
 # dbus-broker starts it the first time something asks, so it is not
 # started at boot (zyvon-boot-tune removes an older wants link).
 
-# ── Console keymap/font data must survive autoremove ────────
-# `kbd` (the kernel keymap files in /usr/share/keymaps/i386) and console-setup
-# fonts are sometimes marked auto and stripped by the autoremove above, which
-# leaves KEYMAP=et in /etc/vconsole.conf pointing at data that no longer
-# exists — the kernel then falls back to a broken default keymap and every
-# keypress prints <ffffffff> or colored garbage. Reinstall them explicitly
-# and mark them manually-installed so a later autoremove won't take them.
+# ── Console keymap/font tools must survive autoremove ────────
+# `kbd` (loadkeys, setfont) and console-setup (setupcon, ckbcomp, the
+# boot keymap cache) are sometimes marked auto and stripped by the
+# autoremove above; without them the console keeps the kernel's built-in
+# keymap and font. Reinstall them explicitly and mark them
+# manually-installed so a later autoremove won't take them.
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     kbd console-setup console-setup-linux keyboard-configuration 2>/dev/null || true
 apt-mark manual kbd console-setup console-setup-linux keyboard-configuration 2>/dev/null || true
-# Keep a real KEYMAP= in /etc/vconsole.conf too (harmless; systemd-vconsole-
-# setup loads it where present, and keyboard-setup uses the console-setup cache).
+# Keep a real file at /etc/vconsole.conf (KEYMAP=us, FONT=zyvon16) for
+# tools that read it; nothing loads it at boot on Debian 13.
 if [ -L /etc/vconsole.conf ]; then
     rm -f /etc/vconsole.conf
 fi

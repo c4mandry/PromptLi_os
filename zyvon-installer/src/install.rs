@@ -293,8 +293,9 @@ fn write_fstab(root: &Path, parts: &PartitionResult) -> io::Result<()> {
     Ok(())
 }
 
-/// Console keymap: set both the systemd vconsole keymap and Debian's
-/// console-setup default so it survives reboots.
+/// Console keymap: the login prompt stays US (console-setup's
+/// /etc/default/keyboard); the chosen layout goes to /etc/zyvon/keymap,
+/// which zyvon-kb loads from PAM after each console login.
 fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     let keymap = keymap.trim();
     if keymap.is_empty() {
@@ -311,8 +312,8 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     }
     // The LOGIN console stays on US/POSIX (predictable, dead-key-free) so the
     // password prompt can never be scrambled by a regional layout. The user's
-    // chosen layout is applied AFTER login (see zyvon-kb), so a mismatch
-    // can't lock them out at the password prompt.
+    // chosen layout is applied AFTER login (zyvon-kb, run by PAM), so a
+    // mismatch can't lock them out at the password prompt.
     std::fs::write(
         &vconsole,
         // zyvon16 has the braille cells the logo is drawn with.
@@ -328,13 +329,15 @@ fn write_keymap(root: &Path, keymap: &str) -> io::Result<()> {
     std::fs::write(root.join("etc/default/keyboard"), keyboard)?;
     // Regenerate console-setup's cached keymap so keyboard-setup.service
     // loads the US layout at boot (consistent with the login console above).
+    // --save-only: /dev is bind-mounted, and a plain --save would also load
+    // the keymap and the 8x16 font on the installer's own console.
     run(
         "chroot",
         &[
             root.to_str().unwrap_or(""),
             "/bin/sh",
             "-c",
-            "command -v setupcon >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive setupcon --force --save 2>/dev/null || true",
+            "command -v setupcon >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive setupcon --force --save-only 2>/dev/null || true",
         ],
     )?;
     // Also stop Debian's tmpfiles rule (usr/lib/tmpfiles.d/debian.conf) from
