@@ -974,11 +974,13 @@ X
 # the last one ended (the "staircase" an AUR build's errors turned into).
 mkdir -p "$INCLUDES/etc/sudoers.d"
 cat > "$INCLUDES/etc/sudoers.d/zyvon-tty" << 'X'
-# zyvon OS: sudo runs commands directly on your terminal, not in a pty of
-# its own (with one, lines printed around it lose their carriage returns
-# and drift right). Keystroke injection (TIOCSTI), the attack that pty
-# guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
-Defaults !use_pty
+# zyvon OS: sudo runs commands as root directly on your terminal, not in a
+# pty of its own (with one, lines printed around it lose their carriage
+# returns and drift right). Keystroke injection (TIOCSTI), the attack that
+# pty guards against, is off in the kernel: /etc/sysctl.d/90-zyvon.conf.
+# Only for root: a command run as another, less trusted user (sudo -u) keeps
+# sudo's pty, so it cannot keep your terminal open after it ends.
+Defaults>root !use_pty
 X
 chmod 440 "$INCLUDES/etc/sudoers.d/zyvon-tty"
 
