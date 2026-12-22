@@ -10,22 +10,10 @@ pub const LIVE_SQUASHFS_PATHS: &[&str] = &[
     "/lib/live/mount/medium/live/filesystem.squashfs",
     "/run/live/rootfs",
     "/lib/live/mount/rootfs",
-    // Fallback: the installer may have been given the path directly.
 ];
 
 /// Default website base URL used for enrollment.
 pub const DEFAULT_SITE_URL: &str = "https://zyvon.download";
-
-/// The running OS version. Looked up in order of authority:
-///   1. ZYVON_VERSION env (set at login via /etc/profile.d).
-///   2. /etc/profile.d/zyvon-version.sh — written at install time and
-///      refreshed by every release payload. Survives a base-files-clobbered os-release
-///      and works under sudo (where the env var is stripped).
-///   3. /etc/zyvon/zyvon-os-release — the branded guard copy.
-///   4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
-/// Without this chain, a clobbered os-release made the updater compute an
-/// edition like "13" from the Debian version — the edition guard then
-/// blocked ALL updates silently ("pacman -Syu does nothing").
 
 /// Parse `ZYVON_VERSION=<ver>` from a profile.d-style shell file.
 pub fn version_from_profile_sh(content: &str) -> Option<String> {
@@ -40,6 +28,18 @@ pub fn version_from_profile_sh(content: &str) -> Option<String> {
     None
 }
 
+/// The running OS version. Looked up in order of authority:
+///
+/// 1. ZYVON_VERSION env (set at login via /etc/profile.d).
+/// 2. /etc/profile.d/zyvon-version.sh — written at install time and
+///    refreshed by every release payload. Survives a base-files-clobbered
+///    os-release and works under sudo (where the env var is stripped).
+/// 3. /etc/zyvon/zyvon-os-release — the branded guard copy.
+/// 4. /etc/os-release VERSION_ID (clobbered by base-files on upgrade).
+///
+/// Without this chain, a clobbered os-release made the updater compute an
+/// edition like "13" from the Debian version — the edition guard then
+/// blocked ALL updates silently ("pacman -Syu does nothing").
 pub fn distro_version() -> String {
     if let Ok(v) = std::env::var("ZYVON_VERSION")
         && !v.trim().is_empty()
