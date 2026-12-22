@@ -3060,7 +3060,7 @@ UPDATE_PATH="$OUTPUT_DIR/$UPDATE_NAME"
 UPDATE_SHA=""
 UPDATE_SIZE=0
 # Payload paths are edition-aware: tar fails on paths that don't exist in
-# the chroot, and editions 2/4 deliberately omit locakhost/fastfetch.
+# the chroot (edition 2 has no locakhost: it ships without python3).
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/zram-generator.conf etc/systemd/system/earlyoom.service.d etc/tmpfiles.d/zyvon-memory.conf \
@@ -3105,7 +3105,7 @@ case "$EDITION" in
         UPDATE_PATHS="$UPDATE_PATHS etc/profile.d/zyvon-locale.sh"
         ;;
     4)
-        UPDATE_PATHS="$UPDATE_PATHS etc/fish \
+        UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost etc/fish \
           usr/local/bin/zyvon-boot usr/local/bin/zyvon-bootkey usr/local/bin/zyvon-recovery \
           etc/systemd/system/zyvon-bootkey.service etc/systemd/system/zyvon-recovery.service \
           etc/systemd/system/zyvon-boot-sync.service etc/grub.d/01_zyvon \
