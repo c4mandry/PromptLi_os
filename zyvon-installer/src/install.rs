@@ -134,6 +134,16 @@ pub fn run_install(
             ),
         ));
     }
+    // A password anyone can guess must never sit behind sshd: with SSH on
+    // (Server edition, --ssh) refuse it, also BEFORE the disk is wiped.
+    if opts.ssh
+        && let Some(why) = weak_password(&opts.password, &opts.username)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("SSH is on, so the password must be your own ({why}): set one with --password or in the Password step"),
+        ));
+    }
 
     progress("Partitioning disk");
     let disk = crate::disk::discover_disks(1024 * 1024 * 1024)?
@@ -202,9 +212,15 @@ pub fn run_install(
     apply_drivers(target_dir, &opts.drivers);
 
     // ── sshd (--ssh / server edition): reachable out of the box ──
+    // Without --ssh, an install that keeps a guessable password gets sshd
+    // turned off: the image has it enabled (Debian's postinst), and anyone
+    // on the network could log in with the published preset.
     if opts.ssh {
         progress("Enabling sshd");
         enable_sshd(target_dir);
+    } else if weak_password(&opts.password, &opts.username).is_some() {
+        progress("Turning sshd off (the password is the preset)");
+        disable_sshd(target_dir);
     }
 
     // ── Fresh installs are NORM mode (fastfetch shows it) ──
@@ -410,6 +426,23 @@ fn enable_sshd(root: &Path) {
     );
 }
 
+/// Turn sshd off on the target the way `systemctl disable ssh` does: remove
+/// the links that start it. (Debian's upgrade scripts see the missing links
+/// and keep it off.)
+fn disable_sshd(root: &Path) {
+    let sys = root.join("etc/systemd/system");
+    for link in [
+        "multi-user.target.wants/ssh.service",
+        "sockets.target.wants/ssh.socket",
+        "sshd.service",
+    ] {
+        let p = sys.join(link);
+        if p.is_symlink() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Is there a real serial chip at ttyS0 (servers, IPMI, VMs)? On most PCs
 /// the kernel lists the port as "uart:unknown": nothing is there.
 fn has_serial_port() -> bool {
@@ -510,6 +543,24 @@ pub fn valid_username(u: &str) -> bool {
         && u.len() <= 32
         && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
         && u != "root"
+}
+
+/// Passwords of the live accounts, current and older. They are published,
+/// so they count as known to everyone.
+const PRESET_PASSWORDS: &[&str] = &["zyvon", "zyvun", "promptli"];
+
+/// Why *password* is one anyone can guess (empty, a published preset, or
+/// the user name), or None when it is the user's own.
+pub fn weak_password(password: &str, username: &str) -> Option<&'static str> {
+    if password.is_empty() {
+        Some("it is empty")
+    } else if PRESET_PASSWORDS.iter().any(|p| password.eq_ignore_ascii_case(p)) {
+        Some("it is the published preset")
+    } else if password.eq_ignore_ascii_case(username) {
+        Some("it is the user name")
+    } else {
+        None
+    }
 }
 
 /// `chpasswd` inside the target, with "name:password" on stdin (never on a
@@ -772,5 +823,55 @@ mod username_tests {
         for u in ["", "root", "Ufi", "1abc", "-abc", "a b", "a'b", "a;rm", "$(x)", "ü", "abcdefghijklmnopqrstuvwxyz0123456"] {
             assert!(!valid_username(u), "{u:?} should be rejected");
         }
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::{disable_sshd, weak_password};
+
+    #[test]
+    fn guessable_passwords_are_weak() {
+        for (pw, user) in [
+            ("", "ufi"),
+            ("zyvon", "zyvon"),
+            ("zyvon", "ufi"),
+            ("ZyVoN", "ufi"),
+            ("zyvun", "ufi"),
+            ("promptli", "ufi"),
+            ("ufi", "ufi"),
+            ("UFI", "ufi"),
+        ] {
+            assert!(weak_password(pw, user).is_some(), "{pw:?} for {user} should be weak");
+        }
+    }
+
+    #[test]
+    fn own_passwords_are_accepted() {
+        for (pw, user) in [("correct horse", "zyvon"), ("zyvon2026!", "ufi"), ("ufi", "zyvon"), (" zyvon ", "ufi")] {
+            assert_eq!(weak_password(pw, user), None, "{pw:?} for {user} should be accepted");
+        }
+    }
+
+    #[test]
+    fn disable_sshd_removes_only_the_ssh_links() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("zyvon-sshd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sys = root.join("etc/systemd/system");
+        std::fs::create_dir_all(sys.join("multi-user.target.wants")).unwrap();
+        std::fs::create_dir_all(sys.join("sockets.target.wants")).unwrap();
+        symlink("/usr/lib/systemd/system/ssh.service", sys.join("multi-user.target.wants/ssh.service")).unwrap();
+        symlink("/usr/lib/systemd/system/ssh.socket", sys.join("sockets.target.wants/ssh.socket")).unwrap();
+        symlink("/usr/lib/systemd/system/ssh.service", sys.join("sshd.service")).unwrap();
+        symlink("/usr/lib/systemd/system/gpm.service", sys.join("multi-user.target.wants/gpm.service")).unwrap();
+
+        disable_sshd(&root);
+
+        assert!(!sys.join("multi-user.target.wants/ssh.service").is_symlink());
+        assert!(!sys.join("sockets.target.wants/ssh.socket").is_symlink());
+        assert!(!sys.join("sshd.service").is_symlink());
+        assert!(sys.join("multi-user.target.wants/gpm.service").is_symlink());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

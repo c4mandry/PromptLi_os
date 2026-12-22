@@ -365,7 +365,8 @@ OPTIONS:\n\
   --disk <dev>         Target disk (e.g. sda)\n\
   --hostname <name>    Hostname (default: zyvon)\n\
   --user <user>        Username  (default: zyvon)\n\
-  --password <pass>    User password (default: zyvon)\n\
+  --password <pass>    User password (default: zyvon; with --ssh or on the\n\
+                       Server edition it must be your own)\n\
   --root-password <p>  Root password (default: root login disabled)\n\
   --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n\
   --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
