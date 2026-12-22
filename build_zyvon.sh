@@ -3210,7 +3210,7 @@ if [ -f "$ISO_PATH" ]; then
     "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (bash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
     "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
-    "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; on the editions with the zyvon kernel, the kernel always comes with it",
+    "FAST UPDATES: pkx -Syu downloads a small update payload (tar.zst) instead of the full ISO; on the editions with the zyvon kernel, the kernel always comes with it",
     "$KERNEL_NOTE",
     "Minimal, bloat-free base — no window manager, no desktop environment; Rust TUI installer (zyvon-install)",
     "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)"

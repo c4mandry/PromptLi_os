@@ -57,9 +57,10 @@ notes = "\n".join(f"• {n}" for n in m.get("release_notes", []))
 body = (f"zyvon OS {version} — edition {edition} ({ename})\n\n"
         f"⚠ Experimental software.\n\n"
         f"Install: boot the ISO, log in as zyvon / zyvon, run `sudo zyvon-install`.\n"
-        f"Update an installed {edition}.x system: `sudo zyvon-update` (or `pkx -Syu`).\n"
+        f"Update an installed {edition}.x system: `sudo pkx -Syu`.\n"
         f"Kernel: {m.get('kernel_release') or 'Debian stable'}\n"
         f"Website: https://zyvon.download\n\n{notes}\n\n"
+        f"sha256 (ISO): {m.get('sha256', '')}\n"
         f"sha256 (update payload): {m.get('update_sha256', '')}\n")
 
 st, raw = req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
