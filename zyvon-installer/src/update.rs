@@ -577,9 +577,10 @@ fn free_bytes(path: &Path) -> Option<u64> {
 const MIB: u64 = 1024 * 1024;
 
 /// Room an update of `size` compressed bytes needs: the download in
-/// /var/tmp, and on / the unpacked files (payloads unpack to at most ~2.3x)
-/// plus an initramfs for a new kernel. Returns (where, needed, free) for the
-/// first place that is short.
+/// /var/tmp, and on / the unpacked files plus an initramfs for a new
+/// kernel (the 1.42/4.7 payloads: 124 MB unpack to 150 MB; the small
+/// edition 2/3 ones to at most 2.3x of a few MB). Returns (where, needed,
+/// free) for the first place that is short.
 fn space_shortfall(
     size: u64,
     var_tmp_free: u64,
@@ -587,7 +588,7 @@ fn space_shortfall(
     same_fs: bool,
 ) -> Option<(&'static str, u64, u64)> {
     let need_var = size + 64 * MIB;
-    let need_root = size.saturating_mul(3) + 256 * MIB;
+    let need_root = size.saturating_mul(2) + 128 * MIB;
     if same_fs {
         let need = need_var + need_root;
         return (root_free < need).then_some(("/", need, root_free));
@@ -1099,8 +1100,10 @@ hrw-r--r-- root/root         0 2026-12-21 22:17 usr/bin/b link to usr/bin/a\n\
         let (place, _, _) = space_shortfall(size, plenty, 300 * MIB, false).unwrap();
         assert_eq!(place, "/");
         // One filesystem: the download and the unpacked files add up.
-        assert!(space_shortfall(size, 700 * MIB, 700 * MIB, true).is_some());
-        assert!(space_shortfall(size, 700 * MIB, 700 * MIB, false).is_none());
+        assert!(space_shortfall(size, 500 * MIB, 500 * MIB, true).is_some());
+        assert!(space_shortfall(size, 500 * MIB, 500 * MIB, false).is_none());
+        // A full 4 GB install (about 700 MB free) can still update.
+        assert!(space_shortfall(size, 700 * MIB, 700 * MIB, true).is_none());
     }
 
     #[test]
