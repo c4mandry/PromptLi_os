@@ -148,12 +148,7 @@ fn run_installer(args: &[String]) -> i32 {
     // root. Fail early with a clear message instead of a cryptic
     // "sfdisk: cannot open /dev/...: permission denied" from deep in a run.
     // (No SUID/drop: just a friendly guard — run it with `sudo`.)
-    let euid = std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().unwrap_or(0))
-        .unwrap_or(0);
-    if euid != 0 {
+    if !is_root() {
         eprintln!("error: zyvon-install needs root (it partitions disks).");
         eprintln!("       Re-run with:  sudo zyvon-install{}", if args.is_empty() { "" } else { " <your options>" });
         return 1;
@@ -355,28 +350,32 @@ fn env_version() -> String {
 }
 
 fn print_usage() {
-    println!(
-        "zyvon OS installer\n\n\
-USAGE:\n\
-  zyvon-install                     Interactive guided TUI (offline)\n\
-  zyvon-install --disk sda [opts]   Unattended install\n\
-  zyvon-update (--check|--apply)    apt update/upgrade (same as pacman -Syu)\n\
-  zyvon-update --fix-identity       repair /etc/os-release when a Debian\n\
-                                       package overwrote the zyvon branding\n\
-OPTIONS:\n\
-  --disk <dev>         Target disk (e.g. sda)\n\
-  --hostname <name>    Hostname (default: zyvon)\n\
-  --user <user>        Username  (default: zyvon)\n\
-  --password <pass>    User password (default: zyvon)\n\
-  --root-password <p>  Root password (default: root login disabled)\n\
-  --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)\n\
-  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)\n\
-  --site <url>         Enrollment server (default: https://zyvon.download)\n\
-  --swap | --no-swap   Create a swap partition (default: swap on)\n\
-  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)\n\
-  --ssh                Enable sshd on the installed system (server-ready)\n\
-  --efi | --bios       Partition layout (default: detected from how the ISO booted)\n\
-  --version <ver>      Version to record\n\
-  -h, --help           Show this help\n"
+    // Plain lines: a `\` line continuation would also eat the indentation.
+    print!(
+        "\
+zyvon OS installer
+
+USAGE:
+  zyvon-install                     Interactive guided TUI (offline)
+  zyvon-install --disk sda [opts]   Unattended install
+  zyvon-update [--check]            update everything, like pkx -Syu
+                                    (--check: only look for a new release)
+  zyvon-update --fix-identity       repair /etc/os-release when a Debian
+                                    package overwrote the zyvon branding
+OPTIONS:
+  --disk <dev>         Target disk (e.g. sda)
+  --hostname <name>    Hostname (default: zyvon)
+  --user <user>        Username  (default: zyvon)
+  --password <pass>    User password (default: zyvon)
+  --root-password <p>  Root password (default: root login disabled)
+  --keymap <layout>    Console keymap: et, us, fi, de, … (default: us)
+  --timezone <tz>      e.g. Europe/Tallinn (default: UTC)
+  --site <url>         Enrollment server (default: https://zyvon.download)
+  --swap | --no-swap   Create a swap partition (default: swap on)
+  --drivers <list>     Driver groups: wifi,bluetooth,audio | all | none (default: wifi)
+  --ssh                Enable sshd on the installed system (server-ready)
+  --efi | --bios       Partition layout (default: detected from how the ISO booted)
+  -h, --help           Show this help
+"
     );
 }
