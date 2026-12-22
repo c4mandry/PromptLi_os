@@ -2945,6 +2945,16 @@ if [ "$EDITION" = 2 ]; then
         [ -f /usr/lib/systemd/system/\$u ] && systemctl enable --quiet \$u 2>/dev/null || true
     done
     echo "[✓] Edition 2 sshd enabled"
+else
+    # Editions 1, 3, 4: sshd off (the installer's --ssh turns it on).
+    # Debian's postinst enabled it while installing openssh-server. This
+    # must be systemctl disable: it keeps deb-systemd-helper's state files,
+    # so openssh-server upgrades see the unit as disabled and leave it off
+    # (deb-systemd-helper purge would make the next upgrade enable it again).
+    for u in ssh.service ssh.socket ssh-keygen.service sshd-keygen.service; do
+        [ -f /usr/lib/systemd/system/\$u ] && systemctl disable --quiet \$u 2>/dev/null || true
+    done
+    echo "[✓] Edition $EDITION: sshd off"
 fi
 
 # No SSH host keys in the image: every machine (live or installed) makes its

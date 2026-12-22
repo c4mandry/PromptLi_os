@@ -213,14 +213,13 @@ pub fn run_install(
     apply_drivers(target_dir, &opts.drivers);
 
     // ── sshd (--ssh / server edition): reachable out of the box ──
-    // Without --ssh, an install that keeps a guessable password gets sshd
-    // turned off: the image has it enabled (Debian's postinst), and anyone
-    // on the network could log in with the published preset.
+    // Without --ssh it is off, as the summary says, even when the image
+    // has it enabled (the images up to 1.42.1/2.6.1/3.6.1/4.7.1 do:
+    // Debian's postinst enables it in every edition).
     if opts.ssh {
         progress("Enabling sshd");
         enable_sshd(target_dir);
-    } else if weak_password(&opts.password, &opts.username).is_some() {
-        progress("Turning sshd off (the password is the preset)");
+    } else {
         disable_sshd(target_dir);
     }
 
