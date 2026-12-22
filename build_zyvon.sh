@@ -2601,6 +2601,13 @@ echo "  [*] Enabling systemd-networkd + resolved..."
 #    satisfiable, but the purge still removes both (dbus-broker depends on
 #    dbus-system-bus-common, resolved on a system bus), so both are
 #    reinstalled afterwards with no recommends (that would pull dbus back).
+# Remember which driver-group packages this edition's package list brought
+# in: the dbus purge removes them, and only those come back below (the
+# Server edition has no audio/Bluetooth group, so it gets none of them).
+DRV_BACK=""
+for p in bluez wireplumber pipewire pipewire-pulse alsa-utils; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q ' installed$' && DRV_BACK="$DRV_BACK $p"
+done
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dbus-broker 2>/dev/null || true
 DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq \
     live-config live-config-systemd live-config-doc \
@@ -2610,14 +2617,17 @@ apt-get autoremove -y -qq 2>/dev/null || true
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     dbus-broker systemd-resolved 2>/dev/null || true
 # The dbus purge above also removed the driver-group packages that hard-
-# depend on dbus (bluez, wireplumber, pipewire-pulse). Reinstall them so the
-# installer's offline driver selection actually has them to keep. bluez pulls
-# the `dbus` package back as a dependency — that's fine: the dbus.service
-# symlink below still points at dbus-broker, so the heavyweight dbus-daemon
-# never runs (binaries on disk only, zero RAM cost).
+# depend on dbus (bluez, wireplumber, pipewire-pulse). Reinstall the ones
+# this edition had (DRV_BACK) so the installer's offline driver selection
+# actually has them to keep. bluez pulls the `dbus` package back as a
+# dependency — that's fine: the dbus.service symlink below still points at
+# dbus-broker, so the heavyweight dbus-daemon never runs (binaries on disk
+# only, zero RAM cost).
+# shellcheck disable=SC2086 # DRV_BACK is a word list
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
-apt-mark manual bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
+    $DRV_BACK polkitd pkexec 2>/dev/null || true
+# shellcheck disable=SC2086
+apt-mark manual $DRV_BACK polkitd pkexec 2>/dev/null || true
 # polkit is D-Bus activated (trixie's polkit.service has no [Install]):
 # dbus-broker starts it the first time something asks, so it is not
 # started at boot (zyvon-boot-tune removes an older wants link).
