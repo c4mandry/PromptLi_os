@@ -125,9 +125,14 @@ grub_num() {
 
 boot_order() { efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p'; }
 
+# Runs on every boot (sync --boot): write BootOrder only when it changes,
+# not one firmware variable write per boot for an order that is already right.
 set_first() {
-    _rest=$(boot_order | tr ',' '\n' | grep -vix "$1" | paste -sd, -)
-    efibootmgr -q -o "$1${_rest:+,$_rest}" >/dev/null 2>&1
+    _sf_old=$(boot_order)
+    _rest=$(printf '%s\n' "$_sf_old" | tr ',' '\n' | grep -vix "$1" | paste -sd, -)
+    _sf_new="$1${_rest:+,$_rest}"
+    [ "$(printf '%s' "$_sf_new" | tr 'a-f' 'A-F')" = "$(printf '%s' "$_sf_old" | tr 'a-f' 'A-F')" ] && return 0
+    efibootmgr -q -o "$_sf_new" >/dev/null 2>&1
 }
 
 create_entry() {

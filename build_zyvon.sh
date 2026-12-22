@@ -1914,7 +1914,9 @@ cat > "$INCLUDES/etc/systemd/system/zyvon-mouse-setup.service" << 'X'
 [Unit]
 Description=zyvon OS: install the console mouse (gpm) when it is missing
 ConditionPathExists=!/usr/sbin/gpm
-Wants=network-online.target
+# After= only: a Wants= would put network-online.target into every boot,
+# although this unit is skipped wherever gpm exists (all current images).
+# The loop below waits for the internet by itself.
 After=network-online.target
 
 [Service]
@@ -2374,9 +2376,17 @@ chsh -s "$SHELL_BIN" root 2>/dev/null || true
 # No extra Python deps are needed at first boot.
 # AUR helpers (yay/paru) need the unversioned libalpm.so symlink — Debian
 # only ships libalpm.so.15 — and an initialized pacman db directory.
-ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1)
-if [ -n "$ALPM" ] && [ ! -e "${ALPM%.so.*}.so" ] && [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then
-    ln -sf "$ALPM" /usr/lib/x86_64-linux-gnu/libalpm.so
+# This runs during boot: check the link first (libalpm-dev ships it), then
+# the usual places; walk all of /usr/lib (17k entries) only as a last try.
+if [ ! -e /usr/lib/x86_64-linux-gnu/libalpm.so ]; then
+    ALPM=
+    for f in /usr/lib/x86_64-linux-gnu/libalpm.so.* /usr/lib/libalpm.so.*; do
+        [ -e "$f" ] && { ALPM=$f; break; }
+    done
+    [ -n "$ALPM" ] || ALPM=$(find /usr/lib -name 'libalpm.so.*' 2>/dev/null | head -1)
+    if [ -n "$ALPM" ] && [ ! -e "${ALPM%.so.*}.so" ]; then
+        ln -sf "$ALPM" /usr/lib/x86_64-linux-gnu/libalpm.so
+    fi
 fi
 mkdir -p /var/lib/pacman/local /var/lib/pacman/sync
 [ -f /var/lib/pacman/local/ALPM_DB_VERSION ] || echo 9 > /var/lib/pacman/local/ALPM_DB_VERSION
@@ -2473,6 +2483,13 @@ fi
 # Regenerate the console keymap cache from the XKB layout above.
 if command -v setupcon >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive setupcon --force --save 2>/dev/null || true
+    # console-setup.service redoes all of that at boot (setupcon --save:
+    # ckbcomp in perl, before zyvon-console-font and so before the login
+    # prompt) unless the cache is strictly newer than these two files. The
+    # squashfs gives every file written during the build the same mtime, so
+    # on the live system it never was. Date the two inputs back instead.
+    # Anything that edits them later gets a new mtime: rebuilt as before.
+    touch -d '2000-01-01 00:00:00 UTC' /etc/default/keyboard /etc/default/console-setup 2>/dev/null || true
 fi
 
 # ── AUR support: makedeb + mist (install AUR packages on Debian) ──
@@ -2591,6 +2608,13 @@ echo "  [*] Enabling systemd-networkd + resolved..."
 #    satisfiable, but the purge still removes both (dbus-broker depends on
 #    dbus-system-bus-common, resolved on a system bus), so both are
 #    reinstalled afterwards with no recommends (that would pull dbus back).
+# Remember which driver-group packages this edition's package list brought
+# in: the dbus purge removes them, and only those come back below (the
+# Server edition has no audio/Bluetooth group, so it gets none of them).
+DRV_BACK=""
+for p in bluez wireplumber pipewire pipewire-pulse alsa-utils; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q ' installed$' && DRV_BACK="$DRV_BACK $p"
+done
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dbus-broker 2>/dev/null || true
 DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq \
     live-config live-config-systemd live-config-doc \
@@ -2600,14 +2624,17 @@ apt-get autoremove -y -qq 2>/dev/null || true
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     dbus-broker systemd-resolved 2>/dev/null || true
 # The dbus purge above also removed the driver-group packages that hard-
-# depend on dbus (bluez, wireplumber, pipewire-pulse). Reinstall them so the
-# installer's offline driver selection actually has them to keep. bluez pulls
-# the `dbus` package back as a dependency — that's fine: the dbus.service
-# symlink below still points at dbus-broker, so the heavyweight dbus-daemon
-# never runs (binaries on disk only, zero RAM cost).
+# depend on dbus (bluez, wireplumber, pipewire-pulse). Reinstall the ones
+# this edition had (DRV_BACK) so the installer's offline driver selection
+# actually has them to keep. bluez pulls the `dbus` package back as a
+# dependency — that's fine: the dbus.service symlink below still points at
+# dbus-broker, so the heavyweight dbus-daemon never runs (binaries on disk
+# only, zero RAM cost).
+# shellcheck disable=SC2086 # DRV_BACK is a word list
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
-apt-mark manual bluez wireplumber pipewire pipewire-pulse alsa-utils polkitd pkexec 2>/dev/null || true
+    $DRV_BACK polkitd pkexec 2>/dev/null || true
+# shellcheck disable=SC2086
+apt-mark manual $DRV_BACK polkitd pkexec 2>/dev/null || true
 # polkit is D-Bus activated (trixie's polkit.service has no [Install]):
 # dbus-broker starts it the first time something asks, so it is not
 # started at boot (zyvon-boot-tune removes an older wants link).
@@ -2935,6 +2962,14 @@ fi
 # own on sshd's first start (ssh.service.d/zyvon-hostkeys.conf). Keys baked
 # in here would be shared by every install made from this ISO.
 rm -f /etc/ssh/ssh_host_*
+
+# Last step: mark /etc and /var as up to date for this /usr. Without the
+# /etc/.updated and /var/.updated stamps, ConditionNeedsUpdate= is true on
+# every live boot (the overlay starts empty) and on an install's first boot,
+# so ldconfig, the journal catalog rebuild and sysusers run before
+# sysinit.target although dpkg's triggers already did that work here. The
+# stamps carry /usr's mtime, and the squashfs gives both the same time.
+/usr/lib/systemd/systemd-update-done 2>/dev/null || echo "[!] systemd-update-done failed"
 EOF
 chmod +x config/hooks/normal/9999-zyvon-customize.hook.chroot
 
