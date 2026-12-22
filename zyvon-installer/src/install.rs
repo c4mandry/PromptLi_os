@@ -195,6 +195,7 @@ pub fn run_install(
 
     // ── Basic system configuration ───────────────────────
     progress("Writing configuration");
+    remove_live_only_files(target_dir);
     write_hostname(target_dir, &opts.hostname)?;
     write_fstab(target_dir, &parts)?;
     write_keymap(target_dir, &opts.keymap)?;
@@ -424,6 +425,17 @@ fn enable_sshd(root: &Path) {
         "chroot",
         &[root.to_str().unwrap_or(""), "/usr/bin/ssh-keygen", "-A"],
     );
+}
+
+/// Files that belong to the live session only. zyvon-live.conf stops SSH
+/// password logins for the live account (its password is published); the
+/// installed system has the user's own account and password instead.
+const LIVE_ONLY_FILES: &[&str] = &["etc/ssh/sshd_config.d/zyvon-live.conf"];
+
+fn remove_live_only_files(root: &Path) {
+    for f in LIVE_ONLY_FILES {
+        let _ = std::fs::remove_file(root.join(f));
+    }
 }
 
 /// Turn sshd off on the target the way `systemctl disable ssh` does: remove
@@ -872,6 +884,23 @@ mod password_tests {
         assert!(!sys.join("sockets.target.wants/ssh.socket").is_symlink());
         assert!(!sys.join("sshd.service").is_symlink());
         assert!(sys.join("multi-user.target.wants/gpm.service").is_symlink());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn live_only_sshd_dropin_is_removed() {
+        use super::remove_live_only_files;
+        let root = std::env::temp_dir().join(format!("zyvon-live-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let d = root.join("etc/ssh/sshd_config.d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("zyvon-live.conf"), "Match User zyvon\n").unwrap();
+        std::fs::write(d.join("50-local.conf"), "Port 2222\n").unwrap();
+
+        remove_live_only_files(&root);
+
+        assert!(!d.join("zyvon-live.conf").exists());
+        assert!(d.join("50-local.conf").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

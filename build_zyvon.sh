@@ -576,6 +576,22 @@ ExecStartPre=/usr/bin/ssh-keygen -A
 ExecStartPre=/usr/sbin/sshd -t
 X
 
+# ── sshd on the live ISO: no password logins for the live account ──
+# Its password (zyvon) is published and it is in sudo: with sshd running
+# (Debian enables it in every edition), anyone on the network could log in
+# and become root. Live session only: the installer deletes this file, and
+# the update payload never carries it.
+mkdir -p "$INCLUDES/etc/ssh/sshd_config.d"
+cat > "$INCLUDES/etc/ssh/sshd_config.d/zyvon-live.conf" << 'X'
+# zyvon OS live session only (the installer deletes this file).
+# The live account's password is published, so sshd takes no password for
+# it. To log in over SSH: set your own with passwd, delete this file, then
+# run: sudo systemctl reload ssh
+Match User zyvon
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+X
+
 # ── Fast boot on installed systems (every edition) ──
 # zyvon-boot-tune: small initramfs (no GPU/WiFi firmware), no GRUB menu or
 # wait, the EFI partition mounted on use, no boot-time jobs, one firmware
