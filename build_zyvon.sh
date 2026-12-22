@@ -1908,7 +1908,8 @@ X
 # logos rendered as rows of diamonds). Edition 2 ships no btop/fastfetch,
 # so its "letters" fonts spend those slots on letters instead: every
 # European Latin letter, Cyrillic and Greek. Built by
-# tools/console/mkfont.py; used by console-setup AND systemd-vconsole.
+# tools/console/mkfont.py; loaded by console-setup (16) and
+# zyvon-console-font (the size for the screen).
 FONTSET=""
 [ "$EDITION" = 2 ] && FONTSET="-letters"
 for _fs in 16 24 32; do
@@ -1938,6 +1939,7 @@ if [ -n "${1:-}" ]; then
     echo "$1" > "$CONF"
 fi
 WANT=$(cat "$CONF" 2>/dev/null || echo auto)
+CHOICE=$WANT
 if [ "$WANT" = auto ]; then
     # Aim for roughly 160-240 columns: 8x16 below 1900 px, 12x24 on
     # 1080p/1440p (160 / 213 columns), 16x32 from 3200 px (4K: 240).
@@ -1952,7 +1954,10 @@ if [ "$WANT" = auto ]; then
     done
 fi
 FONT=/usr/share/consolefonts/zyvon$WANT.psf.gz
-[ "$(id -u)" = 0 ] || exit 0
+if [ "$(id -u)" != 0 ]; then
+    echo "Console font: zyvon$WANT ($CHOICE). Change it: sudo zyvon-console-font 16|24|32|auto"
+    exit 0
+fi
 for t in 1 2 3 4 5 6; do
     [ -e /dev/tty$t ] || continue
     [ -f "$FONT" ] && setfont -C /dev/tty$t "$FONT" 2>/dev/null
