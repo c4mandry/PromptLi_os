@@ -15,7 +15,7 @@
 # rate at the current resolution (X often starts at 60 Hz), unless
 # ~/.config/zyvon/keep-refresh-rate exists. `zyvon-session refresh` does
 # only that; sessions from a login screen (duxdm, lightdm, …) run it through
-# /etc/X11/Xsession.d/45zyvon-refresh.
+# /etc/X11/Xsession.d/38zyvon-refresh.
 set -u
 
 XS=/usr/share/xsessions

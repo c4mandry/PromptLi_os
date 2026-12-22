@@ -83,6 +83,7 @@ real_names() {
 # name once.
 scan() {
     if nm; then
+        [ "$(nmcli radio wifi 2>/dev/null)" != disabled ] || die "Wi-Fi is off: zyvon-wifi on"
         nmcli -t -f SIGNAL,SECURITY,SSID device wifi list --rescan yes 2>/dev/null | awk -F: '
             { n = $0; sub(/^[^:]*:[^:]*:/, "", n); gsub(/\\:/, ":", n); if (n == "" || (n in s)) next; s[n] = 1
               printf "%d\t%s\t%s\n", $1, ($2 == "" || $2 == "--") ? "open" : ($2 ~ /802\.1X/) ? "enterprise" : "wpa", n }'
