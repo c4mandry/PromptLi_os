@@ -523,22 +523,31 @@ fn finish_release_layer() {
                if [ -f /etc/zyvon/bashrc ] && { [ "$ED" = 1 ] || [ "$ED" = 3 ]; }; then
                    for h in /root /home/*; do
                        [ -d "$h" ] || continue
-                       own=$(stat -c %U:%G "$h")
-                       if ! grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
-                           if [ -f "$h/.bashrc" ]; then
-                               printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' >> "$h/.bashrc"
+                       # Everything in a home is read and written as its
+                       # owner, never as root: a symlink left in a home
+                       # would aim root's writes (and the old chown) at any
+                       # file, e.g. /etc/shadow or /etc/ld.so.preload.
+                       uid=$(stat -c %u "$h"); gid=$(stat -c %g "$h")
+                       if [ "$uid" = 0 ]; then
+                           [ "$h" = /root ] || continue
+                           as=""
+                       else
+                           as="setpriv --reuid=$uid --regid=$gid --clear-groups --"
+                       fi
+                       if ! $as grep -qs '/etc/zyvon/bashrc' "$h/.bashrc"; then
+                           if $as test -f "$h/.bashrc"; then
+                               printf '\n# zyvon OS: shared bash setup (prompt, history, completion)\n[ -f /etc/zyvon/bashrc ] && . /etc/zyvon/bashrc\n' \
+                                   | $as tee -a "$h/.bashrc" >/dev/null
                            else
-                               cp /etc/skel/.bashrc "$h/.bashrc"
+                               $as cp /etc/skel/.bashrc "$h/.bashrc"
                            fi
-                           chown "$own" "$h/.bashrc"
                        fi
-                       if [ ! -f "$h/.profile" ] && [ ! -f "$h/.bash_profile" ] && [ -f /etc/skel/.profile ]; then
-                           cp /etc/skel/.profile "$h/.profile"; chown "$own" "$h/.profile"
+                       if ! $as test -f "$h/.profile" && ! $as test -f "$h/.bash_profile" && [ -f /etc/skel/.profile ]; then
+                           $as cp /etc/skel/.profile "$h/.profile"
                        fi
-                       if [ -s "$h/.zsh_history" ] && [ ! -s "$h/.bash_history" ]; then
-                           tr -d '\000' < "$h/.zsh_history" | sed -E 's/^: [0-9]+:[0-9]+;//' \
-                               | awk 'length($0) < 4096' > "$h/.bash_history"
-                           chown "$own" "$h/.bash_history"
+                       if $as test -s "$h/.zsh_history" && ! $as test -s "$h/.bash_history"; then
+                           $as cat "$h/.zsh_history" | tr -d '\000' | sed -E 's/^: [0-9]+:[0-9]+;//' \
+                               | awk 'length($0) < 4096' | $as tee "$h/.bash_history" >/dev/null
                        fi
                    done
                    dpkg -s bash-completion >/dev/null 2>&1 || \
