@@ -64,13 +64,3 @@ pub fn run_capture_combined(cmd: &str, args: &[&str]) -> String {
         Err(e) => format!("(error running `{}`: {})", cmd, e),
     }
 }
-
-/// Check whether a command exists on PATH.
-#[allow(dead_code)]
-pub fn has(cmd: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {} >/dev/null 2>&1", cmd)])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}

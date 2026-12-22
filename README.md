@@ -11,10 +11,10 @@ that branch's `VERSION` file says which release it builds.
 
 | Branch | Edition | Shell | Kernel |
 |--------|---------|-------|--------|
-| `1.x`  | Fun     | zsh   | zyvon 7.3.5 (baseline x86-64) |
-| `2.x`  | Server  | dash  | Debian stable, sshd ready |
-| `3.x`  | Stable  | zsh   | Debian stable, full drivers |
-| `4.x`  | Fast    | fish  | zyvon 7.3.5, fast-boot profile |
+| `1.x`  | Fun     | bash  | zyvon 7.3.8 (baseline x86-64) |
+| `2.x`  | Server  | bash  | Debian stable, sshd ready, no console terminal (foot/cage) |
+| `3.x`  | Stable  | bash  | Debian stable, full drivers |
+| `4.x`  | Fast    | fish  | zyvon 7.3.8, direct EFI-stub boot (GRUB as fallback) |
 
 `main` is shared development and has no `VERSION` file. Work lands on `main`,
 then each edition branch merges `main` and bumps its own `VERSION`.
@@ -53,8 +53,8 @@ sudo ./build_zyvon.sh              # or: sudo env VERSION=2.3.0 ./build_zyvon.sh
 Output goes to `ZYVON_OUTPUT_DIR` (default `~/zyvon-os-output`). The
 build refuses to write into `output/`, which is the live website directory:
 stage into `/var/tmp/output*` and copy the release in afterwards. Editions 1 and 4
-bundle `output/kernel/linux-image-7.3.8-zyvon_7.3.8-1_amd64.deb` unless
-`ZYVON_KERNEL_DEB` is set.
+bundle `output/kernel/linux-image-7.3.8-zyvon_7.3.8-2_amd64.deb` unless
+`ZYVON_KERNEL_DEB` is set (`ZYVON_KERNEL_DEB=` builds them with Debian's kernel).
 
 ## Test
 

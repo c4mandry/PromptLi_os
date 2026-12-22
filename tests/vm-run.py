@@ -82,7 +82,8 @@ shot("01-boot")
 type_text("zyvon", sleep=4)          # login
 type_text("zyvon", sleep=8)          # password
 shot("02-login")
-type_text("sudo zyvon-install --disk vda --hostname testbox --user zyvon --password zyvon --no-swap --bios", sleep=2)
+# Not the published preset: edition 2 (sshd on) refuses that password.
+type_text("sudo zyvon-install --disk vda --hostname testbox --user zyvon --password zyvon-test --no-swap --bios", sleep=2)
 print("[*] installer launched; waiting…")
 time.sleep(240)
 shot("03-install")
@@ -96,7 +97,7 @@ qemu("c", cdrom=False)
 wait_boot(40)
 shot("05-boot-disk")
 type_text("zyvon", sleep=4)
-type_text("zyvon", sleep=10)
+type_text("zyvon-test", sleep=10)
 shot("06-login-disk")
 
 # ── Phase 3: package matrix ─────────────────────────────────────────
