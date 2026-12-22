@@ -720,6 +720,10 @@ ln -sf /etc/systemd/system/zyvon-boot-tune.timer \
 # internet, its service only where kernel modules are built (NVIDIA).
 install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-driver" "$INCLUDES/usr/local/bin/zyvon-driver"
 install -D -m 755 "$SCRIPT_DIR_REPO/tools/prime-run" "$INCLUDES/usr/local/bin/prime-run"
+# zyvon-wifi: join a Wi-Fi network from a list (wpa_supplicant + networkd,
+# both in the image). Before, Wi-Fi needed NetworkManager, and that needed a
+# cable to be downloaded.
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-wifi" "$INCLUDES/usr/local/bin/zyvon-wifi"
 mkdir -p "$INCLUDES/usr/share/zyvon/drivers" "$INCLUDES/etc/apt/sources.list.d" \
     "$INCLUDES/etc/systemd/system/multi-user.target.wants"
 install -m 644 "$SCRIPT_DIR_REPO"/tools/drivers/* "$INCLUDES/usr/share/zyvon/drivers/"
@@ -3624,7 +3628,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/multi-user.target.wants/zyvon-migrate.service \
   usr/local/sbin/zyvon-boot-tune etc/systemd/system/zyvon-boot-tune.service \
   etc/systemd/system/zyvon-boot-tune.timer etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer \
-  usr/local/bin/zyvon-driver usr/local/bin/prime-run etc/systemd/system/zyvon-driver.service \
+  usr/local/bin/zyvon-driver usr/local/bin/prime-run usr/local/bin/zyvon-wifi etc/systemd/system/zyvon-driver.service \
   etc/systemd/system/multi-user.target.wants/zyvon-driver.service \
   usr/share/zyvon usr/share/pixmaps/zyvon.svg usr/share/icons/hicolor/scalable/apps/zyvon.svg \
   usr/local/bin/zyvon-fetch usr/local/bin/zyvon-tips usr/local/bin/zyvon-logo etc/zyvon/tips etc/zyvon/foot.ini \
