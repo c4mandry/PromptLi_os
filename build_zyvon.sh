@@ -2858,13 +2858,13 @@ ln -sf /etc/systemd/system/zyvon-cursor.service \
 
 # ── Default user: created at build time (not first boot) ──
 echo "  [*] Creating default user 'zyvon'..."
+# (Its shell and root's are set at the end of this hook, from the edition.)
 if ! id zyvon >/dev/null 2>&1; then
-    useradd -m -s "$DEFAULT_SHELL" -G sudo,netdev,video zyvon
+    useradd -m -G sudo,netdev,video zyvon
     echo 'zyvon:zyvon' | chpasswd
     cp -r /etc/skel/. /home/zyvon/ 2>/dev/null || true
     chown -R zyvon:zyvon /home/zyvon
 fi
-chsh -s "$DEFAULT_SHELL" root 2>/dev/null || true
 
 # ── Optional custom kernel (opt-in via ZYVON_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
@@ -2900,7 +2900,8 @@ fi
 # ── Permissions ─────────────────────────────────────────
 echo "  [*] Fixing permissions..."
 chown -R root:root /opt/zyvon
-chmod +x /usr/local/bin/zyvon /usr/local/bin/locakhost
+chmod +x /usr/local/bin/zyvon
+[ ! -e /usr/local/bin/locakhost ] || chmod +x /usr/local/bin/locakhost
 chmod +x /usr/local/bin/pacman /usr/local/bin/zyvon-term
 # Native AUR integration: makepkg shim, apt hooks that keep the libalpm
 # databases (local + zyvon-debian sync repo) in sync, the Debian makepkg
