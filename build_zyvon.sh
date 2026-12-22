@@ -449,15 +449,20 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 # 2. Restore tools: live ISO first, else download the ISO.
 SQS=""
 [ -f /run/live/medium/live/filesystem.squashfs ] && SQS=/run/live/medium/live/filesystem.squashfs
+W=""
 if [ -z "$SQS" ]; then
-    ISO=/var/tmp/zyvon-restore.iso
-    MNT=/var/tmp/pl-iso-mnt
+    # A private work dir: under a fixed name in /var/tmp any local user
+    # could put their own ISO first, and it was mounted and unpacked over /.
+    W=$(mktemp -d /var/tmp/zyvon-norm.XXXXXX)
+    trap 'umount "$W/mnt" 2>/dev/null; rm -rf "$W"' EXIT
+    ISO="$W/zyvon.iso"
+    MNT="$W/mnt"
     echo "Downloading zyvon OS ISO to restore tools ..."
     # This machine's own edition — never another edition's ISO.
     ED=$(sed -n 's/^VARIANT_ID=edition-//p' /etc/os-release 2>/dev/null)
     URL="https://zyvon.download/api/os/iso?edition=${ED:-1}"
-    curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL" || true
-    if [ -s "$ISO" ]; then
+    # Only a download that succeeded is used.
+    if curl -fL --retry 2 -o "$ISO" "$URL" || wget -O "$ISO" "$URL"; then
         mkdir -p "$MNT"
         mount -o loop,ro "$ISO" "$MNT" 2>/dev/null || true
         [ -f "$MNT/live/filesystem.squashfs" ] && SQS="$MNT/live/filesystem.squashfs"
@@ -472,8 +477,10 @@ if [ -n "$SQS" ]; then
         /usr/local/bin/zyvon /usr/local/bin/zyvon-term \
         /usr/local/bin/zyvon-kb 2>/dev/null || true
 fi
-umount /var/tmp/pl-iso-mnt 2>/dev/null || true
-rm -rf /var/tmp/pl-iso-mnt /var/tmp/zyvon-restore.iso
+if [ -n "$W" ]; then
+    umount "$W/mnt" 2>/dev/null || true
+    rm -rf "$W"
+fi
 
 # 3. The login shell is never changed here (bash on 1/2/3, fish on 4 —
 #    FAST mode leaves it alone too).
