@@ -52,11 +52,15 @@ if [ -z "${ZYVON_KERNEL_DEB+set}" ]; then
             # The baseline (-march=x86-64) build; other .debs there are older
             # or CPU-specific experiments.
             _kdeb="$(dirname "$0")/output/kernel/${ZYVON_KERNEL_DEB_NAME:-linux-image-7.3.8-zyvon_7.3.8-2_amd64.deb}"
-            [ -f "$_kdeb" ] || _kdeb=""
-            if [ -n "$_kdeb" ]; then
-                ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
-                echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")"
-            fi ;;
+            if [ ! -f "$_kdeb" ]; then
+                # Going on would quietly give this edition Debian's kernel.
+                echo "error: edition $EDITION ships the zyvon kernel, but $_kdeb is missing." >&2
+                echo "       Set ZYVON_KERNEL_DEB=/path/to/linux-image-*-zyvon_*.deb," >&2
+                echo "       or ZYVON_KERNEL_DEB= to build with Debian's kernel." >&2
+                exit 2
+            fi
+            ZYVON_KERNEL_DEB=$(cd "$(dirname "$_kdeb")" && pwd)/$(basename "$_kdeb")
+            echo "[i] edition $EDITION: using the zyvon kernel $(basename "$_kdeb")" ;;
     esac
 fi
 # Set to 1 when ZYVON_KERNEL_DEB bundles a custom kernel — the update
