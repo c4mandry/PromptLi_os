@@ -230,7 +230,32 @@ fn apt(argv: &[&str]) -> i32 {
 }
 
 fn apt_update() -> i32 {
-    apt(&["update"])
+    let rc = apt(&["update"]);
+    if rc == 0 {
+        let _ = std::fs::create_dir_all("/var/lib/zyvon");
+        let _ = std::fs::write(LISTS_STAMP, b"");
+    }
+    rc
+}
+
+/// Touched after every successful apt update. The lists' own file times
+/// are the servers' Last-Modified dates: old for a quiet repository, and
+/// one repository dates its index in the year 2446, which made every
+/// install refresh the lists first (pkx counted a future time as stale).
+const LISTS_STAMP: &str = "/var/lib/zyvon/apt-lists-refreshed";
+
+/// Are the package lists older than a week? pkx's own stamp decides; a
+/// system without one goes by the newest index file, where a time in the
+/// future counts as now.
+fn lists_stale(
+    now: std::time::SystemTime,
+    stamp: Option<std::time::SystemTime>,
+    newest: Option<std::time::SystemTime>,
+) -> bool {
+    stamp
+        .or(newest)
+        .map(|t| now.duration_since(t).unwrap_or_default().as_secs() > 7 * 24 * 60 * 60)
+        .unwrap_or(true)
 }
 
 /// Install the tools a backend needs. Returns false when apt could not
@@ -532,6 +557,7 @@ fn preflight() {
         let _ = run(&["dpkg", "--configure", "-a"], false);
         let _ = apt(&["install", "-f"]);
     }
+    let now = std::time::SystemTime::now();
     let mut newest: Option<std::time::SystemTime> = None;
     let mut has_lists = false;
     if let Ok(rd) = std::fs::read_dir("/var/lib/apt/lists") {
@@ -549,13 +575,10 @@ fn preflight() {
             }
         }
     }
+    let stamp = std::fs::metadata(LISTS_STAMP).and_then(|m| m.modified()).ok();
     // Stale lists make a package look absent from Debian, which used to
     // send installs down the AUR path for no reason. Refresh after a week.
-    let stale = newest
-        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-        .map(|age| age.as_secs() > 7 * 24 * 60 * 60)
-        .unwrap_or(true);
-    if !has_lists || stale {
+    if !has_lists || lists_stale(now, stamp, newest) {
         println!("[prep] apt lists are missing or stale — refreshing…");
         let _ = apt_update();
     }
@@ -2372,6 +2395,18 @@ mod tests {
             assert!(gone(new).is_none(), "{new} is gone");
             assert!(!SUCCESSORS[..i].iter().any(|(o, _, _)| o == old), "{old} twice");
         }
+    }
+
+    #[test]
+    fn package_lists_age() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 * 86400);
+        let days = |d: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(d * 86400));
+        assert!(!lists_stale(now, days(99), days(10)), "the stamp decides");
+        assert!(lists_stale(now, days(80), days(99)), "an old stamp is stale");
+        assert!(!lists_stale(now, None, days(98)));
+        assert!(lists_stale(now, None, days(50)));
+        assert!(!lists_stale(now, None, days(200_000)), "a future index time is not stale");
+        assert!(lists_stale(now, None, None));
     }
 
     #[test]
