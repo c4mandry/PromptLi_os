@@ -62,6 +62,22 @@ pub fn os_release_value(content: &str, key: &str) -> Option<String> {
     })
 }
 
+/// The edition number of this machine (VARIANT_ID=edition-N), from the
+/// guard copy first: Debian's base-files can overwrite /etc/os-release.
+pub fn local_edition() -> Option<String> {
+    ["/etc/zyvon/zyvon-os-release", "/etc/os-release"]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .find_map(|c| edition_of_os_release(&c))
+}
+
+/// `N` of `VARIANT_ID=edition-N` in an os-release style file.
+pub fn edition_of_os_release(content: &str) -> Option<String> {
+    let v = os_release_value(content, "VARIANT_ID")?;
+    let n = v.strip_prefix("edition-")?;
+    (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| n.to_string())
+}
+
 /// The order of authority described above (pure, for the tests).
 fn version_from_sources(
     profile_sh: Option<&str>,
@@ -196,5 +212,15 @@ mod tests {
         assert_eq!(os_release_value(c, "VERSION_ID").as_deref(), Some("4.7.1"));
         assert_eq!(os_release_value(c, "VERSION").as_deref(), Some("4.7.1 (Fast) norm"));
         assert_eq!(os_release_value(c, "ID"), None);
+    }
+
+    #[test]
+    fn edition_from_os_release() {
+        let c = "NAME=\"zyvon OS\"\nVERSION_ID=\"4.7.1\"\nVARIANT_ID=edition-4\n";
+        assert_eq!(edition_of_os_release(c).as_deref(), Some("4"));
+        assert_eq!(edition_of_os_release("VARIANT_ID=\"edition-2\"\n").as_deref(), Some("2"));
+        assert_eq!(edition_of_os_release("VARIANT_ID=server\n"), None);
+        assert_eq!(edition_of_os_release("VARIANT_ID=edition-\n"), None);
+        assert_eq!(edition_of_os_release("ID=debian\nVERSION_ID=\"13\"\n"), None);
     }
 }
