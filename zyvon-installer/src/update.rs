@@ -221,7 +221,9 @@ pub fn run_apply(state: Option<InstallState>, _dest: &str) -> io::Result<i32> {
                 if let Err(e) = r {
                     eprintln!("warning: zyvon release upgrade failed: {e}");
                     eprintln!("       apt packages were updated; run `sudo pkx -Syu` again to retry the release upgrade.");
-                    return Ok(0);
+                    // Not 0: pkx and the pacman wrapper report the failed
+                    // release layer, and scripts must see it too.
+                    return Ok(1);
                 }
                 println!("✓ zyvon OS updated to {latest}. Reboot to finish.");
             } else if let Err(e) = r {
