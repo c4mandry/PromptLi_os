@@ -204,6 +204,7 @@ systemd|systemd|libsystemd-dev
 systemd-libs|libsystemd0 libudev1|libsystemd-dev libudev-dev
 util-linux|util-linux|-
 util-linux-libs|libuuid1 libblkid1 libmount1|uuid-dev libblkid-dev libmount-dev
+libutil-linux|libuuid1 libblkid1 libmount1|uuid-dev libblkid-dev libmount-dev
 pam|libpam0g|libpam0g-dev
 libcap|libcap2|libcap-dev
 libseccomp|libseccomp2|libseccomp-dev
@@ -329,6 +330,9 @@ mpv|mpv libmpv2|libmpv-dev
 gstreamer|libgstreamer1.0-0|libgstreamer1.0-dev
 gst-plugins-base-libs|libgstreamer-plugins-base1.0-0|libgstreamer-plugins-base1.0-dev
 qt5-base|libqt5core5t64 libqt5gui5t64 libqt5widgets5t64|qtbase5-dev
+qt5-webchannel|libqt5webchannel5 qml-module-qtwebchannel|libqt5webchannel5-dev
+qt5-webengine|libqt5webengine5 libqt5webenginecore5 libqt5webenginewidgets5|qtwebengine5-dev
+qt5-location|libqt5positioning5 libqt5location5|qtpositioning5-dev qtlocation5-dev
 qt6-base|libqt6core6t64 libqt6gui6 libqt6widgets6|qt6-base-dev
 qt6-declarative|qml6-module-qtquick|qt6-declarative-dev
 boost|-|libboost-all-dev
@@ -352,6 +356,10 @@ python-pillow|python3-pil|-
 python-gobject|python3-gi|-
 python-pyqt5|python3-pyqt5|-
 python-pyqt6|python3-pyqt6|-
+pyside6|python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets|libpyside6-dev
+pyside2|python3-pyside2.qtcore python3-pyside2.qtgui python3-pyside2.qtwidgets|libpyside2-dev
+libopenshot|libopenshot25t64 python3-openshot|libopenshot-dev
+cmark|cmark libcmark0.30.2|libcmark-dev
 python-opengl|python3-opengl|-
 nodejs|nodejs|-
 npm|npm|-
@@ -403,6 +411,11 @@ hicolor-icon-theme|hicolor-icon-theme|-
 desktop-file-utils|desktop-file-utils|-
 shared-mime-info|shared-mime-info|-
 xdg-utils|xdg-utils|-
+librsvg|librsvg2-2|librsvg2-dev librsvg2-bin
+libicns|libicns1|libicns-dev icnsutils
+dictd|dictd|dictzip
+highway|libhwy1t64|libhwy-dev
+org.freedesktop.secrets|gnome-keyring|-
 MAP
 }
 
@@ -804,12 +817,14 @@ aur_field() { jq -r --arg k "$2" '.[$k] // empty | if type == "array" then .[] e
 # virtual name: an app needing "vulkan-driver" got nvidia-utils-beta (the
 # most voted provider), which installed NVIDIA's userspace, Xorg driver
 # and modprobe rules on a machine without NVIDIA graphics.
+# Nor an SELinux rebuild of a system package: via-bin's "libutil-linux"
+# picked util-linux-libs-selinux, a from-source util-linux.
 aur_provider() {
     aur_info "$1" && { printf '%s' "$1"; return 0; }
     _j=$(aur_get "$AUR_URL/rpc/v5/search/$(urlenc "$1")?by=provides") || return 1
     _p=$(printf '%s' "$_j" | jq -r --arg n "$1" '
         [.results[] | select(.OutOfDate == null)
-            | select(.Name | test("^(nvidia|lib32-|linux($|-)|amdgpu-pro|amdvlk|mesa)|-dkms($|-)|firmware") | not)] as $r
+            | select(.Name | test("^(nvidia|lib32-|linux($|-)|amdgpu-pro|amdvlk|mesa)|-dkms($|-)|firmware|-selinux($|-)") | not)] as $r
         | ([$r[] | select(.Name == $n + "-bin")] + ($r | sort_by(-.NumVotes)))
         | .[0].Name // empty' 2>/dev/null)
     [ -n "$_p" ] || return 1
@@ -888,6 +903,13 @@ plan_dep() {
         go|go-tools|go-pie) echo go >> "$WORK/flags" ;;
         *.so|*.so.[0-9]*)
             ldconfig -p 2>/dev/null | grep -q "^[[:space:]]*${_dn%%.so*}\.so" && return 0
+            _pk=$(soname_dep_packages "$_dn" "$_kind")
+            if [ -n "$_pk" ]; then
+                log "   $_dn (library) → Debian $(printf '%s\n' "$_pk" | join_list)"
+                # shellcheck disable=SC2086
+                add_apt $_pk
+                return 0
+            fi
             ;;
     esac
     if [ "$_kind" = build ]; then
@@ -1255,6 +1277,108 @@ soname_packages() {
         ($1 in k) && !(k[$1] in seen) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print k[$1], p; seen[k[$1]] = 1 }'
 }
 
+# soname_dep_packages <libfoo.so[.N]> <runtime|build>: the Debian package
+# that ships a library an Arch package names as a dependency (aseprite
+# needs "libgif.so": that is libgif7, and libgif-dev for a build), so the
+# AUR's from-source copy (giflib-git) is not built instead.
+soname_dep_packages() {
+    [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 0
+    contents_fetch 2>/dev/null || return 0
+    zcat "$CONTENTS" 2>/dev/null | awk -v so="$1" -v kind="$2" '
+        function pkg(p) { sub(/,.*/, "", p); sub(/.*\//, "", p); return p }
+        {
+            f = $1
+            if (!sub(/^(usr\/)?lib\/(x86_64-linux-gnu\/)?/, "", f) || index(f, "/")) next
+            if (f == so) { exact = pkg($NF); next }
+            if (index(f, so ".") == 1 && substr(f, length(so) + 2) ~ /^[0-9][0-9.]*$/ \
+                && (rt == "" || length(f) < rtlen)) { rt = pkg($NF); rtlen = length(f) }
+        }
+        END {
+            if (so ~ /\.so\.[0-9]/) { if (exact != "") print exact; exit }
+            if (rt != "") print rt
+            if (kind == "build" && exact != "" && exact != rt) print exact
+        }'
+}
+
+# code_deps_packages <root>: Debian packages that the package's own Python
+# or JavaScript code imports and that Arch ships inside a library package,
+# so no Arch dependency names them on Debian:
+#  * GObject typelibs: gi.require_version("Secret", "1") needs
+#    gir1.2-secret-1 (Arch's libsecret has it; bottles quit with
+#    "Namespace Secret not available");
+#  * PySide modules: Arch's one pyside6 is ~60 Debian packages
+#    (protonup-qt quit with "No module named 'PySide6.QtCore'").
+code_deps_packages() {
+    local _hits _want _p _tls _found _t _k _a _b _m
+    _hits=$(find "$1" -path "$1/DEBIAN" -prune -o -type f -size -2M \
+            \( -name '*.py' -o -name '*.js' -o -path '*/bin/*' \) -print0 2>/dev/null \
+        | xargs -0 -r grep -hoIE "require_version\(['\"][A-Za-z0-9]+['\"], *['\"][0-9.]+['\"]|gi://[A-Za-z0-9]+\?version=[0-9.]+|(from|import) +PySide[26](\.Qt[A-Za-z0-9]+| +import +[A-Za-z0-9_, ]+)" 2>/dev/null \
+        | sort -u)
+    [ -n "$_hits" ] || return 0
+    _want=$(printf '%s\n' "$_hits" | sed -nE \
+        -e "s/^require_version\(['\"]([A-Za-z0-9]+)['\"], *['\"]([0-9.]+)['\"]$/typelib \1-\2.typelib/p" \
+        -e 's/^gi:\/\/([A-Za-z0-9]+)\?version=([0-9.]+)$/typelib \1-\2.typelib/p' \
+        -e 's/^(from|import) +PySide([26])\.Qt([A-Za-z0-9]+)$/pyside\2 \3/p' \
+        -e 's/^from +PySide([26]) +import +(.*)$/pysidelist \1 \2/p')
+    _want=$(printf '%s\n' "$_want" | while read -r _k _a _b; do
+        case "$_k" in
+            typelib) printf 'typelib %s\n' "$_a" ;;
+            pyside*) [ "$_k" = pysidelist ] || { printf 'deb python3-pyside%s.qt%s\n' "${_k#pyside}" "$(printf '%s' "$_a" | tr '[:upper:]' '[:lower:]')"; continue; }
+                     for _m in $(printf '%s' "$_b" | tr ',' ' '); do
+                         case "$_m" in Qt*) printf 'deb python3-pyside%s.%s\n' "$_a" "$(printf '%s' "$_m" | tr '[:upper:]' '[:lower:]')" ;; esac
+                     done ;;
+        esac
+    done | sort -u)
+    # Typelibs: the Debian package that ships each, from Debian's file
+    # index (Gst-1.0 is gir1.2-gstreamer-1.0, GLib-2.0 gir1.2-glib-2.0, …),
+    # else the usual gir1.2-<name>-<version>.
+    _tls=$(printf '%s\n' "$_want" | sed -n 's/^typelib //p')
+    _found=""
+    if [ -n "$_tls" ] && [ "${ZYVON_OFFLINE:-0}" -ne 1 ] && contents_fetch 2>/dev/null; then
+        # shellcheck disable=SC2086
+        _found=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$(echo $_tls)" '
+            BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) k[w[i]] = 1 }
+            $1 ~ /^usr\/lib\/(x86_64-linux-gnu\/)?girepository-1\.0\// {
+                f = $1; sub(/.*\//, "", f)
+                if ((f in k) && !(f in seen)) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print f, p; seen[f] = 1 }
+            }')
+    fi
+    { printf '%s\n' "$_want" | sed -n 's/^deb //p'
+      for _t in $_tls; do
+          _p=$(printf '%s\n' "$_found" | awk -v t="$_t" '$1 == t { print $2; exit }')
+          [ -n "$_p" ] || _p="gir1.2-$(printf '%s' "${_t%.typelib}" | tr '[:upper:]' '[:lower:]')"
+          printf '%s\n' "$_p"
+      done
+    } | sort -u | while read -r _p; do
+        # only packages Debian has (a guessed name that does not exist is dropped)
+        apt-cache show --no-all-versions "$_p" >/dev/null 2>&1 && printf '%s\n' "$_p"
+    done
+}
+
+# glibc_too_new <root> <pkgname>: prints the newest glibc a program of the
+# package needs when that is newer than this system's (prebuilt for a
+# newer Arch: megasync-bin and masterpdfeditor need glibc 2.42, Debian 13
+# has 2.41; they installed, then failed with "GLIBC_2.42 not found").
+glibc_too_new() {
+    local _r _pn _sys _f _v _max _l _t
+    _r="$1"; _pn="${2%-bin}"
+    _sys=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc 2\.\([0-9]*\).*/\1/p')
+    [ -n "$_sys" ] || return 1
+    _max=0
+    for _f in "$_r"/usr/bin/* "$_r"/usr/sbin/* "$_r"/usr/games/* "$_r"/opt/*/bin/* "$_r"/opt/*/"$_pn" "$_r"/opt/"$_pn"/*; do
+        if [ -L "$_f" ]; then
+            _t=$(readlink "$_f")
+            case "$_t" in /*) _f="$_r$_t" ;; *) _f="$(dirname "$_f")/$_t" ;; esac
+        fi
+        [ -f "$_f" ] || continue
+        [ "$(head -c 4 "$_f" 2>/dev/null | tail -c 3)" = ELF ] || continue
+        _v=$(grep -aoE 'GLIBC_2\.[0-9]+' "$_f" 2>/dev/null | sed 's/GLIBC_2\.//' | sort -n | tail -n 1)
+        [ -n "$_v" ] && [ "$_v" -gt "$_max" ] && _max=$_v
+    done
+    [ "$_max" -gt "$_sys" ] || return 1
+    printf '2.%s 2.%s\n' "$_max" "$_sys"
+}
+
 # main_program <root> <file> <pkgname>: is <file> one of the programs the
 # package is for — a command in a bin directory, the target of a command's
 # symlink or launcher script (/usr/bin/foo → /opt/foo/foo), or the binary
@@ -1262,6 +1386,10 @@ soname_packages() {
 main_program() {
     _r="$1"; _f="$2"; _pn="${3%-bin}"
     case "$_f" in "$_r"/usr/bin/*|"$_r"/usr/sbin/*|"$_r"/usr/games/*|"$_r"/bin/*|"$_r"/sbin/*) return 0 ;; esac
+    # /opt/<app>/bin/<program> (wemeet-bin's launcher script finds its
+    # /opt/wemeet/bin/wemeetapp through variables, so the script check
+    # below cannot see it); deeper bin directories are plugins' helpers.
+    case "${_f#"$_r"/opt/}" in "$_f"|*/*/*/*) ;; */bin/*) return 0 ;; esac
     [ "$(basename "$_f")" = "$_pn" ] && return 0
     _rel="${_f#"$_r"}"
     for _l in "$_r"/usr/bin/*; do
@@ -1465,6 +1593,14 @@ install_arch_archive() {
             [ -n "$_lp" ] && _deps="${_deps:+$_deps, }$_lp"
         fi
         rm -f "$_tmp.missing"
+        if _gv=$(glibc_too_new "$_tmp" "$_pkgname"); then
+            warn "$_pkgname cannot run on this system: it was built for glibc ${_gv% *}, Debian 13 has ${_gv#* }"
+            rm -rf "$_tmp"; rm -f "$_install_script"
+            REFUSED="$REFUSED $_pkgname"
+            return 1
+        fi
+        _cp=$(code_deps_packages "$_tmp" | join_list)
+        [ -n "$_cp" ] && _deps="${_deps:+$_deps, }$_cp"
     fi
 
     _provides=$(printf '%s\n' "$_info" | sed -n 's/^provides = //p' | sed 's/[<>=].*//' \
@@ -2182,6 +2318,9 @@ case "$OP" in
             sed 's/^/missing: /' "$_d.missing"
         fi
         rm -f "$_d.missing"
+        if _gv=$(glibc_too_new "$_d" "$_n"); then
+            printf 'glibc: needs %s, have %s\n' "${_gv% *}" "${_gv#* }"; _rc=1
+        fi
         printf 'depends: %s\n' "$(printf '%s\n%s\n' "$_shl" "$_lp" | tr ',' '\n' | sed 's/^ *//' | join_list)"
         exit "$_rc"
         ;;
