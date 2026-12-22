@@ -680,13 +680,55 @@ const SUCCESSORS: &[(&str, &str, &str)] = &[
     ("spotify", "spotify-client", "Spotify's Linux app is spotify-client, from Spotify's repository"),
     ("brave", "brave-browser", "Brave is brave-browser, from Brave's repository"),
     ("teams", "teams-for-linux", "Microsoft ended Teams for Linux; teams-for-linux is the maintained client"),
+    ("vscodium", "codium", "VSCodium is the codium package, from the VSCodium repository"),
+    ("vivaldi", "vivaldi-stable", "Vivaldi is vivaldi-stable, from Vivaldi's repository"),
+    ("microsoft-edge", "microsoft-edge-stable", "Microsoft Edge is microsoft-edge-stable, from Microsoft's repository"),
+    ("opera", "opera-stable", "Opera is opera-stable, from Opera's repository"),
+    ("onlyoffice", "onlyoffice-desktopeditors", "ONLYOFFICE's desktop app is onlyoffice-desktopeditors, from ONLYOFFICE's repository"),
+    ("dbeaver", "dbeaver-ce", "DBeaver's free edition is dbeaver-ce"),
+    ("slack", "slack-desktop", "Slack's Linux app is slack-desktop"),
+    ("zerotier", "zerotier-one", "ZeroTier is the zerotier-one package, from ZeroTier's repository"),
+    ("protonvpn", "proton-vpn-gnome-desktop", "Proton VPN's Linux app is proton-vpn-gnome-desktop, from Proton's repository"),
+    ("tabby", "tabby-terminal", "The Tabby terminal is tabby-terminal"),
+    ("plex", "plexmediaserver", "Plex Media Server is plexmediaserver, from Plex's repository"),
+    ("nextcloud", "nextcloud-desktop", "Debian packages the Nextcloud desktop client (nextcloud-desktop), not the server"),
+    // Debian names for what people type (other distributions' names,
+    // command names, short names).
+    ("obs", "obs-studio", "OBS is the obs-studio package"),
+    ("lua", "lua5.4", "Debian's current Lua is lua5.4"),
+    ("r", "r-base", "Debian's R is r-base"),
+    ("ninja", "ninja-build", "Debian's Ninja is ninja-build"),
+    ("android-tools", "android-sdk-platform-tools", "adb and fastboot come with android-sdk-platform-tools"),
+    ("mariadb", "mariadb-server", "The MariaDB database is mariadb-server"),
+    ("borg", "borgbackup", "Borg is the borgbackup package"),
+    ("dust", "du-dust", "Debian's dust is the du-dust package"),
+    ("doublecmd", "doublecmd-qt", "Double Commander is doublecmd-qt (or doublecmd-gtk)"),
+    ("kde", "kde-standard", "The KDE Plasma desktop with its standard apps is kde-standard"),
+    ("budgie", "budgie-desktop", "The Budgie desktop is budgie-desktop"),
+    ("poetry", "python3-poetry", "Debian's Poetry is python3-poetry"),
+    ("fortune", "fortune-mod", "Debian's fortune is the fortune-mod package"),
+    ("mgba", "mgba-qt", "Debian's mGBA is mgba-qt (or mgba-sdl)"),
+    // Not in Debian 13: the AUR package under its AUR name.
+    ("telegram", "telegram-desktop-bin", "Debian 13 has no Telegram; telegram-desktop-bin is the official build"),
+    ("whatsapp", "zapzap", "WhatsApp has no Linux app; ZapZap is a WhatsApp Web desktop app"),
+    ("pycharm-community", "pycharm", "PyCharm Community became part of the one PyCharm in 2025"),
+    ("intellij-idea-community", "intellij-idea-ultimate-edition", "IntelliJ IDEA Community became part of the one IntelliJ IDEA in 2025"),
+    ("eclipse", "eclipse-java-bin", "The Eclipse IDE for Java is eclipse-java-bin"),
+    ("logseq", "logseq-desktop-bin", "Logseq's desktop app is logseq-desktop-bin"),
+    ("notion-app", "notion-app-electron", "Notion has no Linux app; notion-app-electron wraps the web app"),
 ];
 
 /// Names that cannot work on Debian 13 at all, with the reason.
-const GONE: [(&str, &str); 1] = [(
-    "python2",
-    "Python 2 reached its end of life in 2020: Debian 13 has no python2 and it does not build there. Use python3.",
-)];
+const GONE: [(&str, &str); 2] = [
+    (
+        "python2",
+        "Python 2 reached its end of life in 2020: Debian 13 has no python2 and it does not build there. Use python3.",
+    ),
+    (
+        "skype",
+        "Microsoft shut Skype down in May 2025; Microsoft Teams replaced it (pkx -i teams).",
+    ),
+];
 
 /// The AUR names of vendor apps that pkx installs under their Debian /
 /// deb-get name. Used only when the vendor's own .deb could not be
@@ -697,6 +739,10 @@ const AUR_NAMES: &[(&str, &str)] = &[
     ("spotify-client", "spotify"),
     ("brave-browser", "brave-bin"),
     ("microsoft-edge-stable", "microsoft-edge-stable-bin"),
+    ("codium", "vscodium-bin"),
+    ("opera-stable", "opera"),
+    ("onlyoffice-desktopeditors", "onlyoffice-bin"),
+    ("tabby-terminal", "tabby-bin"),
 ];
 
 fn aur_name(pkg: &str) -> &str {
@@ -1923,6 +1969,11 @@ mod tests {
         assert_eq!(successor("fd"), None);
         assert!(gone("python2").is_some());
         assert!(gone("python3").is_none());
+        assert!(gone("skype").is_some_and(|w| w.contains("Teams")));
+        // Vendor apps under their deb-get names.
+        assert_eq!(successor("vscodium").map(|s| s.0), Some("codium"));
+        assert_eq!(successor("vivaldi").map(|s| s.0), Some("vivaldi-stable"));
+        assert_eq!(successor("microsoft-edge").map(|s| s.0), Some("microsoft-edge-stable"));
         // No successor points at another renamed or gone name, and every
         // old name is listed once.
         for (i, (old, new, _)) in SUCCESSORS.iter().enumerate() {
