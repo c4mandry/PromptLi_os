@@ -19,6 +19,7 @@
 use crate::common::InstallState;
 use crate::proc;
 use std::io;
+use std::path::{Path, PathBuf};
 
 fn run_apt(args: &[&str]) -> io::Result<i32> {
     let code = proc::run_streaming("apt-get", args)?;
@@ -242,6 +243,86 @@ fn apply_release(
     }
 }
 
+/// A fresh private directory under *base* (mode 0700, new name each time),
+/// removed again when dropped. Downloads never go to a fixed name in
+/// world-writable /var/tmp: any local user could create that file first
+/// (root's download then fails and their file is used), or swap it between
+/// the sha256 check and the extraction.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new_in(base: &Path, prefix: &str) -> io::Result<WorkDir> {
+        use std::os::unix::fs::DirBuilderExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for i in 0..100u32 {
+            let dir = base.join(format!("{prefix}.{}.{stamp:x}.{i}", std::process::id()));
+            // mkdir fails on anything already there (a symlink too).
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(WorkDir(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("no private work directory could be created"))
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        // An ISO may still be mounted here after an error.
+        let mnt = self.path("mnt");
+        if let (Ok(m), Ok(d)) = (std::fs::metadata(&mnt), std::fs::metadata(&self.0))
+            && m.dev() != d.dev()
+        {
+            let _ = proc::run("umount", &[&mnt.to_string_lossy()]);
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Download *url* to *dest* (curl, else wget). Ok only when one of them
+/// succeeded: a failed download never leaves a file that gets used.
+fn download(url: &str, dest: &Path) -> io::Result<()> {
+    let d = dest.to_string_lossy();
+    let tries: [(&str, Vec<&str>); 2] = [
+        ("curl", vec!["-fL", "--retry", "2", "-o", &d, url]),
+        ("wget", vec!["-O", &d, url]),
+    ];
+    for (cmd, args) in tries {
+        if let Ok(o) = std::process::Command::new(proc::resolve_cmd(cmd)).args(&args).output() {
+            let mut log = String::from_utf8_lossy(&o.stdout).into_owned();
+            log.push_str(&String::from_utf8_lossy(&o.stderr));
+            if !log.trim().is_empty() {
+                eprintln!("{}", log.trim_end());
+            }
+            if o.status.success() && dest.is_file() {
+                return Ok(());
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, format!("download failed: {url}")))
+}
+
+fn sha256_of(file: &Path) -> String {
+    proc::run("sha256sum", &[&file.to_string_lossy()])
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 /// Fast path: download the small tar.zst payload and extract it over `/`.
 /// This is what makes a release update take seconds instead of ~18 minutes.
 fn apply_update_payload(
@@ -249,7 +330,8 @@ fn apply_update_payload(
     site: &str,
     manifest: &serde_json::Value,
 ) -> io::Result<()> {
-    let tarball = "/var/tmp/zyvon-update.tar.zst";
+    let work = WorkDir::new_in(Path::new("/var/tmp"), "zyvon-update")?;
+    let tarball = work.path("update.tar.zst");
     let expected_sha = manifest["update_sha256"].as_str().unwrap_or("").to_string();
 
     println!("Downloading zyvon OS {version} update payload ...");
@@ -261,31 +343,14 @@ fn apply_update_payload(
         .unwrap_or("1")
         .to_string();
     let url = format!("{}/api/os/update?edition={edition}", site);
-    let dl = proc::run_capture_combined(
-        "sh",
-        &[
-            "-c",
-            &format!("curl -fL --retry 2 -o {tarball} '{url}' 2>&1 || wget -O {tarball} '{url}' 2>&1"),
-        ],
-    );
-    if !dl.is_empty() {
-        eprintln!("{dl}");
-    }
-    if !std::path::Path::new(tarball).is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "update payload download failed",
-        ));
-    }
+    download(&url, &tarball).map_err(|e| {
+        io::Error::new(io::ErrorKind::NotFound, format!("update payload: {e}"))
+    })?;
 
     // Verify the sha256 when the manifest carries one (corruption guard).
     if !expected_sha.is_empty() {
-        let got = proc::run_capture_combined(
-            "sh",
-            &["-c", &format!("sha256sum {tarball} | cut -d' ' -f1 | tr -d '\\n'")],
-        );
-        if got.trim() != expected_sha {
-            let _ = std::fs::remove_file(tarball);
+        let got = sha256_of(&tarball);
+        if got != expected_sha {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "update payload sha256 mismatch — download corrupted?",
@@ -305,8 +370,8 @@ fn apply_update_payload(
 
     println!("Applying update payload ...");
     let out = proc::run_capture_combined(
-        "sh",
-        &["-c", &format!("tar --zstd -xf {tarball} -C / 2>&1")],
+        "tar",
+        &["--zstd", "-xf", &tarball.to_string_lossy(), "-C", "/"],
     );
     if !out.is_empty() {
         eprintln!("{out}");
@@ -329,7 +394,6 @@ fn apply_update_payload(
     }
 
     finish_release_layer();
-    let _ = std::fs::remove_file(tarball);
     Ok(())
 }
 
@@ -546,27 +610,25 @@ fn finish_release_layer() {
 /// paths. Used only when the manifest has no update payload (releases
 /// before 1.32.0).
 fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
-    let iso = "/var/tmp/zyvon-update.iso";
-    let mnt = "/var/tmp/zyvon-update-mnt";
+    let work = WorkDir::new_in(Path::new("/var/tmp"), "zyvon-update")?;
+    let iso_file = work.path("zyvon.iso");
+    let mnt_dir = work.path("mnt");
+    let osrel_dir = work.path("osrel");
+    let (iso, mnt, osrel) = (
+        iso_file.to_string_lossy(),
+        mnt_dir.to_string_lossy(),
+        osrel_dir.to_string_lossy(),
+    );
 
     println!("Downloading zyvon OS {version} ISO (no update payload for this release) ...");
     let iso_path = format!("{}/api/os/iso", site);
-    let dl = proc::run_capture_combined(
-        "sh",
-        &["-c", &format!("curl -fL --retry 2 -o {iso} '{iso_path}' 2>&1 || wget -O {iso} '{iso_path}' 2>&1")],
-    );
-    if !dl.is_empty() {
-        eprintln!("{dl}");
-    }
-    if !std::path::Path::new(iso).is_file() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "ISO download failed"));
-    }
+    download(&iso_path, &iso_file)
+        .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("ISO: {e}")))?;
 
     println!("Extracting zyvon layer from ISO ...");
     proc::run_capture_combined("sh", &["-c", &format!("mkdir -p {mnt} && mount -o loop,ro {iso} {mnt} 2>/dev/null || true")]);
     let sq = format!("{mnt}/live/filesystem.squashfs");
     if !std::path::Path::new(&sq).is_file() {
-        proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvon-update-mnt 2>/dev/null || true"]);
         return Err(io::Error::new(io::ErrorKind::NotFound, "filesystem.squashfs not found in ISO"));
     }
 
@@ -604,22 +666,20 @@ fn apply_from_iso(version: &str, site: &str) -> io::Result<()> {
         &[
             "-c",
             &format!(
-                "unsquashfs -f -no-progress -d /tmp/zyvon-osrel {sq} etc/os-release 2>/dev/null && \
+                "unsquashfs -f -no-progress -d {osrel} {sq} etc/os-release 2>/dev/null && \
                  MODE=$(sed -n 's/^PRETTY_NAME=\".* \\(fast\\|norm\\)\"$/\\1/p' /etc/os-release | tail -1); \
-                 cp -f /tmp/zyvon-osrel/etc/os-release /etc/os-release; \
+                 cp -f {osrel}/etc/os-release /etc/os-release; \
                  if [ -n \"$MODE\" ]; then \
                    sed -i -E 's|^(PRETTY_NAME=\"[^\"]*)|\\1 '\"$MODE\"'|; s|^(VERSION=\"[^\"]*)|\\1 '\"$MODE\"'|' /etc/os-release; \
-                 fi; \
-                 rm -rf /tmp/zyvon-osrel"
+                 fi"
             ),
         ],
     );
 
     finish_release_layer();
 
-    proc::run_capture_combined("sh", &["-c", "umount /var/tmp/zyvon-update-mnt 2>/dev/null || true"]);
-    let _ = std::fs::remove_file(iso);
-    let _ = std::fs::remove_dir(mnt);
+    // The work dir (ISO, mount, os-release copy) is unmounted and removed
+    // when `work` is dropped.
     Ok(())
 }
 
@@ -640,6 +700,38 @@ mod tests {
         assert!(!same_edition("1.34.1", "2.0.4"));
         assert!(!same_edition("3.0.0", "4.0.0"));
         assert!(!same_edition("1.0.0", "10.0.0")); // leading digits differ
+    }
+
+    #[test]
+    fn workdir_is_private_fresh_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir();
+        let a = WorkDir::new_in(&base, "zyvon-wd-test").unwrap();
+        let b = WorkDir::new_in(&base, "zyvon-wd-test").unwrap();
+        assert_ne!(a.0, b.0);
+        let meta = std::fs::symlink_metadata(&a.0).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        std::fs::write(a.path("payload"), "x").unwrap();
+        let p = a.0.clone();
+        drop(a);
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn failed_download_is_an_error_even_if_the_file_exists() {
+        let w = WorkDir::new_in(&std::env::temp_dir(), "zyvon-dl-test").unwrap();
+        let src = w.path("src");
+        std::fs::write(&src, "payload").unwrap();
+        let dest = w.path("dest");
+        // A file already at the destination (planted, or an old one) must
+        // not count as a download.
+        std::fs::write(&dest, "planted").unwrap();
+        let missing = format!("file://{}", w.path("missing").display());
+        assert!(download(&missing, &dest).is_err());
+        let ok = format!("file://{}", src.display());
+        assert!(download(&ok, &dest).is_ok());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload");
     }
 
     #[test]
