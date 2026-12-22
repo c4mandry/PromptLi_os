@@ -3114,10 +3114,13 @@ fi
 # matches the freshly built ISO + update payload (sha256 + size recomputed).
 ISO_PATH="$OUTPUT_DIR/$ISO_NAME.iso"
 if [ -f "$ISO_PATH" ]; then
-    case "$EDITION" in
-        1|4) KERNEL_NOTE="Kernel ${KERNEL_RELEASE:-7.x} (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU" ;;
-        *)   KERNEL_NOTE="Debian 13 stable kernel (${KERNEL_RELEASE:-linux-image-amd64}) with the full driver set" ;;
-    esac
+    # What this image really ships (KERNEL_RELEASE is set only when the
+    # zyvon kernel made it into the image), not what the edition usually has.
+    if [ -n "$KERNEL_RELEASE" ]; then
+        KERNEL_NOTE="Kernel $KERNEL_RELEASE (zyvon build, -march=x86-64 baseline): runs on every 64-bit x86 CPU"
+    else
+        KERNEL_NOTE="Debian 13 stable kernel (linux-image-amd64) with the full driver set"
+    fi
     ISO_SHA=$(sha256sum "$ISO_PATH" | cut -d' ' -f1)
     ISO_SIZE=$(stat -c %s "$ISO_PATH")
     ISO_DATE=$(date -u +%Y-%m-%d)
@@ -3149,11 +3152,11 @@ if [ -f "$ISO_PATH" ]; then
     "AUR upgrades for real: pacman -Syu / pkx -Syu compare installed vs AUR versions and rebuild only outdated packages (pacman -Sua, -Qua; --devel for -git packages)",
     "Fixed Debian 13's makepkg git source bug (git clone ---mirror) — every -git AUR package failed before",
     "Go and Rust AUR packages build: Go fetches the toolchain a module needs, Rust uses rustup when no toolchain is installed; Python packages install where Debian's python3 finds them",
-    "pacman -Ss / -Si search and show Debian AND the AUR; pkx 0.7.0 routes Arch names (python-foo, gtk3, …) through the same resolver",
+    "pacman -Ss / -Si search and show Debian AND the AUR; pkx routes Arch names (python-foo, gtk3, …) through the same resolver",
     "Four editions: 1.x Fun (bash + beta kernel), 2.x Server (bash + sshd), 3.x Stable, 4.x Fast (fish + fast boot) — each built from its own git branch",
     "pkx is FORCED on every system: every update payload ships it and the updater verifies it exists after applying",
     "os-release branding guard: an apt hook + boot service keep the zyvon identity after Debian base-files upgrades",
-    "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; kernel files only ship when the kernel changed",
+    "FAST UPDATES: zyvon-update downloads a small update payload (tar.zst) instead of the full ISO; on the editions with the zyvon kernel, the kernel always comes with it",
     "$KERNEL_NOTE",
     "Minimal, bloat-free base — no window manager, no desktop environment; Rust TUI installer (zyvon-install)",
     "EFI installs boot on any firmware, even with empty NVRAM (removable GRUB fallback)"
