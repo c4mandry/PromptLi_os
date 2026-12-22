@@ -110,7 +110,7 @@ pub fn summary_rows(c: &Config) -> Vec<(String, String)> {
                 c.drivers.join(", ")
             },
         ),
-        ("sshd".to_string(), if c.ssh { "enabled" } else { "off" }.to_string()),
+        ("SSH".to_string(), if c.ssh { "on" } else { "off" }.to_string()),
         ("Update server".to_string(), c.site_url.clone()),
     ]
 }

@@ -57,6 +57,7 @@ enum Screen {
     RootPassword,
     Keymap,
     Timezone,
+    Ssh,
     Review,
     Done,
 }
@@ -87,6 +88,7 @@ static MENU: &[MenuItem] = &[
     MenuItem { label: "Root password", desc: "Empty locks the root account — sudo only.", target: Screen::RootPassword, action: MenuAction::Open },
     MenuItem { label: "Keyboard", desc: "Console keymap (et, us, fi, de, …) — pick from the list or type your own.", target: Screen::Keymap, action: MenuAction::Open },
     MenuItem { label: "Timezone", desc: "System timezone — pick from common zones or type one.", target: Screen::Timezone, action: MenuAction::Open },
+    MenuItem { label: "SSH", desc: "Log in to this machine over the network. Off by default, except on the Server edition.", target: Screen::Ssh, action: MenuAction::Open },
     MenuItem { label: "Review & install", desc: "Show the final configuration before anything is written.", target: Screen::Review, action: MenuAction::Open },
     MenuItem { label: "Install now", desc: "Start installing with the current settings. The target disk is erased!", target: Screen::Review, action: MenuAction::Install },
 ];
@@ -309,8 +311,23 @@ fn run_loop(terminal: &mut Term, disks: Vec<Disk>, mut cfg: Config) -> io::Resul
                 KeyCode::Char('q') => return Ok(None),
                 KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
                 KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k')
-                | KeyCode::Char('y') | KeyCode::Char('n') => cfg.swap = !cfg.swap,
+                | KeyCode::Char(' ') => cfg.swap = !cfg.swap,
+                KeyCode::Char('y') => cfg.swap = true,
+                KeyCode::Char('n') => cfg.swap = false,
                 KeyCode::Enter => screen = Screen::Menu,
+                _ => {}
+            },
+            Screen::Ssh => match key.code {
+                KeyCode::Char('q') => return Ok(None),
+                KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => screen = Screen::Menu,
+                KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k')
+                | KeyCode::Char(' ') => cfg.ssh = !cfg.ssh,
+                KeyCode::Char('y') => cfg.ssh = true,
+                KeyCode::Char('n') => cfg.ssh = false,
+                KeyCode::Enter => {
+                    // SSH on needs a password of your own: ask for it now.
+                    screen = if password_blocks_install(&cfg) { Screen::Password } else { Screen::Menu };
+                }
                 _ => {}
             },
             Screen::Drivers => {
@@ -652,6 +669,7 @@ fn draw_menu(
         Screen::Disk => draw_disk_select(f, chunks[1], disks, cfg, disk_sel),
         Screen::Layout => draw_layout(f, chunks[1], cfg),
         Screen::Swap => draw_swap(f, chunks[1], cfg),
+        Screen::Ssh => draw_ssh(f, chunks[1], cfg),
         Screen::Drivers => draw_drivers(f, chunks[1], cfg, driver_sel),
         Screen::Hostname => draw_text_prompt(f, chunks[1], screen, "Hostname", cfg, input, ed),
         Screen::Username => draw_text_prompt(f, chunks[1], screen, "Username", cfg, input, ed),
@@ -714,8 +732,8 @@ fn footer_hint(screen: Screen) -> Line<'static> {
             key("↑/↓"), Span::raw(" toggle   "), key("e"), Span::raw(" EFI   "),
             key("b"), Span::raw(" BIOS   "), key("Enter"), Span::raw(" confirm"),
         ]),
-        Screen::Swap => Line::from(vec![
-            key("y/n"), Span::raw(" toggle   "), key("Enter"), Span::raw(" confirm"),
+        Screen::Swap | Screen::Ssh => Line::from(vec![
+            key("y/n"), Span::raw(" on/off   "), key("Enter"), Span::raw(" confirm"),
         ]),
         Screen::Drivers => Line::from(vec![
             key("↑/↓"), Span::raw(" select   "), key("y/n"), Span::raw(" toggle   "),
@@ -936,6 +954,28 @@ fn draw_swap(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
         Line::from("Recommended for small servers."),
     ];
     f.render_widget(Paragraph::new(text).block(list_block(" Swap ")), area);
+}
+
+fn draw_ssh(f: &mut ratatui::Frame, area: Rect, cfg: &Config) {
+    let mark = if cfg.ssh { "●" } else { "○" };
+    let mut text = vec![
+        Line::from(format!(" {mark} SSH on: log in over the network (ssh {}@{})", cfg.username, cfg.hostname)),
+        Line::from(""),
+    ];
+    if !cfg.ssh {
+        text.push(Line::from(" Leave it off if you only use this computer directly."));
+        text.push(Line::from(" To turn it on later: sudo systemctl enable --now ssh"));
+    } else {
+        let weak = password_blocks_install(cfg);
+        text.push(Line::from(Span::styled(
+            " Needs a password of your own (not zyvon, not the user name).",
+            Style::default().fg(if weak { Color::Red } else { Color::Gray }),
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(text).block(list_block(" SSH ")).wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 /// Driver groups selectable at install time (all shipped in the base image;
@@ -1273,6 +1313,36 @@ mod tests {
         }
         assert!(out.contains("! ALL DATA ON nvme0n1 WILL BE DESTROYED."), "{out}");
         assert!(out.contains("Samsung SSD 980"), "{out}");
+    }
+
+    #[test]
+    fn ssh_step_on_an_80x24_console() {
+        assert!(MENU.iter().any(|m| matches!(m.target, Screen::Ssh)));
+        // The number keys reach the first ten steps: those keep their places.
+        assert!(matches!(MENU[6].target, Screen::Password));
+        assert!(matches!(MENU[9].target, Screen::Timezone));
+
+        let off = Config { ssh: false, ..Config::default() };
+        let out = render(Screen::Ssh, &[], &off, 0);
+        assert!(out.contains("○ SSH on"), "{out}");
+        assert!(!out.contains("password of your own"), "{out}");
+        assert!(!password_blocks_install(&off));
+
+        let on = Config { ssh: true, ..Config::default() };
+        let out = render(Screen::Ssh, &[], &on, 0);
+        if std::env::var_os("SHOW_SCREENS").is_some() {
+            println!("{out}\n{}", render(Screen::Menu, &[], &on, 0));
+        }
+        assert!(out.contains("● SSH on"), "{out}");
+        assert!(out.contains("password of your own"), "{out}");
+        assert!(password_blocks_install(&on), "zyvon/zyvon behind SSH");
+        assert!(!password_blocks_install(&Config { password: "my-own-1".to_string(), ..on }));
+
+        // Every step is visible at once.
+        let out = render(Screen::Menu, &[], &off, 0);
+        for m in MENU {
+            assert!(out.contains(m.label), "{} is not on the screen:\n{out}", m.label);
+        }
     }
 
     #[test]
