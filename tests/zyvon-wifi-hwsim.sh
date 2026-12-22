@@ -108,7 +108,11 @@ printf 'wrong-password\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1 &&
 printf 'õige-parool "1" \\x\n' | "$W" join 'Kodu võrk: 2.4' --stdin > "$D/o" 2>&1; rc=$?
 { [ $rc = 0 ] && ip -4 addr show "$ME" | grep -q '10\.9\.1\.'; } && ok "join with a new password" || bad "join: rc=$rc $(cat "$D/o"); $(nmcli -t -f NAME connection show | tr '\n' ' ')"
 "$W" off >/dev/null; "$W" list 2>&1 | grep -q 'Wi-Fi is off' && ok "off, through NetworkManager" || bad "off: $("$W" list 2>&1)"
-"$W" on >/dev/null; for _ in $(seq 30); do "$W" status 2>/dev/null | grep -q '10\.9' && break; sleep 1; done
+"$W" on >/dev/null
+# (That switch is for every radio of the machine: here the access points too.)
+pkill -x hostapd; sleep 1
+for i in 1 2 3 4; do ip netns exec "ap$i" hostapd -B "$D/ap$i.conf" >/dev/null 2>&1; done
+for _ in $(seq 60); do "$W" status 2>/dev/null | grep -q '10\.9' && break; sleep 1; done
 "$W" status | grep -q '10\.9' && ok "on, through NetworkManager" || bad "on: $("$W" status)"
 "$W" forget 'Kodu võrk: 2.4' >/dev/null && ! nmcli -t -f NAME connection show | grep -q '^Kodu' && ok "forget, through NetworkManager" || bad "forget: $(nmcli -t -f NAME connection show | tr '\n' ' ')"
 
