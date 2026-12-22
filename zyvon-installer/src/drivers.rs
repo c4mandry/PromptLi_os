@@ -303,6 +303,9 @@ pub fn wifi_in_use() -> bool {
         .unwrap_or(false)
 }
 
+/// etc/resolv.conf of the new system, while ours is in its place.
+const SAVED: &str = "conf.zyvon-saved";
+
 /// Everything the package tools need inside the new system, taken away
 /// again on drop: devices, DNS, and no service starts.
 struct Prepared {
@@ -319,11 +322,13 @@ impl Prepared {
                 mounted.push(dst);
             }
         }
-        // /etc/resolv.conf there points into /run, which is empty.
-        let run_dir = root.join("run/systemd/resolve");
-        let _ = std::fs::create_dir_all(&run_dir);
-        if let Ok(dns) = std::fs::read("/etc/resolv.conf") {
-            let _ = std::fs::write(run_dir.join("stub-resolv.conf"), dns);
+        // Names: this system's DNS settings. The new system's own file (the
+        // image's; systemd makes the real one at the first start) is put
+        // back afterwards.
+        let dns = root.join("etc/resolv.conf");
+        let _ = std::fs::rename(&dns, dns.with_extension(SAVED));
+        if let Ok(text) = std::fs::read("/etc/resolv.conf") {
+            let _ = std::fs::write(&dns, text);
         }
         let policy = root.join("usr/sbin/policy-rc.d");
         if std::fs::write(&policy, "#!/bin/sh\nexit 101\n").is_ok() {
@@ -337,7 +342,9 @@ impl Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(self.root.join("usr/sbin/policy-rc.d"));
-        let _ = std::fs::remove_dir_all(self.root.join("run/systemd"));
+        let dns = self.root.join("etc/resolv.conf");
+        let _ = std::fs::remove_file(&dns);
+        let _ = std::fs::rename(dns.with_extension(SAVED), &dns);
         for m in self.mounted.iter().rev() {
             crate::disk::umount(m);
         }
@@ -449,6 +456,25 @@ missing\twifi\tWi-Fi\tIntel Wi-Fi 6 AX200\t2\noptional\tsound\tSound\tIntel HDA\
         let f = parse("", &["wifi", "bluetooth", "audio"]);
         assert_eq!(f.defaults(), ["wifi"]);
         assert_eq!(f.choices.len(), 3);
+    }
+
+    #[test]
+    fn the_new_systems_own_files_come_back() {
+        let root = std::env::temp_dir().join(format!("zyvon-prepared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("usr/sbin")).unwrap();
+        std::os::unix::fs::symlink("../run/systemd/resolve/stub-resolv.conf", root.join("etc/resolv.conf")).unwrap();
+        {
+            // (As a normal user the mounts fail; the files are what counts.)
+            let p = Prepared::new(&root);
+            assert!(!p.root.join("etc/resolv.conf").is_symlink(), "a plain file while packages are installed");
+            assert!(root.join("usr/sbin/policy-rc.d").exists());
+        }
+        assert!(root.join("etc/resolv.conf").is_symlink());
+        assert!(!root.join("etc/resolv.conf.zyvon-saved").is_symlink());
+        assert!(!root.join("usr/sbin/policy-rc.d").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

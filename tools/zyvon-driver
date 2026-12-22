@@ -39,6 +39,7 @@ VERSION=1.0.0
 NV_URL=https://developer.download.nvidia.com/compute/cuda/repos
 NV_NEW=620          # 1E00 and up: Turing (GTX 16, RTX 20) and newer, open modules
 NV_OLD=580          # 1340-1DFF: Maxwell, Pascal, Volta (GTX 750 to 10 series)
+NV_32="nvidia-driver-libs:i386 libnvcuvid1:i386 libnvidia-encode1:i386"
 NV_LIST=/etc/apt/sources.list.d/zyvon-nvidia.sources
 NV_PREF=/etc/apt/preferences.d/zyvon-nvidia.pref
 NV_LOCAL=/var/lib/zyvon/nvidia-$NV_OLD
@@ -250,7 +251,7 @@ find_graphics() {
 # The driver's libraries for 32-bit programs, once this system runs those.
 find_nvidia32() {
     i386 && have nvidia-driver-libs && ! have nvidia-driver-libs:i386 || return 0
-    put missing nvidia32 Graphics "NVIDIA's 32-bit libraries, for Steam and Wine" nvidia-driver-libs:i386 60
+    put missing nvidia32 Graphics "NVIDIA's 32-bit libraries, for Steam and Wine" "$NV_32" 65
 }
 find_nvidia() {
     _cards=$(nv_cards); [ -n "$_cards" ] || return 0
@@ -273,7 +274,7 @@ find_nvidia() {
         put ok nvidia Graphics "$_nm (${_dr:-nouveau}; NVIDIA has no driver for it any more)"
         return
     fi
-    _mb=300; [ "$_br" = "$NV_OLD" ] && _mb=360; i386 && _mb=$((_mb + 60))
+    _mb=370; [ "$_br" = "$NV_OLD" ] && _mb=420; i386 && _mb=$((_mb + 65))
     # A server has no picture to speed up: there it is for computing, on request.
     _st=missing; graphical || _st=optional
     put "$_st" nvidia Graphics "$_nm: NVIDIA driver $_br (now ${_dr:-no driver}, slow)" nvidia "$_mb"
@@ -458,7 +459,10 @@ apt_do() {
         done
     [ "$(cat "$T/rc")" = 0 ]
 }
-online() { curl -s --max-time 10 -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease; }
+online() {
+    _e=$(curl -sS --max-time 10 -o /dev/null http://deb.debian.org/debian/dists/trixie/InRelease 2>&1) && return 0
+    printf '%s\n' "no connection: $_e" >> "$LOG"; return 1
+}
 lists_fresh() { [ -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*_InRelease' -mmin -720 2>/dev/null | head -1)" ]; }
 backports() {
     grep -rqsE '^[^#]*trixie-backports' /etc/apt/sources.list /etc/apt/sources.list.d && return 0
@@ -645,8 +649,11 @@ install_nvidia() {
     fi
     if [ "$_br" = "$NV_OLD" ]; then _mod=nvidia-kernel-dkms; else _mod=nvidia-kernel-open-dkms; fi
     if graphical; then
-        set -- nvidia-driver "$_mod" nvidia-settings
-        i386 && set -- "$@" nvidia-driver-libs:i386
+        # …-cuda: not only for computing: video decoding and recording (OBS,
+        # Discord, Steam) and nvidia-smi are in it.
+        set -- nvidia-driver "$_mod" nvidia-settings nvidia-driver-cuda
+        # shellcheck disable=SC2086
+        i386 && set -- "$@" $NV_32
     else
         set -- nvidia-driver-cuda "$_mod"       # a server: computing only
     fi
@@ -692,7 +699,8 @@ install_plain() {
     case "$_pk" in *trixie-backports*) backports || return 1 ;; esac
     case "$_pk" in *-dkms*) ensure_headers || return 1 ;; esac
     _rec=--no-install-recommends; [ "$1" = printer ] && _rec=""
-    [ "$1" != nvidia32 ] || nv_fetch "$_pk" || { bar_end; warn "could not download $_pk (see $LOG)"; return 1; }
+    # shellcheck disable=SC2086
+    [ "$1" != nvidia32 ] || nv_fetch $_pk || { bar_end; warn "could not download $_pk (see $LOG)"; return 1; }
     # shellcheck disable=SC2086
     apt_do "$_la" install --no-remove $_rec $_pk || { bar_end; warn "could not install $_la: $_pk (see $LOG)"; return 1; }
     bar_end
