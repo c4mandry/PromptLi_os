@@ -1698,10 +1698,11 @@ function __zyvon_console --on-event fish_prompt
     test "$TERM" = linux; and printf '\e]P5d70a53\e]PDd70a53\e[?176;0m'
 end
 
+# Builtins and fish functions only: no program starts for a prompt.
 function fish_prompt
     set -l last_status $status
-    set_color green; echo -n (whoami)@(hostname -s)
-    set_color cyan; echo -n ' ' (prompt_pwd)
+    set_color green; echo -n $USER@(prompt_hostname)
+    set_color cyan; echo -n ' '(prompt_pwd)
     set_color normal
     if test $last_status -ne 0
         set_color red; echo -n ' ✗'; set_color normal
@@ -1729,10 +1730,10 @@ end
 # and top-level shells (a new terminal window), not in a shell started from
 # another shell. The scripts are POSIX sh; `sh script` is not interactive,
 # so tell them explicitly (ZYVON_AUTOSTART=1) or their guard skips them.
+# One sh for all of them (bash sources them the same way).
 if status is-interactive; and begin; status is-login; or test "$SHLVL" -le 1; end
-    for f in /etc/zyvon/autostart.d/*.sh ~/.config/zyvon/autostart.d/*.sh
-        test -x $f; and env ZYVON_AUTOSTART=1 sh $f
-    end
+    set -l scripts /etc/zyvon/autostart.d/*.sh ~/.config/zyvon/autostart.d/*.sh
+    set -q scripts[1]; and ZYVON_AUTOSTART=1 sh -c 'for f; do [ -x "$f" ] && . "$f"; done' sh $scripts
 end
 
 # Useful aliases (the same as the bash config).
