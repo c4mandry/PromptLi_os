@@ -224,5 +224,20 @@ r=$(printf '%s\n' "$WX" usr/lib/libwx_gtk3u_core-3.2.so.0 | arch_files_evidence 
 [ "$r" = "R usr/lib/python3/dist-packages/wx/__init__.py L usr/lib/x86_64-linux-gnu/libwx_gtk3u_core-3.2.so.0 L usr/lib/libwx_gtk3u_core-3.2.so.0 " ] \
     && ok "site-packages files are looked up as dist-packages in Debian's file index" || bad "evidence: '$r'"
 
+# 9. libblas.so.3 and liblapack.so.3 live in blas/ and lapack/ below the
+#    library directory in Debian (proton-ge-custom-bin was refused as
+#    needing libraries "Debian does not have"); the other BLAS builds do not
+#    count, and the plain directory still wins its own name.
+eval "$(sed -n '/^soname_packages()/,/^}/p' "$W")"
+ZYVON_OFFLINE=0; contents_fetch() { :; }
+printf '%s\n' \
+    'usr/lib/x86_64-linux-gnu/blas/libblas.so.3            libs/libblas3' \
+    'usr/lib/x86_64-linux-gnu/lapack/liblapack.so.3        libs/liblapack3' \
+    'usr/lib/x86_64-linux-gnu/openblas-serial/libblas.so.3 libs/libopenblas0-serial' \
+    'usr/lib/x86_64-linux-gnu/libgif.so.7                  libs/libgif7' | gzip > "$CONTENTS"
+r=$(soname_packages libblas.so.3 liblapack.so.3 libgif.so.7 libnothere.so.1 | tr '\n' ' ')
+[ "$r" = "libblas.so.3 libblas3 liblapack.so.3 liblapack3 libgif.so.7 libgif7 " ] \
+    && ok "libblas.so.3 / liblapack.so.3 → libblas3 / liblapack3" || bad "blas/lapack: '$r'"
+
 [ "$fails" -eq 0 ] && echo "all library checks passed" || echo "$fails library check(s) failed"
 [ "$fails" -eq 0 ]

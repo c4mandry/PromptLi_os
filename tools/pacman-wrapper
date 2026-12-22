@@ -1318,6 +1318,7 @@ shlib_depends() {
 
 # soname_packages <soname...>: "soname package" for every library a Debian
 # package ships (Debian's file index; prints nothing when it is unavailable).
+# libblas3 and liblapack3 keep theirs in blas/ and lapack/ (alternatives).
 soname_packages() {
     [ "$#" -gt 0 ] || return 0
     [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 0
@@ -1330,7 +1331,8 @@ soname_packages() {
                 k["usr/lib/" w[i]] = w[i]
             }
         }
-        ($1 in k) && !(k[$1] in seen) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print k[$1], p; seen[k[$1]] = 1 }'
+        { f = $1; sub(/^usr\/lib\/x86_64-linux-gnu\/(blas|lapack)\//, "usr/lib/x86_64-linux-gnu/", f) }
+        (f in k) && !(k[f] in seen) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print k[f], p; seen[k[f]] = 1 }'
 }
 
 # soname_dep_packages <libfoo.so[.N]> <runtime|build>: the Debian package
