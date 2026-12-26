@@ -31,6 +31,15 @@ node_makedep "$WORK/build/app" app 'npm>=9' && ! node_makedep "$WORK/build/app" 
     && ok "an app that only builds with Node gets the current one, one that runs on it Debian's" \
     || bad "node: $(cat "$WORK/node")"
 
+# A PKGBUILD that names them by their full path (anki) gets ours.
+eval "$(sed -n '/^node_paths()/,/^}/p' "$W")"
+mkdir -p "$T/nb"; for i in node yarn; do printf '#!/bin/sh\n' > "$T/nb/$i"; chmod +x "$T/nb/$i"; done
+printf 'export YARN_BINARY=/usr/bin/yarn\nexport N="/usr/bin/node" X=/usr/bin/node-gyp P=/usr/bin/pnpm\n' > "$T/PB"
+node_paths "$T/PB" "$T/nb"
+[ "$(cat "$T/PB")" = "export YARN_BINARY=$T/nb/yarn
+export N=\"$T/nb/node\" X=/usr/bin/node-gyp P=/usr/bin/pnpm" ] \
+    && ok "a PKGBUILD's /usr/bin/yarn becomes ours, other names stay" || bad "node_paths: $(cat "$T/PB")"
+
 mkdir -p "$T/pkg/src"
 printf 'pkgname=(netbeans-bin)\npkgdesc="Integrated development environment"\n' > "$T/pkg/PKGBUILD"
 cd "$T/pkg/src" || exit 1
