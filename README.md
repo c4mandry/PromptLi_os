@@ -43,6 +43,27 @@ GitHub release assets.
 `pkx` (`pkx/`) is the single front door: apt, then the AUR, then deb-get, then
 Chaotic-AUR.
 
+### Libraries Debian does not have
+
+Ready-made programs are often built on a newer system than Debian 13, or an
+older one. They are not refused for that (`pkx/src/bundle.rs`, `debian.rs`,
+`debfile.rs`):
+
+- **Newer libraries** (`libssl.so.4`, Qt 6.10, glibc 2.44) come from Arch's
+  repositories, signature checked, and go into the program's own package, in
+  `/usr/lib/zyvon-libs/<package>/lib`. Only that program uses them; nothing of
+  the system is replaced, and removing the package removes them. They are
+  renewed when the program is, not by `apt`.
+- **Older libraries** (`libssl1.1`, `libnode72`) are installed from the newest
+  older Debian or Ubuntu release that has them, beside the current ones.
+  `pkx -Syu` brings their updates.
+- The same goes for a downloaded `.deb` (`pkx -U app.deb`) made for another
+  release.
+- Official Arch packages that Debian lacks (niri, hyprland, ncspot) are
+  installed as Arch built them; building from the PKGBUILD is the fallback.
+- Still refused, with the reason: parts for other programs that need a newer C
+  library, and programs tied to another Python version.
+
 ## Drivers and Wi-Fi
 
 `zyvon-driver` (`tools/zyvon-driver`) lists the hardware and what it is missing,

@@ -18,6 +18,13 @@
 //!
 //! Only std — no async runtime, no config files, starts instantly.
 
+mod arch;
+mod bundle;
+mod debfile;
+mod debian;
+mod elf;
+mod libs;
+
 use std::env;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -257,6 +264,33 @@ fn apt(argv: &[&str]) -> i32 {
         Err(e) => {
             eprintln!("pkx: apt-get: {e}");
             -1
+        }
+    }
+}
+
+/// apt-get without its chatter: what it says is shown only when it fails.
+fn apt_quiet(argv: &[&str]) -> bool {
+    let o = Command::new("apt-get")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("APT_LISTCHANGES_FRONTEND", "none")
+        .args(["-qq", "-y", "-o", "DPkg::Lock::Timeout=300", "-o", "Dpkg::Use-Pty=0"])
+        .args(["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"])
+        .args(argv)
+        .stdin(Stdio::null())
+        .output();
+    match o {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stderr);
+            if no_space_message(&text) {
+                APT_NO_SPACE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            eprint!("{text}");
+            false
+        }
+        Err(e) => {
+            eprintln!("pkx: failed to run apt-get: {e}");
+            false
         }
     }
 }
@@ -1408,7 +1442,12 @@ fn cmd_install_flags(args: &[String], refresh: bool) {
             let mut argv: Vec<&str> = vec!["install"];
             argv.extend(&apt_flags);
             argv.push(&arg);
-            if apt(&argv) != 0 {
+            let rc = if !apt_direct_opts && arg.ends_with(".deb") && std::path::Path::new(&arg).is_file() {
+                debfile::install(std::path::Path::new(&arg), &apt_flags)
+            } else {
+                apt(&argv)
+            };
+            if rc != 0 {
                 stop_if_disk_full();
                 eprintln!("pkx: apt could not install {pkg}");
                 failed = true;
@@ -1657,6 +1696,7 @@ fn cmd_update(args: &[String]) {
         rc = 1;
     }
     let _ = apt(&["install", "-f"]);
+    debian::update_older();
     if find_in_path("zyvon-update") {
         println!("[zyvon] applying the OS release layer…");
         let mut cmd = Command::new("zyvon-update");
@@ -1905,14 +1945,7 @@ fn cmd_local_install(args: &[String]) {
             }
         }
     } else {
-        // .deb (or anything apt understands). Prefix a bare filename with
-        // ./ so apt treats it as a path, not a package name.
-        let arg = if file.contains('/') {
-            file.clone()
-        } else {
-            format!("./{file}")
-        };
-        apt(&["install", &arg])
+        debfile::install(std::path::Path::new(file), &[])
     };
     exit(st);
 }
@@ -2241,7 +2274,8 @@ fn debget_install(pkg: &str) -> bool {
     // The app's own package may have added a second definition of the
     // repository deb-get just added (Warp, TeamViewer).
     fix_apt_sources();
-    ok
+    // (made for another release: a library Debian 13 does not have)
+    ok && pkg_installed(pkg) || debfile::rescue(pkg)
 }
 
 /// Packages that need a second dpkg architecture: Debian's Steam depends
@@ -2369,6 +2403,13 @@ fn main() {
         libc_signal(SIGPIPE, SIG_DFL);
     }
 
+    // (its arguments are file and package names, not options)
+    if env::args().nth(1).as_deref() == Some("lib") {
+        if !is_root() {
+            reexec_root();
+        }
+        libs::cmd(&env::args().skip(2).collect::<Vec<_>>());
+    }
     let args: Vec<String> = normalize_args(env::args().skip(1).collect());
     if args.is_empty() {
         usage();

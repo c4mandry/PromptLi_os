@@ -2,11 +2,10 @@
 # Library checks of the pacman wrapper's .deb conversion, on fake packages:
 #   tests/pacman-wrapper-libs.sh [path/to/pacman-wrapper]
 # Needs gcc and dpkg-shlibdeps (dpkg-dev); runs as a normal user, offline.
-#  * a program that needs a library no Debian package has is refused
-#    (prebuilt for a newer Arch: paru-bin needs libalpm.so.16, libssl.so.4)
+#  * a program that needs a library that is nowhere to be had is refused
+#    (what Arch or an older Debian has is added before: pkx lib bundle,
+#    tested in pkx/src/bundle.rs)
 #  * a plugin library that needs one is only warned about
-#  * a program built for a newer glibc than this system's is refused, and
-#    so is one whose bundled libraries (the ones it loads) are
 #  * a library bundled in the package counts as present
 #  * one missing library does not cost the other files their dependencies
 #  * an unsubstituted "(= ${binary:Version})" from a symbols file is dropped
@@ -57,7 +56,7 @@ gcc -o "$P/usr/bin/plain" "$T/plain.c" || exit 1
 gcc -shared -fPIC -o "$P/usr/lib/thing/plugins/libzt-plugin.so" "$T/plugin.c" -L"$T/lib" -lzyvontest || exit 1
 check "$P"
 [ "$RC" -eq 0 ] && ok "a plugin with a missing library is not refused" || bad "plugin not refused (rc=$RC): $OUT"
-printf '%s\n' "$OUT" | grep -q 'libzyvontest.so.9 is not in Debian' \
+printf '%s\n' "$OUT" | grep -q 'libzyvontest.so.9 is in neither Debian nor Arch' \
     && ok "the plugin's missing library is warned about" || bad "plugin warning: $OUT"
 
 # 2b. A bundled helper program (not a command, not the app itself) needs
@@ -91,36 +90,6 @@ gcc -o "$P/opt/optbin/bin/optbinapp" "$T/prog.c" -L"$T/lib" -lzyvontest || exit 
 printf '#!/bin/sh\nD=/opt/optbin\nexec "$D/bin/optbinapp" "$@"\n' > "$P/usr/bin/optbin"; chmod +x "$P/usr/bin/optbin"
 check "$P"
 [ "$RC" -eq 1 ] && ok "an /opt/<app>/bin program is refused" || bad "opt bin program refused (rc=$RC): $OUT"
-
-# 2f. A program built against a newer glibc than this system's (prebuilt
-#     for a newer Arch: megasync-bin, masterpdfeditor): refused. (The
-#     version string stands in for the symbol versions such a build has.)
-P="$T/pkg-newglibc"; mkdir -p "$P/usr/bin"
-printf '#include <stdio.h>\nint main(void) { puts("GLIBC_2.99"); return 0; }\n' > "$T/newglibc.c"
-gcc -o "$P/usr/bin/newglibc" "$T/newglibc.c" || exit 1
-check "$P"
-[ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^glibc: needs 2.99' \
-    && ok "a program needing a newer glibc is refused" || bad "newer glibc (rc=$RC): $OUT"
-
-# 2g. The program is fine, but a library of the package that it loads
-#     needs the newer glibc (megasync-bin's bundled FFmpeg): refused.
-P="$T/pkg-newlib"; mkdir -p "$P/opt/fineapp/bin" "$P/opt/fineapp/lib"
-printf 'const char *zt_new = "GLIBC_2.99";\nint zt_answer(void) { return 42; }\n' > "$T/newlib.c"
-gcc -shared -fPIC -Wl,-soname,libzyvontest.so.9 -o "$P/opt/fineapp/lib/libzyvontest.so.9.0" "$T/newlib.c" || exit 1
-ln -s libzyvontest.so.9.0 "$P/opt/fineapp/lib/libzyvontest.so.9"
-gcc -o "$P/opt/fineapp/bin/fineapp" "$T/prog.c" -L"$T/lib" -lzyvontest -Wl,-rpath,'$ORIGIN/../lib' || exit 1
-check "$P"
-[ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^glibc: needs 2.99' \
-    && ok "a bundled library a program loads, needing a newer glibc, is refused" \
-    || bad "bundled newer-glibc library (rc=$RC): $OUT"
-
-# 2h. A bundled plugin that no program loads may need it: allowed.
-P="$T/pkg-newplugin"; mkdir -p "$P/usr/bin" "$P/usr/lib/newplugin"
-gcc -o "$P/usr/bin/plain" "$T/plain.c" || exit 1
-gcc -shared -fPIC -o "$P/usr/lib/newplugin/plugin.so" "$T/newlib.c" || exit 1
-check "$P"
-[ "$RC" -eq 0 ] && ok "a plugin needing a newer glibc that no program loads is allowed" \
-    || bad "unloaded newer-glibc plugin (rc=$RC): $OUT"
 
 # 3. The library is bundled in the package (an /opt app): nothing missing.
 P="$T/pkg-bundled"; mkdir -p "$P/opt/thing/lib"
