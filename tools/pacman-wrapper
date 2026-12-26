@@ -1170,6 +1170,16 @@ node_makedep() {
     basename "$1" >> "$WORK/node"
 }
 
+# node_paths <PKGBUILD> <directory>: tools of ours that it names by their
+# full path in Arch (anki: YARN_BINARY=/usr/bin/yarn).
+node_paths() {
+    local _nt
+    for _nt in node npm npx yarn pnpm; do
+        [ -x "$2/$_nt" ] && sed -E -i "s#/usr/bin/$_nt([^a-zA-Z0-9_-]|\$)#$2/$_nt\\1#g" "$1"
+    done
+    return 0
+}
+
 runs_on_node() { srcinfo_get "$1" "$2" depends | grep -qE '^nodejs([<>=-]|$)'; }
 
 # Node: like Rust, Arch packages follow the current release. Debian 13 has
@@ -1295,11 +1305,7 @@ build_base() {
     BUILD_NODE=""
     if grep -qx "$_base" "$WORK/node" 2>/dev/null; then
         BUILD_NODE="$BUILD_HOME/.cache/zyvon-node/bin"
-        # (anki's PKGBUILD names /usr/bin/yarn; ours are in that directory)
-        for _nt in node npm npx yarn pnpm; do
-            [ -x "$BUILD_NODE/$_nt" ] && [ ! -e "/usr/bin/$_nt" ] \
-                && sed -i "s|/usr/bin/$_nt\([^a-zA-Z0-9_-]\|\$\)|$BUILD_NODE/$_nt\1|g" "$_dir/PKGBUILD"
-        done
+        node_paths "$_dir/PKGBUILD" "$BUILD_NODE"
     fi
     appimage_binfmt_off
     if ! run_builder "$_dir" "$_mk"; then
