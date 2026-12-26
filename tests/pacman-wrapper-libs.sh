@@ -149,7 +149,8 @@ r=$(soname_dep_packages libnothere.so build)
 [ -z "$r" ] && ok "an unknown library maps to nothing" || bad "unknown library: '$r'"
 
 # 7. What the package's own code imports and Arch ships inside a library:
-#    GObject typelibs (gir1.2-*, bottles) and PySide modules (protonup-qt).
+#    GObject typelibs (gir1.2-*, bottles), PySide (protonup-qt) and PyQt
+#    modules (anki).
 eval "$(sed -n '/^code_deps_packages()/,/^}/p' "$W")"
 # A stand-in apt-cache: Debian has these (gir1.2-gst-1.0 is a Provides of
 # gir1.2-gstreamer-1.0).
@@ -159,6 +160,7 @@ cat > "$T/fakebin/apt-cache" <<'EOS'
 case "$3" in
     gir1.2-secret-1|gir1.2-gtk-3.0|gir1.2-gst-1.0|gir1.2-gstreamer-1.0|gir1.2-adw-1) exit 0 ;;
     python3-pyside6.qtcore|python3-pyside6.qtgui|python3-pyside6.qtwidgets|python3-pyside6.qtsvg) exit 0 ;;
+    python3-pyqt6|python3-pyqt6.qtquick|python3-pyqt6.qtsvg|python3-pyqt5|python3-pyqt5.qtsvg) exit 0 ;;
 esac
 exit 100
 EOS
@@ -172,6 +174,17 @@ printf '%s\n' 'usr/lib/x86_64-linux-gnu/girepository-1.0/Gst-1.0.typelib introsp
 r=$(code_deps_packages "$P" | tr '\n' ' ')
 [ "$r" = "gir1.2-adw-1 gir1.2-gstreamer-1.0 gir1.2-gtk-3.0 gir1.2-secret-1 python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtsvg python3-pyside6.qtwidgets " ] \
     && ok "typelibs and PySide modules the code imports become dependencies" || bad "code deps: '$r'"
+# PyQt (anki): the packages come from Debian's file index, and only those of
+# the PyQt the package depends on.
+P="$T/pkg-pyqt"; mkdir -p "$P/usr/lib/python3/dist-packages/aqt"
+printf 'try:\n    from PyQt6.QtQuickWidgets import *\n    from PyQt6.QtCore import Qt\n    from PyQt6 import QtSvg, sip\nexcept ImportError:\n    from PyQt5.QtSvg import *\n' > "$P/usr/lib/python3/dist-packages/aqt/qt.py"
+{ printf '%s\n' 'usr/lib/python3/dist-packages/PyQt6/QtCore.abi3.so python/python3-pyqt6'
+  printf '%s\n' 'usr/lib/python3/dist-packages/PyQt6/QtQuickWidgets.abi3.so python/python3-pyqt6.qtquick'; } | gzip > "$CONTENTS"
+r=$(code_deps_packages "$P" "python3, python3-pyqt6, zstd" | tr '\n' ' ')
+[ "$r" = "python3-pyqt6 python3-pyqt6.qtquick python3-pyqt6.qtsvg " ] \
+    && ok "PyQt modules the code imports become dependencies" || bad "pyqt deps: '$r'"
+r=$(code_deps_packages "$P" "python3, zstd")
+[ -z "$r" ] && ok "PyQt named by code that does not depend on it adds nothing" || bad "pyqt without the dependency: '$r'"
 P="$T/pkg-nocode"; mkdir -p "$P/usr/bin"; printf '#!/bin/sh\necho hi\n' > "$P/usr/bin/hi"
 r=$(code_deps_packages "$P")
 [ -z "$r" ] && ok "code without such imports adds nothing" || bad "no-code deps: '$r'"
