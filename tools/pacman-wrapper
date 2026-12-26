@@ -362,7 +362,7 @@ python-pip|python3-pip|-
 python-pillow|python3-pil|-
 python-gobject|python3-gi|-
 python-pyqt5|python3-pyqt5|-
-python-pyqt6|python3-pyqt6|-
+python-pyqt6|python3-pyqt6|pyqt6-dev-tools
 pyside6|python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets|libpyside6-dev
 pyside2|python3-pyside2.qtcore python3-pyside2.qtgui python3-pyside2.qtwidgets|libpyside2-dev
 libopenshot|libopenshot25t64 python3-openshot|libopenshot-dev
@@ -1524,29 +1524,38 @@ soname_dep_packages() {
         }'
 }
 
-# code_deps_packages <root>: Debian packages that the package's own Python
-# or JavaScript code imports and that Arch ships inside a library package,
-# so no Arch dependency names them on Debian:
+# code_deps_packages <root> [<dependencies>]: Debian packages that the
+# package's own Python or JavaScript code imports and that Arch ships inside
+# a library package, so no Arch dependency names them on Debian:
 #  * GObject typelibs: gi.require_version("Secret", "1") needs
 #    gir1.2-secret-1 (Arch's libsecret has it; bottles quit with
 #    "Namespace Secret not available");
 #  * PySide modules: Arch's one pyside6 is ~60 Debian packages
-#    (protonup-qt quit with "No module named 'PySide6.QtCore'").
+#    (protonup-qt quit with "No module named 'PySide6.QtCore'");
+#  * PyQt modules, likewise (anki: "No module named 'PyQt6.QtQuick'"), but
+#    only of the PyQt the package depends on: code that runs with either
+#    PyQt5 or PyQt6 names both and needs one.
 code_deps_packages() {
-    local _hits _want _p _tls _found _t _k _a _b _m
+    local _hits _want _p _tls _found _t _k _a _b _m _qts
     _hits=$(find "$1" -path "$1/DEBIAN" -prune -o -type f -size -2M \
             \( -name '*.py' -o -name '*.js' -o -path '*/bin/*' \) -print0 2>/dev/null \
-        | xargs -0 -r grep -hoIE "require_version\(['\"][A-Za-z0-9]+['\"], *['\"][0-9.]+['\"]|gi://[A-Za-z0-9]+\?version=[0-9.]+|(from|import) +PySide[26](\.Qt[A-Za-z0-9]+| +import +[A-Za-z0-9_, ]+)" 2>/dev/null \
+        | xargs -0 -r grep -hoIE "require_version\(['\"][A-Za-z0-9]+['\"], *['\"][0-9.]+['\"]|gi://[A-Za-z0-9]+\?version=[0-9.]+|(from|import) +Py(Side[26]|Qt[56])(\.Qt[A-Za-z0-9]+| +import +[A-Za-z0-9_, ]+)" 2>/dev/null \
         | sort -u)
     [ -n "$_hits" ] || return 0
     _want=$(printf '%s\n' "$_hits" | sed -nE \
         -e "s/^require_version\(['\"]([A-Za-z0-9]+)['\"], *['\"]([0-9.]+)['\"]$/typelib \1-\2.typelib/p" \
         -e 's/^gi:\/\/([A-Za-z0-9]+)\?version=([0-9.]+)$/typelib \1-\2.typelib/p' \
         -e 's/^(from|import) +PySide([26])\.Qt([A-Za-z0-9]+)$/pyside\2 \3/p' \
-        -e 's/^from +PySide([26]) +import +(.*)$/pysidelist \1 \2/p')
+        -e 's/^from +PySide([26]) +import +(.*)$/pysidelist \1 \2/p' \
+        -e 's/^(from|import) +PyQt([56])\.(Qt[A-Za-z0-9]+)$/pyqt \2 \3/p' \
+        -e 's/^from +PyQt([56]) +import +(.*)$/pyqt \1 \2/p')
     _want=$(printf '%s\n' "$_want" | while read -r _k _a _b; do
         case "$_k" in
             typelib) printf 'typelib %s\n' "$_a" ;;
+            pyqt)    case "${2:-}" in *python3-pyqt"$_a"*) ;; *) continue ;; esac
+                     for _m in $(printf '%s' "$_b" | tr ',' ' '); do
+                         case "$_m" in Qt*) printf 'pyqt PyQt%s/%s\n' "$_a" "$_m" ;; esac
+                     done ;;
             pyside*) [ "$_k" = pysidelist ] || { printf 'deb python3-pyside%s.qt%s\n' "${_k#pyside}" "$(printf '%s' "$_a" | tr '[:upper:]' '[:lower:]')"; continue; }
                      for _m in $(printf '%s' "$_b" | tr ',' ' '); do
                          case "$_m" in Qt*) printf 'deb python3-pyside%s.%s\n' "$_a" "$(printf '%s' "$_m" | tr '[:upper:]' '[:lower:]')" ;; esac
@@ -1557,13 +1566,20 @@ code_deps_packages() {
     # index (Gst-1.0 is gir1.2-gstreamer-1.0, GLib-2.0 gir1.2-glib-2.0, …),
     # else the usual gir1.2-<name>-<version>.
     _tls=$(printf '%s\n' "$_want" | sed -n 's/^typelib //p')
+    # PyQt modules the same way: QtQuickWidgets is in python3-pyqt6.qtquick,
+    # QtSql in python3-pyqt6 itself but in PyQt5's own python3-pyqt5.qtsql.
+    _qts=$(printf '%s\n' "$_want" | sed -n 's/^pyqt //p')
     _found=""
-    if [ -n "$_tls" ] && [ "${ZYVON_OFFLINE:-0}" -ne 1 ] && contents_fetch 2>/dev/null; then
+    if [ -n "$_tls$_qts" ] && [ "${ZYVON_OFFLINE:-0}" -ne 1 ] && contents_fetch 2>/dev/null; then
         # shellcheck disable=SC2086
-        _found=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$(echo $_tls)" '
+        _found=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$(echo $_tls $_qts)" '
             BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) k[w[i]] = 1 }
             $1 ~ /^usr\/lib\/(x86_64-linux-gnu\/)?girepository-1\.0\// {
                 f = $1; sub(/.*\//, "", f)
+                if ((f in k) && !(f in seen)) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print f, p; seen[f] = 1 }
+            }
+            $1 ~ /^usr\/lib\/python3\/dist-packages\/PyQt[56]\/Qt[A-Za-z0-9]+\..*so$/ {
+                f = $1; sub(/.*\/dist-packages\//, "", f); sub(/\..*/, "", f)
                 if ((f in k) && !(f in seen)) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print f, p; seen[f] = 1 }
             }')
     fi
@@ -1571,6 +1587,11 @@ code_deps_packages() {
       for _t in $_tls; do
           _p=$(printf '%s\n' "$_found" | awk -v t="$_t" '$1 == t { print $2; exit }')
           [ -n "$_p" ] || _p="gir1.2-$(printf '%s' "${_t%.typelib}" | tr '[:upper:]' '[:lower:]')"
+          printf '%s\n' "$_p"
+      done
+      for _t in $_qts; do
+          _p=$(printf '%s\n' "$_found" | awk -v t="$_t" '$1 == t { print $2; exit }')
+          [ -n "$_p" ] || _p="python3-$(printf '%s' "$_t" | tr '/' '.' | tr '[:upper:]' '[:lower:]')"
           printf '%s\n' "$_p"
       done
     } | sort -u | while read -r _p; do
@@ -1823,7 +1844,7 @@ install_arch_archive() {
             [ -n "$_lp" ] && _deps="${_deps:+$_deps, }$_lp"
         fi
         rm -f "$_tmp.missing"
-        _cp=$(code_deps_packages "$_tmp" | join_list)
+        _cp=$(code_deps_packages "$_tmp" "$_deps" | join_list)
         [ -n "$_cp" ] && _deps="${_deps:+$_deps, }$_cp"
     fi
 
