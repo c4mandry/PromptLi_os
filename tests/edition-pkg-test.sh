@@ -192,6 +192,19 @@ chk aur-gone-runtime-fast "grep -q \"needs python2\" /tmp/t.log && [ \$((S1 - S0
 chk pkx-gone-python2 "! pkx install python2 >/tmp/t.log 2>&1 && grep -q \"end of life\" /tmp/t.log"
 pkx install ntop >/tmp/t.log 2>&1; chk pkx-ntop-successor "dpkg -s ntopng && grep -q \"installing ntopng instead of ntop\" /tmp/t.log && grep -q apt-stable/trixie/ /etc/apt/sources.list.d/ntop-stable.list" || tail -5 /tmp/t.log
 pkx install nvim >/tmp/t.log 2>&1; chk pkx-nvim-neovim "dpkg -s neovim && grep -q \"installing neovim instead of nvim\" /tmp/t.log"
+echo ===LIBS
+# Libraries Debian 13 does not have. Newer (a ready-made Arch program): they
+# come with the program, for it alone, and go with it.
+pkx -i ncspot >/tmp/t.log 2>&1; chk libs-newer "ncspot --version && [ -d /usr/lib/zyvon-libs/ncspot/lib ]" || tail -8 /tmp/t.log
+chk libs-system-untouched "! ldconfig -p | grep -q zyvon-libs && dpkg -V libc6 libssl3t64"
+pacman -R --noconfirm ncspot >/tmp/t.log 2>&1; chk libs-gone-with-program "[ ! -e /usr/lib/zyvon-libs/ncspot ]" || tail -5 /tmp/t.log
+# Older (a .deb made for Debian 11): beside the current one, kept up to date.
+for B in http://deb.debian.org/debian http://archive.debian.org/debian; do
+    P=$(curl -sfL $B/dists/bullseye/main/binary-amd64/Packages.gz | zcat 2>/dev/null | sed -n "/^Package: wrk$/,/^$/s/^Filename: //p" | head -1)
+    [ -n "$P" ] && curl -sfLo /tmp/wrk-old.deb $B/$P && break
+done
+pkx -i /tmp/wrk-old.deb >/tmp/t.log 2>&1; chk libs-older-deb "wrk --version 2>&1 | grep -q ^wrk && dpkg -s libssl1.1 && dpkg -s libssl3t64 && grep -q ^libssl1.1 /var/lib/zyvon/older-pkgs" || tail -8 /tmp/t.log
+chk libs-dpkg-clean "[ -z \"\$(dpkg --audit)\" ]"
 echo ===RM; pacman -Rns --noconfirm sl pfetch peaclock >/tmp/t.log 2>&1; chk rm "! pacman -Qm | grep -q pfetch"
 echo ===TERM
 # The console terminal: foot in cage on editions 1/3/4, plain on 2.

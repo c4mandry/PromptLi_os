@@ -2,11 +2,10 @@
 # Library checks of the pacman wrapper's .deb conversion, on fake packages:
 #   tests/pacman-wrapper-libs.sh [path/to/pacman-wrapper]
 # Needs gcc and dpkg-shlibdeps (dpkg-dev); runs as a normal user, offline.
-#  * a program that needs a library no Debian package has is refused
-#    (prebuilt for a newer Arch: paru-bin needs libalpm.so.16, libssl.so.4)
+#  * a program that needs a library that is nowhere to be had is refused
+#    (what Arch or an older Debian has is added before: pkx lib bundle,
+#    tested in pkx/src/bundle.rs)
 #  * a plugin library that needs one is only warned about
-#  * a program built for a newer glibc than this system's is refused, and
-#    so is one whose bundled libraries (the ones it loads) are
 #  * a library bundled in the package counts as present
 #  * one missing library does not cost the other files their dependencies
 #  * an unsubstituted "(= ${binary:Version})" from a symbols file is dropped
@@ -57,7 +56,7 @@ gcc -o "$P/usr/bin/plain" "$T/plain.c" || exit 1
 gcc -shared -fPIC -o "$P/usr/lib/thing/plugins/libzt-plugin.so" "$T/plugin.c" -L"$T/lib" -lzyvontest || exit 1
 check "$P"
 [ "$RC" -eq 0 ] && ok "a plugin with a missing library is not refused" || bad "plugin not refused (rc=$RC): $OUT"
-printf '%s\n' "$OUT" | grep -q 'libzyvontest.so.9 is not in Debian' \
+printf '%s\n' "$OUT" | grep -q 'libzyvontest.so.9 is in neither Debian nor Arch' \
     && ok "the plugin's missing library is warned about" || bad "plugin warning: $OUT"
 
 # 2b. A bundled helper program (not a command, not the app itself) needs
@@ -91,36 +90,6 @@ gcc -o "$P/opt/optbin/bin/optbinapp" "$T/prog.c" -L"$T/lib" -lzyvontest || exit 
 printf '#!/bin/sh\nD=/opt/optbin\nexec "$D/bin/optbinapp" "$@"\n' > "$P/usr/bin/optbin"; chmod +x "$P/usr/bin/optbin"
 check "$P"
 [ "$RC" -eq 1 ] && ok "an /opt/<app>/bin program is refused" || bad "opt bin program refused (rc=$RC): $OUT"
-
-# 2f. A program built against a newer glibc than this system's (prebuilt
-#     for a newer Arch: megasync-bin, masterpdfeditor): refused. (The
-#     version string stands in for the symbol versions such a build has.)
-P="$T/pkg-newglibc"; mkdir -p "$P/usr/bin"
-printf '#include <stdio.h>\nint main(void) { puts("GLIBC_2.99"); return 0; }\n' > "$T/newglibc.c"
-gcc -o "$P/usr/bin/newglibc" "$T/newglibc.c" || exit 1
-check "$P"
-[ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^glibc: needs 2.99' \
-    && ok "a program needing a newer glibc is refused" || bad "newer glibc (rc=$RC): $OUT"
-
-# 2g. The program is fine, but a library of the package that it loads
-#     needs the newer glibc (megasync-bin's bundled FFmpeg): refused.
-P="$T/pkg-newlib"; mkdir -p "$P/opt/fineapp/bin" "$P/opt/fineapp/lib"
-printf 'const char *zt_new = "GLIBC_2.99";\nint zt_answer(void) { return 42; }\n' > "$T/newlib.c"
-gcc -shared -fPIC -Wl,-soname,libzyvontest.so.9 -o "$P/opt/fineapp/lib/libzyvontest.so.9.0" "$T/newlib.c" || exit 1
-ln -s libzyvontest.so.9.0 "$P/opt/fineapp/lib/libzyvontest.so.9"
-gcc -o "$P/opt/fineapp/bin/fineapp" "$T/prog.c" -L"$T/lib" -lzyvontest -Wl,-rpath,'$ORIGIN/../lib' || exit 1
-check "$P"
-[ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -q '^glibc: needs 2.99' \
-    && ok "a bundled library a program loads, needing a newer glibc, is refused" \
-    || bad "bundled newer-glibc library (rc=$RC): $OUT"
-
-# 2h. A bundled plugin that no program loads may need it: allowed.
-P="$T/pkg-newplugin"; mkdir -p "$P/usr/bin" "$P/usr/lib/newplugin"
-gcc -o "$P/usr/bin/plain" "$T/plain.c" || exit 1
-gcc -shared -fPIC -o "$P/usr/lib/newplugin/plugin.so" "$T/newlib.c" || exit 1
-check "$P"
-[ "$RC" -eq 0 ] && ok "a plugin needing a newer glibc that no program loads is allowed" \
-    || bad "unloaded newer-glibc plugin (rc=$RC): $OUT"
 
 # 3. The library is bundled in the package (an /opt app): nothing missing.
 P="$T/pkg-bundled"; mkdir -p "$P/opt/thing/lib"
@@ -180,7 +149,8 @@ r=$(soname_dep_packages libnothere.so build)
 [ -z "$r" ] && ok "an unknown library maps to nothing" || bad "unknown library: '$r'"
 
 # 7. What the package's own code imports and Arch ships inside a library:
-#    GObject typelibs (gir1.2-*, bottles) and PySide modules (protonup-qt).
+#    GObject typelibs (gir1.2-*, bottles), PySide (protonup-qt) and PyQt
+#    modules (anki).
 eval "$(sed -n '/^code_deps_packages()/,/^}/p' "$W")"
 # A stand-in apt-cache: Debian has these (gir1.2-gst-1.0 is a Provides of
 # gir1.2-gstreamer-1.0).
@@ -190,6 +160,7 @@ cat > "$T/fakebin/apt-cache" <<'EOS'
 case "$3" in
     gir1.2-secret-1|gir1.2-gtk-3.0|gir1.2-gst-1.0|gir1.2-gstreamer-1.0|gir1.2-adw-1) exit 0 ;;
     python3-pyside6.qtcore|python3-pyside6.qtgui|python3-pyside6.qtwidgets|python3-pyside6.qtsvg) exit 0 ;;
+    python3-pyqt6|python3-pyqt6.qtquick|python3-pyqt6.qtsvg|python3-pyqt5|python3-pyqt5.qtsvg) exit 0 ;;
 esac
 exit 100
 EOS
@@ -203,6 +174,17 @@ printf '%s\n' 'usr/lib/x86_64-linux-gnu/girepository-1.0/Gst-1.0.typelib introsp
 r=$(code_deps_packages "$P" | tr '\n' ' ')
 [ "$r" = "gir1.2-adw-1 gir1.2-gstreamer-1.0 gir1.2-gtk-3.0 gir1.2-secret-1 python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtsvg python3-pyside6.qtwidgets " ] \
     && ok "typelibs and PySide modules the code imports become dependencies" || bad "code deps: '$r'"
+# PyQt (anki): the packages come from Debian's file index, and only those of
+# the PyQt the package depends on.
+P="$T/pkg-pyqt"; mkdir -p "$P/usr/lib/python3/dist-packages/aqt"
+printf 'try:\n    from PyQt6.QtQuickWidgets import *\n    from PyQt6.QtCore import Qt\n    from PyQt6 import QtSvg, sip\nexcept ImportError:\n    from PyQt5.QtSvg import *\n' > "$P/usr/lib/python3/dist-packages/aqt/qt.py"
+{ printf '%s\n' 'usr/lib/python3/dist-packages/PyQt6/QtCore.abi3.so python/python3-pyqt6'
+  printf '%s\n' 'usr/lib/python3/dist-packages/PyQt6/QtQuickWidgets.abi3.so python/python3-pyqt6.qtquick'; } | gzip > "$CONTENTS"
+r=$(code_deps_packages "$P" "python3, python3-pyqt6, zstd" | tr '\n' ' ')
+[ "$r" = "python3-pyqt6 python3-pyqt6.qtquick python3-pyqt6.qtsvg " ] \
+    && ok "PyQt modules the code imports become dependencies" || bad "pyqt deps: '$r'"
+r=$(code_deps_packages "$P" "python3, zstd")
+[ -z "$r" ] && ok "PyQt named by code that does not depend on it adds nothing" || bad "pyqt without the dependency: '$r'"
 P="$T/pkg-nocode"; mkdir -p "$P/usr/bin"; printf '#!/bin/sh\necho hi\n' > "$P/usr/bin/hi"
 r=$(code_deps_packages "$P")
 [ -z "$r" ] && ok "code without such imports adds nothing" || bad "no-code deps: '$r'"
