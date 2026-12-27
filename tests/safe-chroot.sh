@@ -44,5 +44,10 @@ rm -f "$R/etc/resolv.conf" 2>/dev/null || true
 cp /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null || true
 
 rc=0
-unshare --pid --fork --kill-child --mount-proc="$R/proc" chroot "$R" "$@" || rc=$?
+# Process 1 of the new list stays outside the chroot: programs compare their
+# root with its root to see that they run in a chroot. With the command itself
+# as process 1, systemctl took the test root for a booted system and package
+# scripts failed ("Failed to connect to system scope bus": beszel-agent).
+unshare --pid --fork --kill-child --mount-proc="$R/proc" \
+    sh -c 'r=$1; shift; chroot "$r" "$@"; exit $?' sh "$R" "$@" || rc=$?
 exit $rc
