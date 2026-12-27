@@ -32,7 +32,7 @@ export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 umask 022
 
-PACMAN_WRAPPER_VERSION="3.7.0"
+PACMAN_WRAPPER_VERSION="3.8.0"
 AUR_URL="https://aur.archlinux.org"
 ZYVON_STATE=/var/lib/zyvon
 AUR_LIST="$ZYVON_STATE/aur-pkgs"
@@ -196,6 +196,9 @@ libsecret|libsecret-1-0|libsecret-1-dev
 libnotify|libnotify4|libnotify-dev
 libappindicator-gtk3|libayatana-appindicator3-1|libayatana-appindicator3-dev
 at-spi2-core|libatspi2.0-0t64|libatspi2.0-dev
+at-spi2-atk|libatk-bridge2.0-0t64|libatk-bridge2.0-dev
+mime-types|media-types|-
+mailcap|media-types mailcap|-
 nss|libnss3|libnss3-dev
 nspr|libnspr4|libnspr4-dev
 cups|libcups2t64|libcups2-dev
@@ -359,7 +362,7 @@ python-pip|python3-pip|-
 python-pillow|python3-pil|-
 python-gobject|python3-gi|-
 python-pyqt5|python3-pyqt5|-
-python-pyqt6|python3-pyqt6|-
+python-pyqt6|python3-pyqt6|pyqt6-dev-tools
 pyside6|python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets|libpyside6-dev
 pyside2|python3-pyside2.qtcore python3-pyside2.qtgui python3-pyside2.qtwidgets|libpyside2-dev
 libopenshot|libopenshot25t64 python3-openshot|libopenshot-dev
@@ -429,6 +432,8 @@ wordnet-progs|wordnet|-
 wordnet-common|wordnet-base|-
 highway|libhwy1t64|libhwy-dev
 org.freedesktop.secrets|gnome-keyring|-
+xdg-desktop-portal-impl|xdg-desktop-portal-gtk|-
+python-pyqt6-webengine|python3-pyqt6.qtwebengine|-
 MAP
 }
 
@@ -584,6 +589,9 @@ resolve_runtime() {
     # User-typed names stop here: "pacman -S foo" must not grab an unrelated
     # libfoo1 when the AUR has the real foo.
     [ "${RESOLVE_STRICT:-0}" -eq 1 ] && return 1
+    # A program of Arch's is not the library of that name (anki's build
+    # needs the tool uv and got libuv).
+    [ "$(official_kind "$_rn")" = tool ] && return 1
     # Library sonames: Arch "foo"/"libfoo" → Debian "libfoo1", "libfoo-2.0-0", "libfoo3t64".
     case "$_rn" in lib*) _stem="$_rn" ;; *) _stem="lib$_rn" ;; esac
     _so=$(apt-cache pkgnames "$_stem" 2>/dev/null \
@@ -628,7 +636,7 @@ resolve_build() {
             if [ -n "$_rt" ]; then
                 _dev=$(dev_from_source "$(printf '%s\n' "$_rt" | grep '^lib' | head -1)")
             fi
-            if [ -z "$_dev" ]; then
+            if [ -z "$_dev" ] && [ "$(official_kind "$_bn")" != tool ]; then
                 for _cand in "lib${_bn#lib}-dev" "${_bn}-dev"; do
                     if apt_has "$_cand"; then _dev="$_cand"; break; fi
                 done
@@ -963,7 +971,7 @@ aur_side_provides() {
 # plan_dep <arch-dep> <runtime|build>: decide where a dependency comes from.
 # Debian first (prebuilt, signed), then the AUR (built before its users).
 plan_dep() {
-    local _dn _kind _pk _prov _gone _ob
+    local _dn _kind _pk _prov _gone _ob _okind
     _dn="${1%%[<>=]*}"; _kind="$2"
     [ -n "$_dn" ] || return 0
     case "$_dn" in
@@ -999,6 +1007,13 @@ plan_dep() {
         warn "${_name:+$_name needs }$_dn: $_gone"
         return 1
     fi
+    # A library for a ready-made program (nothing is compiled): the .deb
+    # conversion puts it into the package. ayugram-desktop-bin compiled two
+    # from the AUR's -git packages for that.
+    if [ "$_kind" = runtime ] && [ "$(official_kind "$_dn")" = libraries ]; then
+        log "   $_dn (library) → added from Arch with the program"
+        return 0
+    fi
     _prov=$(aur_provider "$_dn") || _prov=""
     # Arch's own package, when it holds no compiled code, before an AUR
     # package that only says it provides the name: onlyoffice-bin's
@@ -1006,7 +1021,16 @@ plan_dep() {
     # Google font; notion-app-electron's asar came from nowhere at all.
     case "$_prov" in
         "$_dn"|"$_dn-bin") ;;
-        *)  if _ob=$(arch_official "$_dn" pkgbase any); then
+        *)  # A program: ready-made (hyprwayland-scanner was compiled from
+            # the AUR's -git package).
+            # (to build against a library its headers must fit too)
+            _okind=$(official_kind "$_dn") || _okind=""
+            if [ "$_okind" = tool ] || { [ "$_okind" = both ] && [ "$_kind" = runtime ]; }; then
+                log "   $_dn → Arch's own package"
+                grep -qx -- "$_dn" "$WORK/prebuilt" 2>/dev/null || printf '%s\n' "$_dn" >> "$WORK/prebuilt"
+                return 0
+            fi
+            if _ob=$(arch_official "$_dn" pkgbase any); then
                 log "   $_dn → Arch's own package (base $_ob)"
                 use_official "$_dn" "$_ob"
                 aur_plan "$_dn" dep && return 0
@@ -1025,7 +1049,15 @@ plan_dep() {
         return $?
     fi
     command -v "$_dn" >/dev/null 2>&1 && return 0
-    warn "dependency '$_dn' is not in Debian or the AUR — building without it"
+    # A library only Arch has: built from Arch's own PKGBUILD first.
+    if _ob=$(arch_official "$_dn" pkgbase); then
+        log "   $_dn → Arch's own package (base $_ob)"
+        use_official "$_dn" "$_ob"
+        aur_plan "$_dn" dep && return 0
+        warn "$_dn could not be planned — going on without it"
+        return 0
+    fi
+    warn "dependency '$_dn' is in neither Debian, the AUR nor Arch — building without it"
     return 0
 }
 
@@ -1138,6 +1170,16 @@ node_makedep() {
     basename "$1" >> "$WORK/node"
 }
 
+# node_paths <PKGBUILD> <directory>: tools of ours that it names by their
+# full path in Arch (anki: YARN_BINARY=/usr/bin/yarn).
+node_paths() {
+    local _nt
+    for _nt in node npm npx yarn pnpm; do
+        [ -x "$2/$_nt" ] && sed -E -i "s#/usr/bin/$_nt([^a-zA-Z0-9_-]|\$)#$2/$_nt\\1#g" "$1"
+    done
+    return 0
+}
+
 runs_on_node() { srcinfo_get "$1" "$2" depends | grep -qE '^nodejs([<>=-]|$)'; }
 
 # Node: like Rust, Arch packages follow the current release. Debian 13 has
@@ -1182,6 +1224,16 @@ NODE
 }
 
 install_apt_plan() {
+    local _rp
+    install_debian_plan
+    [ -s "$WORK/prebuilt" ] || return 0
+    while IFS= read -r _rp <&3; do
+        # (in a shell of its own: it has a work directory of its own)
+        ( WORK=""; official_prebuilt "$_rp" dep ) || warn "$_rp could not be installed (the build may still work)"
+    done 3< "$WORK/prebuilt"
+    return 0
+}
+install_debian_plan() {
     [ -s "$WORK/apt" ] || return 0
     _todo=""
     while IFS= read -r _p; do
@@ -1251,7 +1303,10 @@ build_base() {
     log ":: building $_base (makepkg as $BUILD_USER)"
     _mk="$REAL_MAKEPKG --nodeps --nocheck --noconfirm --noprogressbar --force --cleanbuild"
     BUILD_NODE=""
-    grep -qx "$_base" "$WORK/node" 2>/dev/null && BUILD_NODE="$BUILD_HOME/.cache/zyvon-node/bin"
+    if grep -qx "$_base" "$WORK/node" 2>/dev/null; then
+        BUILD_NODE="$BUILD_HOME/.cache/zyvon-node/bin"
+        node_paths "$_dir/PKGBUILD" "$BUILD_NODE"
+    fi
     appimage_binfmt_off
     if ! run_builder "$_dir" "$_mk"; then
         warn "makepkg failed for $_base — retrying without PGP verification"
@@ -1299,7 +1354,11 @@ build_base() {
             fi
         done
     done
-    for _deb in "$_dir"/*.deb; do
+    # A .deb here is the vendor's own, which the PKGBUILD downloaded to repack
+    # (spotify, onlyoffice-bin). It is a stand-in for a package that could not
+    # be installed, never an addition: the same program came twice, or dpkg
+    # stopped at "trying to overwrite" after fetching all its dependencies.
+    [ "$_ok" -eq 1 ] || for _deb in "$_dir"/*.deb; do
         [ -f "$_deb" ] || continue
         install_deb_file "$_deb" && _ok=1
     done
@@ -1469,29 +1528,38 @@ soname_dep_packages() {
         }'
 }
 
-# code_deps_packages <root>: Debian packages that the package's own Python
-# or JavaScript code imports and that Arch ships inside a library package,
-# so no Arch dependency names them on Debian:
+# code_deps_packages <root> [<dependencies>]: Debian packages that the
+# package's own Python or JavaScript code imports and that Arch ships inside
+# a library package, so no Arch dependency names them on Debian:
 #  * GObject typelibs: gi.require_version("Secret", "1") needs
 #    gir1.2-secret-1 (Arch's libsecret has it; bottles quit with
 #    "Namespace Secret not available");
 #  * PySide modules: Arch's one pyside6 is ~60 Debian packages
-#    (protonup-qt quit with "No module named 'PySide6.QtCore'").
+#    (protonup-qt quit with "No module named 'PySide6.QtCore'");
+#  * PyQt modules, likewise (anki: "No module named 'PyQt6.QtQuick'"), but
+#    only of the PyQt the package depends on: code that runs with either
+#    PyQt5 or PyQt6 names both and needs one.
 code_deps_packages() {
-    local _hits _want _p _tls _found _t _k _a _b _m
+    local _hits _want _p _tls _found _t _k _a _b _m _qts
     _hits=$(find "$1" -path "$1/DEBIAN" -prune -o -type f -size -2M \
             \( -name '*.py' -o -name '*.js' -o -path '*/bin/*' \) -print0 2>/dev/null \
-        | xargs -0 -r grep -hoIE "require_version\(['\"][A-Za-z0-9]+['\"], *['\"][0-9.]+['\"]|gi://[A-Za-z0-9]+\?version=[0-9.]+|(from|import) +PySide[26](\.Qt[A-Za-z0-9]+| +import +[A-Za-z0-9_, ]+)" 2>/dev/null \
+        | xargs -0 -r grep -hoIE "require_version\(['\"][A-Za-z0-9]+['\"], *['\"][0-9.]+['\"]|gi://[A-Za-z0-9]+\?version=[0-9.]+|(from|import) +Py(Side[26]|Qt[56])(\.Qt[A-Za-z0-9]+| +import +[A-Za-z0-9_, ]+)" 2>/dev/null \
         | sort -u)
     [ -n "$_hits" ] || return 0
     _want=$(printf '%s\n' "$_hits" | sed -nE \
         -e "s/^require_version\(['\"]([A-Za-z0-9]+)['\"], *['\"]([0-9.]+)['\"]$/typelib \1-\2.typelib/p" \
         -e 's/^gi:\/\/([A-Za-z0-9]+)\?version=([0-9.]+)$/typelib \1-\2.typelib/p' \
         -e 's/^(from|import) +PySide([26])\.Qt([A-Za-z0-9]+)$/pyside\2 \3/p' \
-        -e 's/^from +PySide([26]) +import +(.*)$/pysidelist \1 \2/p')
+        -e 's/^from +PySide([26]) +import +(.*)$/pysidelist \1 \2/p' \
+        -e 's/^(from|import) +PyQt([56])\.(Qt[A-Za-z0-9]+)$/pyqt \2 \3/p' \
+        -e 's/^from +PyQt([56]) +import +(.*)$/pyqt \1 \2/p')
     _want=$(printf '%s\n' "$_want" | while read -r _k _a _b; do
         case "$_k" in
             typelib) printf 'typelib %s\n' "$_a" ;;
+            pyqt)    case "${2:-}" in *python3-pyqt"$_a"*) ;; *) continue ;; esac
+                     for _m in $(printf '%s' "$_b" | tr ',' ' '); do
+                         case "$_m" in Qt*) printf 'pyqt PyQt%s/%s\n' "$_a" "$_m" ;; esac
+                     done ;;
             pyside*) [ "$_k" = pysidelist ] || { printf 'deb python3-pyside%s.qt%s\n' "${_k#pyside}" "$(printf '%s' "$_a" | tr '[:upper:]' '[:lower:]')"; continue; }
                      for _m in $(printf '%s' "$_b" | tr ',' ' '); do
                          case "$_m" in Qt*) printf 'deb python3-pyside%s.%s\n' "$_a" "$(printf '%s' "$_m" | tr '[:upper:]' '[:lower:]')" ;; esac
@@ -1502,13 +1570,20 @@ code_deps_packages() {
     # index (Gst-1.0 is gir1.2-gstreamer-1.0, GLib-2.0 gir1.2-glib-2.0, …),
     # else the usual gir1.2-<name>-<version>.
     _tls=$(printf '%s\n' "$_want" | sed -n 's/^typelib //p')
+    # PyQt modules the same way: QtQuickWidgets is in python3-pyqt6.qtquick,
+    # QtSql in python3-pyqt6 itself but in PyQt5's own python3-pyqt5.qtsql.
+    _qts=$(printf '%s\n' "$_want" | sed -n 's/^pyqt //p')
     _found=""
-    if [ -n "$_tls" ] && [ "${ZYVON_OFFLINE:-0}" -ne 1 ] && contents_fetch 2>/dev/null; then
+    if [ -n "$_tls$_qts" ] && [ "${ZYVON_OFFLINE:-0}" -ne 1 ] && contents_fetch 2>/dev/null; then
         # shellcheck disable=SC2086
-        _found=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$(echo $_tls)" '
+        _found=$(zcat "$CONTENTS" 2>/dev/null | awk -v want="$(echo $_tls $_qts)" '
             BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) k[w[i]] = 1 }
             $1 ~ /^usr\/lib\/(x86_64-linux-gnu\/)?girepository-1\.0\// {
                 f = $1; sub(/.*\//, "", f)
+                if ((f in k) && !(f in seen)) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print f, p; seen[f] = 1 }
+            }
+            $1 ~ /^usr\/lib\/python3\/dist-packages\/PyQt[56]\/Qt[A-Za-z0-9]+\..*so$/ {
+                f = $1; sub(/.*\/dist-packages\//, "", f); sub(/\..*/, "", f)
                 if ((f in k) && !(f in seen)) { p = $NF; sub(/,.*/, "", p); sub(/.*\//, "", p); print f, p; seen[f] = 1 }
             }')
     fi
@@ -1518,63 +1593,15 @@ code_deps_packages() {
           [ -n "$_p" ] || _p="gir1.2-$(printf '%s' "${_t%.typelib}" | tr '[:upper:]' '[:lower:]')"
           printf '%s\n' "$_p"
       done
+      for _t in $_qts; do
+          _p=$(printf '%s\n' "$_found" | awk -v t="$_t" '$1 == t { print $2; exit }')
+          [ -n "$_p" ] || _p="python3-$(printf '%s' "$_t" | tr '/' '.' | tr '[:upper:]' '[:lower:]')"
+          printf '%s\n' "$_p"
+      done
     } | sort -u | while read -r _p; do
         # only packages Debian has (a guessed name that does not exist is dropped)
         apt-cache show --no-all-versions "$_p" >/dev/null 2>&1 && printf '%s\n' "$_p"
     done
-}
-
-# glibc_too_new <root> <pkgname>: prints the newest glibc a program of the
-# package needs when that is newer than this system's (prebuilt for a
-# newer Arch: masterpdfeditor needs glibc 2.42, Debian 13 has 2.41; it
-# installed, then failed with "GLIBC_2.42 not found"). The package's own
-# libraries that its programs load count too: megasync-bin's program was
-# fine, its bundled FFmpeg in /opt/megasync/lib needed glibc 2.44.
-glibc_too_new() {
-    local _r _pn _sys _f _v _max _t _l _lib _list _new _n _i
-    _r="$1"; _pn="${2%-bin}"
-    _sys=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc 2\.\([0-9]*\).*/\1/p')
-    [ -n "$_sys" ] || return 1
-    _list=$(mktemp) || return 1
-    for _f in "$_r"/usr/bin/* "$_r"/usr/sbin/* "$_r"/usr/games/* "$_r"/opt/*/bin/* "$_r"/opt/*/"$_pn" "$_r"/opt/"$_pn"/*; do
-        if [ -L "$_f" ]; then
-            _t=$(readlink "$_f")
-            case "$_t" in /*) _f="$_r$_t" ;; *) _f="$(dirname "$_f")/$_t" ;; esac
-        fi
-        [ -f "$_f" ] || continue
-        [ "$(head -c 4 "$_f" 2>/dev/null | tail -c 3)" = ELF ] || continue
-        grep -qFx -- "$_f" "$_list" || printf '%s\n' "$_f" >> "$_list"
-    done
-    # the libraries of the package that those programs load, and theirs
-    _new=$(cat "$_list"); _i=0
-    while [ -n "$_new" ] && [ "$_i" -lt 8 ] && command -v objdump >/dev/null 2>&1; do
-        _i=$((_i + 1))
-        _n=$(printf '%s\n' "$_new" | while IFS= read -r _f; do
-                 objdump -p "$_f" 2>/dev/null | awk '$1 == "NEEDED" { print $2 }'
-             done | sort -u)
-        _new=""
-        for _l in $_n; do
-            _lib=$(find "$_r" -name "$_l" \( -type f -o -type l \) 2>/dev/null | head -n 1)
-            [ -n "$_lib" ] || continue
-            if [ -L "$_lib" ]; then
-                _t=$(readlink "$_lib")
-                case "$_t" in /*) _lib="$_r$_t" ;; *) _lib="$(dirname "$_lib")/$_t" ;; esac
-            fi
-            [ -f "$_lib" ] || continue
-            grep -qFx -- "$_lib" "$_list" && continue
-            printf '%s\n' "$_lib" >> "$_list"
-            _new="$_new$_lib
-"
-        done
-    done
-    _max=0
-    while IFS= read -r _f; do
-        _v=$(grep -aoE 'GLIBC_2\.[0-9]+' "$_f" 2>/dev/null | sed 's/GLIBC_2\.//' | sort -n | tail -n 1)
-        [ -n "$_v" ] && [ "$_v" -gt "$_max" ] && _max=$_v
-    done < "$_list"
-    rm -f "$_list"
-    [ "$_max" -gt "$_sys" ] || return 1
-    printf '2.%s 2.%s\n' "$_max" "$_sys"
 }
 
 # main_program <root> <file> <pkgname>: is <file> one of the programs the
@@ -1603,13 +1630,30 @@ main_program() {
     return 1
 }
 
+# add_missing_libs <root> <debname> <list> <arch-dep...>: a ready-made
+# package was built on a newer system than Debian 13 (paru-bin needs
+# libssl.so.4, megasync-bin Qt 6.10 and glibc 2.44). `pkx lib bundle` puts
+# the libraries Debian lacks into the package, from Arch's repositories,
+# where only its own programs look for them; what an older Debian release
+# has is installed from there. <list> gets the ones found nowhere. Fails,
+# with the reason, when the package cannot work here even so.
+add_missing_libs() {
+    local _ar _an _al _ao
+    _ar="$1"; _an="$2"; _al="$3"; shift 3
+    command -v pkx >/dev/null 2>&1 || return 0
+    if _ao=$(pkx lib bundle "$_ar" "$_an" "$@"); then
+        printf '%s\n' "$_ao" | sed -n 's/^missing \([^ ]*\) /\1 elf64-x86-64 /p' >> "$_al"
+        return 0
+    fi
+    warn "$_an cannot run on this system: $(printf '%s\n' "$_ao" | sed -n 's/^refused //p' | head -1)"
+    return 1
+}
+
 # missing_lib_packages <list> <pkgname> <root>: <list> holds the "soname
-# format file" lines shlib_depends set aside (libraries no installed
-# package provides). Prints the Debian packages that ship them (more
-# Depends) and fails when a main program of the package (main_program;
-# not a bundled helper, plugin or 32-bit file) needs a library Debian does
-# not have at all: prebuilt for a newer Arch Linux (paru-bin needs
-# libalpm.so.16 and libssl.so.4), it could not even start.
+# format file" lines of libraries nothing here provides. Prints the Debian
+# packages that ship them (more Depends) and fails when a main program of
+# the package (main_program; not a bundled helper, plugin or 32-bit file)
+# needs a library that is nowhere to be had: it could not even start.
 missing_lib_packages() {
     _ml="$1"; _mp="$2"; _mr="$3"
     _sonames=$(awk '{ print $1 }' "$_ml" | sort -u | tr '\n' ' ')
@@ -1629,12 +1673,15 @@ $(awk -v s="$_so" '$1 == s && $2 == "elf64-x86-64" { sub(/^[^ ]+ [^ ]+ /, ""); p
 EOF
         if [ "$_isfatal" -eq 1 ]; then
             _fatal="$_fatal $_so"
+        elif ! awk -v s="$_so" '$1 == s && $2 == "elf64-x86-64" { f = 1 } END { exit !f }' "$_ml"; then
+            # (Proton's 32-bit half: Steam brings what it needs)
+            warn "$_mp: its 32-bit parts need $_so, which comes with 32-bit support (pkx -i steam)"
         else
-            warn "$_mp: $_so is not in Debian — the parts of $_mp that need it will not load"
+            warn "$_mp: $_so is in neither Debian nor Arch — the parts of $_mp that need it will not load"
         fi
     done
     [ -z "$_fatal" ] && return 0
-    warn "$_mp cannot run on this system: it needs$_fatal, which Debian $(sed 's/\..*//' /etc/debian_version 2>/dev/null) does not have (it was built for a newer Arch Linux)"
+    warn "$_mp cannot run on this system: it needs$_fatal, which neither Debian nor Arch has (it was built for another version of Arch Linux)"
     return 1
 }
 
@@ -1778,12 +1825,20 @@ install_arch_archive() {
                     fi
                 done
             done | grep -vx "$_debname" | join_list)
+        # shellcheck disable=SC2046
+        if ! add_missing_libs "$_tmp" "$_debname" "$_tmp.nowhere" \
+                $(printf '%s\n' "$_info" | sed -n 's/^depend = //p'); then
+            rm -rf "$_tmp" "$_tmp.nowhere"; rm -f "$_install_script"
+            REFUSED="$REFUSED $_pkgname"
+            return 1
+        fi
         _shl=$(shlib_depends "$_tmp")
         [ -n "$_shl" ] && _deps="${_deps:+$_deps, }$_shl"
-        # Libraries nothing installed provides: the Debian packages that ship
-        # them become dependencies (apt installs them with the .deb); a
-        # program needing one that Debian lacks is refused, so the caller
-        # can try the source build or another source instead.
+        cat "$_tmp.nowhere" >> "$_tmp.missing" 2>/dev/null; rm -f "$_tmp.nowhere"
+        # Libraries still missing: the Debian packages that ship them become
+        # dependencies (apt installs them with the .deb); a program needing
+        # one that is nowhere to be had is refused, so the caller can try
+        # the source build or another source instead.
         if [ -s "$_tmp.missing" ]; then
             if ! _lp=$(missing_lib_packages "$_tmp.missing" "$_pkgname" "$_tmp"); then
                 rm -rf "$_tmp" "$_tmp.missing"; rm -f "$_install_script"
@@ -1793,13 +1848,7 @@ install_arch_archive() {
             [ -n "$_lp" ] && _deps="${_deps:+$_deps, }$_lp"
         fi
         rm -f "$_tmp.missing"
-        if _gv=$(glibc_too_new "$_tmp" "$_pkgname"); then
-            warn "$_pkgname cannot run on this system: it was built for glibc ${_gv% *}, Debian 13 has ${_gv#* }"
-            rm -rf "$_tmp"; rm -f "$_install_script"
-            REFUSED="$REFUSED $_pkgname"
-            return 1
-        fi
-        _cp=$(code_deps_packages "$_tmp" | join_list)
+        _cp=$(code_deps_packages "$_tmp" "$_deps" | join_list)
         [ -n "$_cp" ] && _deps="${_deps:+$_deps, }$_cp"
     fi
 
@@ -2143,7 +2192,7 @@ aur_outdated() {
 }
 
 aur_upgrade() {
-    local _out _f _n _b
+    local _out _f _n _b _nr
     _out=$(aur_outdated) || return 1
     if [ -z "$_out" ]; then
         log ":: AUR packages are up to date"
@@ -2153,6 +2202,10 @@ aur_upgrade() {
     printf '%s\n' "$_out" | awk '{ printf "   %-28s %s -> %s\n", $1, $2, $3 }'
     _f=0
     for _n in $(printf '%s\n' "$_out" | awk '{print $1}'); do
+        if grep -qx 'origin = arch' "$AUR_META/$_n.PKGINFO" 2>/dev/null; then
+            _nr=explicit; grep -qx 'reason = dep' "$AUR_META/$_n.PKGINFO" && _nr=dep
+            official_prebuilt "$_n" "$_nr" upgrade && continue
+        fi
         work_init
         if aur_plan "$_n" explicit; then
             # keep the dependency reason of packages that were pulled in as deps
@@ -2191,6 +2244,79 @@ chaotic_fallback() {
     return $_crc
 }
 
+# ── Arch's own ready-made packages ──────────────────────────────────
+# official_prebuilt <name> <explicit|dep> [upgrade]: the package from Arch's official
+# repositories, its packager's signature checked (pkx lib arch-get), with
+# the programs it needs that Debian lacks. No compiling: niri takes a
+# minute instead of twenty. The libraries Debian does not have go into the
+# package itself (add_missing_libs).
+OFFICIAL_SEEN=""
+official_prebuilt() {
+    local _of
+    [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 1
+    command -v pkx >/dev/null 2>&1 || return 1
+    protected_pkg "$(deb_name "$1")" && return 1
+    [ "$2" = dep ] && [ "${3:-}" != upgrade ] && deb_installed "$(deb_name "$1")" && return 0
+    OFFICIAL_SEEN="$OFFICIAL_SEEN $1"
+    _of=$(pkx lib arch-get "$1") && [ -f "$_of" ] || return 1
+    chaotic_aur_deps "$_of"
+    install_arch_archive "$_of" "$2" || return 1
+    # (upgrades ask Arch for its version, not the AUR)
+    grep -qx 'origin = arch' "$AUR_META/$1.PKGINFO" 2>/dev/null || printf 'origin = arch\n' >> "$AUR_META/$1.PKGINFO"
+    python_starts "$(deb_name "$1")" && return 0
+    [ "${3:-}" = upgrade ] && return 1    # the build comes next; keep it until then
+    apt_do -qq purge "$(deb_name "$1")" >/dev/null 2>&1
+    sed -i "/^$(deb_name "$1")\$/d" "$AUR_LIST" 2>/dev/null
+    rm -f "$AUR_META/$1.PKGINFO"
+    return 1
+}
+
+# python_starts <debname>: can Python load what the package's commands
+# load? Arch's Python programs are made for Arch's newer modules: anki
+# installed fine, then died with "cannot import name 'runtime_version' from
+# 'google.protobuf'". Only the import lines of the commands run, as the
+# build user, without a network or a display.
+python_starts() {
+    local _pc _pi _po
+    command -v python3 >/dev/null 2>&1 || return 0
+    for _pc in $(dpkg -L "$1" 2>/dev/null | grep -E '^/usr/(s?bin|games)/[^/]+$'); do
+        head -n 1 "$_pc" 2>/dev/null | tr -d '\0' | grep -q '^#!.*python' || continue
+        _pi=$(sed -n '/^from [A-Za-z0-9_.]* import [A-Za-z0-9_, ]*$/p; /^import [A-Za-z0-9_., ]*$/p' "$_pc" | head -n 20)
+        [ -n "$_pi" ] || continue
+        _po=$(printf '%s\n' "$_pi" | runuser -u "$BUILD_USER" -- env -u DISPLAY -u WAYLAND_DISPLAY PYTHONDONTWRITEBYTECODE=1 \
+              timeout 60 python3 - 2>&1 </dev/stdin | grep -E '^(ImportError|ModuleNotFoundError|AttributeError|SyntaxError)' | tail -n 1)
+        [ -z "$_po" ] && continue
+        warn "$1 does not start with Debian's Python modules: $_po"
+        return 1
+    done
+    return 0
+}
+
+# official_kind <name>: "tool" when Arch's package of that name brings
+# commands or data, "libraries" when it is there for other programs, "both"
+# for both. Fails when Arch has no such package (asked first: that is a
+# small question, the package lists are 54 MB).
+official_kind() {
+    case "$1" in ""|*[!a-zA-Z0-9@._+-]*) return 1 ;; esac
+    [ "${ZYVON_OFFLINE:-0}" -eq 1 ] && return 1
+    command -v pkx >/dev/null 2>&1 || return 1
+    arch_official "$1" pkgbase >/dev/null || return 1
+    pkx lib arch-info "$1" 2>/dev/null | awk '
+        $1 == "programs" { p = $2 } $1 == "libraries" { l = $2; f = 1 }
+        END { if (!f) exit 1; print (l == 0) ? "tool" : (p == 0) ? "libraries" : "both" }'
+}
+
+# official_dep <name>: a program that a ready-made package needs and only
+# Arch has, installed the same way. Libraries need nothing here.
+official_dep() {
+    local _ok
+    case " $OFFICIAL_SEEN " in *" $1 "*) return 0 ;; esac
+    _ok=$(official_kind "$1") || return 1
+    [ "$_ok" = libraries ] && return 0
+    log ":: $1 is needed too — installing Arch's own package"
+    official_prebuilt "$1" dep || { warn "$1 could not be installed (the program may lack it)"; return 1; }
+}
+
 # chaotic_aur_deps <archive>: the dependencies of a prebuilt package that
 # only the AUR has (protonup-qt's python-steam) are built and installed
 # first; install_arch_archive drops what it cannot map, and the program
@@ -2204,6 +2330,7 @@ chaotic_aur_deps() {
         resolve_runtime "$_dn" >/dev/null && continue
         aur_side_provides "$_dn" && continue
         command -v "$_dn" >/dev/null 2>&1 && continue
+        official_dep "$_dn" && continue
         work_init
         if _p=$(aur_provider "$_dn") && ! gone_runtime "$_p" >/dev/null; then
             log ":: $_dn is only in the AUR — building it first"
@@ -2215,15 +2342,20 @@ chaotic_aur_deps() {
 }
 
 # aur_has_any <name>: the AUR has <name> or <name>-bin — or cannot be asked
-# right now (then the build is attempted as before).
+# right now (then the build is attempted as before). IS_OFFICIAL=1: it is a
+# package of Arch itself.
+IS_OFFICIAL=0
 aur_has_any() {
     command -v jq >/dev/null 2>&1 || apt_do -qq install jq >/dev/null 2>&1 || return 0
+    IS_OFFICIAL=0
     work_init
     aur_info "$1"; _ah=$?
+    if [ "$_ah" -eq 1 ] && arch_official "$1" pkgbase >/dev/null; then
+        IS_OFFICIAL=1; _ah=0
+    fi
     if [ "$_ah" -eq 1 ] && [ "${1%-bin}" = "$1" ]; then
         aur_info "$1-bin"; _ah=$?
     fi
-    [ "$_ah" -eq 1 ] && arch_official "$1" pkgbase >/dev/null && _ah=0
     work_cleanup
     [ "$_ah" -ne 1 ]
 }
@@ -2425,6 +2557,12 @@ install_pkgs() {
             [ -z "${PACMAN_NO_CHAOTIC:-}" ] && chaotic_fallback "$_pkg" && continue
             _failed=1; continue
         fi
+        if [ "$IS_OFFICIAL" -eq 1 ] && [ "$_repo" != aur ]; then
+            log ":: $_pkg is an official Arch package: installing the one Arch built"
+            _why=explicit; [ "$PACMAN_ASDEPS" -eq 1 ] && _why=dep
+            official_prebuilt "$_pkg" "$_why" && continue
+            warn "Arch's package of $_pkg does not work here — building it instead"
+        fi
         ensure_tools
         # Go AUR helpers: the prebuilt -bin needs no compiler at all.
         case "$_pkg" in
@@ -2548,7 +2686,8 @@ case "$OP" in
 
     --zyvon-check-libs)
         # Debug/test: the library dependencies of an unpacked package tree,
-        # as the .deb conversion computes them. Exit 1 = would be refused.
+        # as the .deb conversion computes them after add_missing_libs.
+        # Exit 1 = would be refused.
         _d="${2:-}"; _n="${3:-$(basename "${2:-pkg}")}"
         [ -d "$_d" ] || { warn "usage: pacman --zyvon-check-libs <dir> [name]"; exit 2; }
         _shl=$(shlib_depends "$_d")
@@ -2558,9 +2697,6 @@ case "$OP" in
             sed 's/^/missing: /' "$_d.missing"
         fi
         rm -f "$_d.missing"
-        if _gv=$(glibc_too_new "$_d" "$_n"); then
-            printf 'glibc: needs %s, have %s\n' "${_gv% *}" "${_gv#* }"; _rc=1
-        fi
         printf 'depends: %s\n' "$(printf '%s\n%s\n' "$_shl" "$_lp" | tr ',' '\n' | sed 's/^ *//' | join_list)"
         exit "$_rc"
         ;;
