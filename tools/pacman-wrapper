@@ -1354,7 +1354,11 @@ build_base() {
             fi
         done
     done
-    for _deb in "$_dir"/*.deb; do
+    # A .deb here is the vendor's own, which the PKGBUILD downloaded to repack
+    # (spotify, onlyoffice-bin). It is a stand-in for a package that could not
+    # be installed, never an addition: the same program came twice, or dpkg
+    # stopped at "trying to overwrite" after fetching all its dependencies.
+    [ "$_ok" -eq 1 ] || for _deb in "$_dir"/*.deb; do
         [ -f "$_deb" ] || continue
         install_deb_file "$_deb" && _ok=1
     done

@@ -105,7 +105,7 @@ sudo sh tests/edition-pkg-test.sh /path/zyvon-os-X.Y.Z-amd64.iso /var/tmp/edtest
 This extracts the ISO's root filesystem and runs a PASS/FAIL package matrix in
 a chroot. The matrix covers Debian installs, Arch-name mapping, an AUR
 dependency chain, a C++ build that needs headers, a `-git` package, yay as a
-normal user, upgrade detection, deb-get and removal. Always use
+normal user, upgrade detection, deb-get, libraries Debian lacks and removal. Always use
 `tests/safe-chroot.sh` and `tests/safe-rm.sh`; never bind-mount the host
 `/dev` into a test root.
 
