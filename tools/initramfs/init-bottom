@@ -20,7 +20,7 @@ fi
 # here, all of them are there when systemd starts. What and how is read from
 # systemd's own units; one that was changed or switched off, or is in
 # /etc/fstab, stays systemd's business.
-[ "${init:-/sbin/init}" = /sbin/init ] || exit 0
+[ "${init:-/sbin/init}" = /sbin/init ] && [ "${BOOT:-local}" = local ] || exit 0
 lib="${rootmnt}/usr/lib/systemd/system"
 for u in run-lock dev-hugepages dev-mqueue sys-kernel-debug sys-kernel-tracing tmp; do
     { [ -L "$lib/sysinit.target.wants/$u.mount" ] || [ -L "$lib/local-fs.target.wants/$u.mount" ]; } || continue
