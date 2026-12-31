@@ -26,8 +26,8 @@ use std::process::exit;
 const HELP: &str = "\
 zyvon-qr: the errors and warnings of a boot, as a QR code or as text
 
-  zyvon-qr -t          the QR code of the latest boot (any phone reads it,
-                       no internet needed)
+  zyvon-qr -t          the QR code of the latest boot (a phone reads it
+                       without internet)
   zyvon-qr -t -y       its errors and warnings as text
   zyvon-qr -t -Y       write the whole log of that boot to files, and print
                        the directory they are in
@@ -38,6 +38,8 @@ zyvon-qr: the errors and warnings of a boot, as a QR code or as text
 
 The same code is on the screen while the PC starts. To see the log there
 instead: sudo zyvon-boot-tune screen off
+On an iPhone tap the small yellow QR button and then Copy, and paste it into a
+note: a tap on the text itself searches the web for it.
 ";
 
 #[derive(Debug, PartialEq, Default)]
@@ -178,7 +180,7 @@ mod tests {
         for s in ["-l 5", "-l5"] {
             assert_eq!(p(s).unwrap(), Options { list: true, count: Some(5), ..Options::default() }, "{s}");
         }
-        assert_eq!(p("-o a6f6 -y").unwrap(), Options { id: Some("a6f6".into()), text: true, ..Options::default() });
+        assert_eq!(p("-o 3f9c -y").unwrap(), Options { id: Some("3f9c".into()), text: true, ..Options::default() });
         assert!(p("-l x").is_err() && p("-l 0").is_err() && p("-o").is_err() && p("-z").is_err() && p("t").is_err());
     }
 }
