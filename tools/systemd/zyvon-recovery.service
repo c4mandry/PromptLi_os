@@ -4,9 +4,9 @@
 [Unit]
 Description=zyvon recovery screen
 DefaultDependencies=no
-Conflicts=shutdown.target getty@tty1.service display-manager.service
+Conflicts=shutdown.target getty@tty1.service display-manager.service duxdm.service
 Before=shutdown.target
-After=getty@tty1.service display-manager.service
+After=getty@tty1.service display-manager.service duxdm.service
 
 [Service]
 ExecStart=/usr/local/bin/zyvon-qr recovery later
