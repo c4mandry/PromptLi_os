@@ -14,6 +14,14 @@ if [ -r /etc/zyvon/boot.conf ]; then
     cp /etc/zyvon/boot.conf "$DESTDIR/etc/zyvon/boot.conf"
 fi
 
+# plymouth (some desktops bring it along) has a boot screen too. It starts in
+# here even when nobody has asked for it, and paints over this one.
+case "$(sed -n "s/^BOOT_SCREEN=[\"']*\([a-z0-9]*\).*/\1/p" /etc/zyvon/boot.conf 2>/dev/null | tail -n 1)" in
+    0|no|false|off) ;;
+    *) rm -rf "$DESTDIR"/scripts/*/plymouth "$DESTDIR/usr/sbin/plymouthd" "$DESTDIR/usr/bin/plymouth" \
+           "$DESTDIR"/usr/lib/*/plymouth "$DESTDIR/usr/share/plymouth" ;;
+esac
+
 # Debian's initramfs waits until every device of the PC has answered: USB
 # adapters, touchpads, empty SATA ports, a sleeping disk. The boot only needs
 # the disk with the system on it; the real system finds the rest while it
