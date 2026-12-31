@@ -233,7 +233,8 @@ impl Log {
     /// The text of the QR code: at most `max` bytes of plain ASCII, the
     /// gravest first, and at the end how to see what did not fit.
     pub fn qr_text(&self, head: &Head, max: usize) -> String {
-        let mut top = format!("zyvon OS {}\n", head.version);
+        // (The initramfs does not know the version.)
+        let mut top = format!("{}\n", format!("zyvon OS {}", head.version).trim_end());
         let mut second = Vec::new();
         if head.started > 0 {
             second.push(crate::sys::date(head.started));
