@@ -11,7 +11,7 @@
 # and size, with its version and date as iso_version and iso_released_at.
 #
 # The served dir may be on the server that runs zyvon.download:
-#   ZYVON_PUBLISH_HOST=ufi@server tools/publish_release.sh <out> /home/ufi/promptlix/PromptLi_os/output
+#   ZYVON_PUBLISH_HOST=user@server tools/publish_release.sh <out> <served-dir>
 # ($ZYVON_SSH replaces the plain `ssh` command, e.g. to add options.)
 #
 # Edition 1 → latest.json; edition N → latest-N.json (+ latest-<version>.json).
