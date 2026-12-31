@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UEFI end-to-end test of the edition 4 boot (direct boot + recovery window).
+"""UEFI end-to-end test of the edition 4 boot (direct boot + recovery screen).
 
    sudo python3 tests/vm-uefi-boot.py <edition-4 iso> <workdir>
 
@@ -8,9 +8,10 @@ tests/vm-post-server.py listening on :8090 (reports land in
 /var/tmp/vm-report.txt).
 
   1. boot the ISO on UEFI firmware, run the unattended installer
-  2. boot the disk: hidden GRUB, zyvon-boot-sync arms a direct-boot trial
+  2. boot the disk: GRUB without a menu, zyvon-boot-sync arms a direct-boot trial
   3. reboot: the firmware must start the kernel directly (zyvon.direct=1)
-  4. reboot holding "n" from power-on: the recovery menu must open on tty1
+  4. zyvon-recovery with the password: the PC restarts into the recovery
+     screen; "Start zyvon" goes on to the login
 """
 import json
 import os
@@ -69,11 +70,6 @@ def qmp(*cmds):
     s.close()
 
 
-def key_event(down, key="n"):
-    qmp({"execute": "input-send-event", "arguments": {"events": [
-        {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": key}}}]}})
-
-
 def type_text(text, sleep=2.0):
     sh([sys.executable, QMP_TYPE, SOCK, text])
     time.sleep(sleep)
@@ -106,7 +102,7 @@ def report(tag, body, wait=25):
 
 STATUS = ("cat /proc/cmdline; echo zyvon | sudo -S -p \"\" zyvon-boot status; "
           "echo zyvon | sudo -S -p \"\" efibootmgr; systemd-analyze; "
-          "systemctl is-active zyvon-boot-sync zyvon-bootkey; "
+          "systemctl is-active zyvon-boot-sync zyvon-bootscreen-end; zyvon-qr -t -y; "
           "grep -E \"^GRUB_TIMEOUT\" /etc/default/grub")
 
 # ── 1. install on UEFI ──────────────────────────────────────────────
@@ -126,7 +122,7 @@ time.sleep(300)
 shot("02-installed")
 quit_vm()
 
-# ── 2. first disk boot: hidden GRUB, trial armed ────────────────────
+# ── 2. first disk boot: no GRUB menu, trial armed ────────────────────
 qemu(cdrom=False)
 time.sleep(40)
 shot("03-boot1")
@@ -138,28 +134,16 @@ type_text("echo zyvon | sudo -S -p '' systemctl reboot", sleep=45)
 shot("04-boot2")
 login()
 report("BOOT2", STATUS)
-type_text("echo zyvon | sudo -S -p '' systemctl reboot", sleep=1)
 
-# ── 4. hold "n" from power-on: recovery menu ────────────────────────
-t0 = time.time()
-while time.time() - t0 < 25:          # typematic: re-send make codes
-    try:
-        key_event(True)
-    except OSError:
-        pass
-    time.sleep(0.1)
-key_event(False)
-time.sleep(3)
+# ── 4. zyvon-recovery: the recovery screen after a restart ──────────
+type_text("zyvon-recovery", sleep=2)
+type_text("zyvon", sleep=30)          # the account's password
 shot("05-recovery")
-type_text("", sleep=1)                # flush the typed n's
-type_text("3", sleep=6)               # quick system check
-shot("06-check")
-type_text("", sleep=2)
-type_text("1", sleep=6)               # continue to login
-shot("07-after-recovery")
+type_text("", sleep=8)                # Enter: "Start zyvon"
+shot("06-after-recovery")
 login()
-report("BOOT3", "cat /proc/cmdline; journalctl -b -u zyvon-bootkey -u zyvon-recovery --no-pager | tail -15")
-shot("08-final")
+report("BOOT3", "cat /proc/cmdline; journalctl -b -u zyvon-bootscreen -u zyvon-bootscreen-end --no-pager | tail -15")
+shot("07-final")
 quit_vm()
 
 print("=" * 60)

@@ -1,0 +1,50 @@
+#!/bin/sh
+# zyvon OS: the last step before the system on the disk takes over.
+PREREQ="udev"
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+
+# ── The boot screen ──
+# When the system has no boot screen of its own, or something else than
+# systemd is to run, the text comes back.
+sys="${rootmnt}/etc/systemd/system"
+if [ ! -x "${rootmnt}/usr/local/bin/zyvon-qr" ] || [ ! -L "$sys/sysinit.target.wants/zyvon-bootscreen.service" ] || \
+   [ "${init:-/sbin/init}" != /sbin/init ]; then
+    /usr/bin/zyvon-qr text
+fi
+
+# ── The mounts that every start needs ──
+# systemd makes them one by one, with a program for each. After five changes
+# of the mount table it starts no other mount for a second, and /tmp, with
+# everything that waits for the file systems, stood still that long. Mounted
+# here, all of them are there when systemd starts. What and how is read from
+# systemd's own units; one that was changed or switched off, or is in
+# /etc/fstab, stays systemd's business.
+[ "${init:-/sbin/init}" = /sbin/init ] && [ "${BOOT:-local}" = local ] || exit 0
+lib="${rootmnt}/usr/lib/systemd/system"
+for u in run-lock dev-hugepages dev-mqueue sys-kernel-debug sys-kernel-tracing tmp; do
+    { [ -L "$lib/sysinit.target.wants/$u.mount" ] || [ -L "$lib/local-fs.target.wants/$u.mount" ]; } || continue
+    { [ -e "$sys/$u.mount" ] || [ -L "$sys/$u.mount" ] || [ -e "$sys/$u.mount.d" ]; } && continue
+    what=""; where=""; type=""; opts=""
+    while IFS='=' read -r key value; do
+        case "$key" in
+            What) what=$value ;; Where) where=$value ;; Type) type=$value ;; Options) opts=$value ;;
+        esac
+    done < "$lib/$u.mount"
+    [ -n "$what" ] && [ -n "$where" ] && [ -n "$type" ] || continue
+    while read -r _ dir _; do
+        [ "$dir" = "$where" ] && continue 2
+    done < "${rootmnt}/etc/fstab"
+    # "%%" is a percent sign in a unit
+    while :; do
+        case "$opts" in *%%*) opts="${opts%%\%\%*}%${opts#*\%\%}" ;; *) break ;; esac
+    done
+    case "$where" in
+        # /run and /sys move over to the system after this, with what is on them
+        /run/*|/sys/*) to=$where ;;
+        *) to="${rootmnt}$where" ;;
+    esac
+    [ -d "$to" ] || mkdir -p "$to" 2>/dev/null
+    mount -t "$type" ${opts:+-o "$opts"} "$what" "$to" 2>/dev/null
+done
+exit 0

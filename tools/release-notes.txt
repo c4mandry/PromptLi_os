@@ -1,8 +1,8 @@
-Programs install although Debian does not have a library they need: a newer one comes with the program, for it alone, and goes with it; nothing of the system is replaced
-Older libraries (libssl1.1 and the like) install beside the current ones, and `sudo pkx -Syu` keeps them up to date
-`pkx -i ./file.deb` does the same for a .deb you downloaded, one made for another Debian or Ubuntu release included
-Programs Arch has ready-made are taken as they are instead of being built on your computer: a minute or less for niri, ncspot, deno
-A ready-made program that does not start here is built from source instead of being left broken (anki)
-Python programs get every Qt module they use; anki and others installed but did not open
-Apps packed from the vendor's own .deb (Spotify, ONLYOFFICE) no longer install that .deb a second time, with its dependencies
-A build takes only the tools it needs: niri no longer builds half of Hyprland, Spotify no longer builds an accessibility library
+Boot screen: black, with the zyvon logo and a QR code in the middle instead of the log. The code holds the errors and warnings of the start as plain text: a phone reads it without internet. Nothing waits for it, it goes when the login comes
+`zyvon-qr -t` shows the code of the latest start again, `zyvon-qr -t -y` the errors and warnings as text, `zyvon-qr -t -Y` writes all logs of the start to files and tells you the directory
+`zyvon-qr -l` lists the starts with their date and boot ID (`-l 5`: the newest five), `zyvon-qr -o <boot ID>` shows any of them, with `-y` and `-Y` as well
+The PC starts zyvon at once, without a boot chooser. The only one left is the PC's own (F8, F9, F12 or whatever key it has)
+`zyvon-recovery` asks for your password and restarts into the recovery screen: check and repair, start another kernel or another system, a text login, the firmware settings, a command line
+A start that goes so wrong that you could not use zyvon opens the recovery screen by itself, with the QR code in the top right corner. After two starts that did not get to the login, the kernel before the newest one is taken
+Faster start on several processor cores, without waiting for devices that the start does not need. On a hard disk the files of the start are read ahead in one go: 5 s instead of 12 s to the login on a slow laptop disk, 1.5 s instead of 2.3 s on an SSD (measured on test machines, from Linux on)
+duxdm 0.3.0: the login is a box in the middle of the screen. Your default desktop starts right after the password, Ctrl+Y shows the list, and if there is only one desktop, that one starts. The default is in ~/.config/duxdm/config; D in the list sets it

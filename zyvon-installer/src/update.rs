@@ -1056,9 +1056,9 @@ fn finish_release_layer() {
         ],
     );
 
-    // Edition 4 (Fast): direct boot + hidden GRUB + the hold-a-key recovery
-    // window (no-op on other editions). Runs before the update-grub below
-    // so the hidden-menu defaults land in the regenerated grub.cfg.
+    // Edition 4 (Fast): the firmware starts Linux itself, GRUB is the way
+    // out when that fails (no-op on other editions). Runs before the
+    // update-grub below, so that its defaults land in the new grub.cfg.
     proc::run_capture_combined(
         "sh",
         &[

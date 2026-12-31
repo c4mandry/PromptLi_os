@@ -14,7 +14,7 @@ output/
 # carry the binaries — they never go into git)
 /zyvon-install
 zyvon-installer/target/
-zyvon-bootkey/target/
+zyvon-qr/target/
 pkx/target
 
 # local screenshots / scratch
