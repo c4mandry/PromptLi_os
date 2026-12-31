@@ -83,6 +83,27 @@ systemd-networkd, or asks NetworkManager where that runs. When NetworkManager is
 installed later (GNOME and KDE bring it), its service first runs `zyvon-wifi
 handover`: it gets the saved networks and the card.
 
+## Boot
+
+`zyvon-qr` (`zyvon-qr/`) paints the boot screen: black, the logo, and a QR code
+with the errors and warnings of this boot as plain text.
+
+- It starts in the initramfs (`tools/initramfs/`), draws into the framebuffer or
+  the PC's old text mode, and goes when the login is there. Nothing waits for it.
+- `zyvon-qr -t`, `-l` and `-o ID` show the code of any boot again, `-y` the text,
+  `-Y` writes the logs to files.
+- `zyvon-recovery` (`tools/zyvon-recovery`) asks for the account's password and
+  restarts into the recovery screen (`zyvon-qr/src/recovery.rs`): repair, another
+  kernel or system, a command line. The same screen opens by itself after a boot
+  that nobody could use (`health.rs`).
+- GRUB shows no menu and takes no key. It counts the starts that did not reach
+  the login (`zyvon_fails` in `grubenv`): the third one takes the kernel before
+  the newest and opens the recovery screen, and only after that the menu comes.
+- `zyvon-boot-tune` sets this up on an installed system, with a small initramfs,
+  read-ahead for hard disks (`ahead.rs`) and services that can wait.
+  `/etc/zyvon/boot.conf` switches the parts off. On edition 4 `zyvon-boot` starts
+  the kernel straight from the firmware.
+
 ## Build
 
 ```sh

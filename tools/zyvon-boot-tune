@@ -337,7 +337,8 @@ bootcheck_snippet() {
 # itself does not come up, where nothing in zyvon can help: the third start
 # takes the kernel before the newest one, and the recovery screen opens
 # there. If that does not come up either, GRUB shows its own menu.
-# Only where GRUB can write (plain ext2/3/4 or FAT, no LVM/RAID/LUKS).
+# Only where GRUB can write: plain ext2/3/4 (what the installer makes) or
+# FAT, no LVM, RAID or encryption.
 set -e
 older=""; newest=""; writes=1
 if [ -z "${ZYVON_GRUB_CHECK:-}" ]; then     # (tests print it without probing)
@@ -362,7 +363,12 @@ fi
 if [ -n "$older" ] && [ "$skip" = "$newest" ]; then
     printf 'if [ -z "${boot_once}" ]; then\n  set default='"'%s'"'\nfi\n' "$older"
 fi
-[ "$writes" = 1 ] || exit 0
+if [ "$writes" = 0 ]; then
+    # No count, so nothing would help after a kernel that does not start:
+    # there the Esc key still opens GRUB's menu while the PC starts.
+    printf 'if [ "${timeout}" = "0" ]; then\n  set timeout_style=hidden\nfi\n'
+    exit 0
+fi
 pick=""
 [ -z "$older" ] || pick="set default='$older'"
 cat << G

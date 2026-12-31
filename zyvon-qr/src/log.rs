@@ -329,7 +329,7 @@ mod tests {
     use super::*;
 
     fn head() -> Head {
-        Head { version: "1.46.0 Fun".into(), kernel: "7.3.8".into(), id: "a6f69eb24f57".into(), ..Head::default() }
+        Head { version: "1.46.0 Fun".into(), kernel: "7.3.8".into(), id: "3f9c21d84f57".into(), ..Head::default() }
     }
 
     #[test]

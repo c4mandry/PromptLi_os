@@ -47,7 +47,7 @@ struct Known {
 }
 
 fn parse_boots(json: &str) -> Vec<Known> {
-    // [{"index":-1,"boot_id":"…","first_entry":1797984961173108,"last_entry":…},…]
+    // [{"index":-1,"boot_id":"…","first_entry":1790000000500000,"last_entry":…},…]
     let time = |o: &str, key: &str| -> u64 {
         let digits: String = o.split(key).nth(1).unwrap_or("").chars().take_while(char::is_ascii_digit).collect();
         digits.parse::<u64>().unwrap_or(0) / 1_000_000
@@ -297,20 +297,20 @@ mod tests {
 
     #[test]
     fn journalctls_list_of_boots() {
-        let j = r#"[{"index":-1,"boot_id":"1b6ac3edf5fc4c7493f23a011e39bbf1","first_entry":1797984961173108,"last_entry":1798319061042172},{"index":0,"boot_id":"060fc67b8cf84a2498370459761eefa6","first_entry":1798319099219186,"last_entry":1798725041827530}]"#;
+        let j = r#"[{"index":-1,"boot_id":"11111111aaaa4bbb8ccc111111111111","first_entry":1790000000500000,"last_entry":1790000100500000},{"index":0,"boot_id":"22222222aaaa4bbb8ccc222222222222","first_entry":1790000200500000,"last_entry":1790000300500000}]"#;
         let b = parse_boots(j);
         assert_eq!(b.len(), 2);
-        let first = Known { id: "1b6ac3edf5fc4c7493f23a011e39bbf1".into(), first: 1_797_984_961, last: 1_798_319_061 };
+        let first = Known { id: "11111111aaaa4bbb8ccc111111111111".into(), first: 1_790_000_000, last: 1_790_000_100 };
         assert_eq!(b[0], first);
         assert!(parse_boots("").is_empty() && parse_boots("[]").is_empty());
     }
 
     #[test]
     fn a_boot_by_the_beginning_of_its_id() {
-        let v = || vec![rec("a6f69eb2"), rec("a6011111"), rec("060fc67b")];
-        assert_eq!(find(v(), "06").unwrap().id, rec("060fc67b").id);
-        assert_eq!(find(v(), "A6F69EB2").unwrap().id, rec("a6f69eb2").id);
-        assert!(find(v(), "a6").err().unwrap().contains("2 boots"));
+        let v = || vec![rec("3f9c21d8"), rec("3f011111"), rec("06aabbcc")];
+        assert_eq!(find(v(), "06").unwrap().id, rec("06aabbcc").id);
+        assert_eq!(find(v(), "3F9C21D8").unwrap().id, rec("3f9c21d8").id);
+        assert!(find(v(), "3f").err().unwrap().contains("2 boots"));
         assert!(find(v(), "ff").is_err());
         assert!(find(v(), "").is_err());
     }

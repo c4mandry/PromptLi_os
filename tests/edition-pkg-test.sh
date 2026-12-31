@@ -274,6 +274,9 @@ chk boot-screen "zyvon-qr -V && [ -L /etc/systemd/system/sysinit.target.wants/zy
 chk boot-screen-units "systemd-analyze verify /etc/systemd/system/zyvon-bootscreen.service /etc/systemd/system/zyvon-bootscreen-end.service /etc/systemd/system/zyvon-recovery.service 2>&1 | grep zyvon-; [ \$? = 1 ]"
 chk recovery-screen "[ -f /etc/systemd/system/emergency.service.d/zyvon-screen.conf ] && [ -f /etc/systemd/system/rescue.service.d/zyvon-screen.conf ] && sh -n /usr/local/lib/zyvon/repair && zyvon-recovery -h | grep -qi password"
 chk qr-options "zyvon-qr -h | grep -q \"zyvon-qr -t -Y\" && ! zyvon-qr -l 0 && ! zyvon-qr -z"
+chk duxdm-fast "grep -qx Type=simple /etc/systemd/system/duxdm.service.d/zyvon-screen.conf"
+# The live USB has the boot screen in its own initramfs, without the parts for an installed system.
+chk live-boot-screen "lsinitramfs /boot/initrd.img-\$(ls /lib/modules | sort -V | tail -1) > /tmp/lv.lst && grep -qx usr/bin/zyvon-qr /tmp/lv.lst && grep -qx scripts/init-top/00-zyvon-screen /tmp/lv.lst && grep -q ^scripts/live /tmp/lv.lst && ! grep -qx usr/sbin/udevadm /tmp/lv.lst"
 chk no-boot-chooser "[ ! -e /usr/local/bin/zyvon-bootkey ] && [ ! -e /etc/systemd/system/zyvon-bootkey.service ]"
 chk grub-snippets "sh /etc/grub.d/01_zyvon > /tmp/g1 && grub-script-check /tmp/g1 && ZYVON_GRUB_CHECK=1 sh /etc/grub.d/02_zyvon_bootcheck > /tmp/g2 && grep -q save_env /tmp/g2 && grub-script-check /tmp/g2"
 chk image-keeps-live "dpkg -s live-boot && [ ! -e /etc/initramfs-tools/conf.d/zyvon.conf ]"
