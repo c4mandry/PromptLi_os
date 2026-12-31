@@ -3,11 +3,15 @@
 # update payload under their real file names, release notes from the
 # manifest. Re-running replaces assets of the same name.
 #
-#   tools/github_release.sh <build-output-dir>      (holds latest.json + ISO + payload)
+#   tools/github_release.sh [--update-only] <build-output-dir>      (holds latest.json + ISO + payload)
+#
+# --update-only: the payload alone, for a version that has no public ISO.
 #
 # Auth: $GITHUB_TOKEN, else the github.com entry of ~/.git-credentials.
 set -eu
 
+UPDATE_ONLY=
+if [ "${1:-}" = --update-only ]; then UPDATE_ONLY=1; shift; fi
 OUT="$1"
 MANIFEST="$OUT/latest.json"
 [ -f "$MANIFEST" ] || MANIFEST=$(ls "$OUT"/latest-[0-9].json 2>/dev/null | head -1)
@@ -35,11 +39,11 @@ REPO="${ZYVON_GITHUB_REPO:-c4mandry/PromptLi_os}"
 
 # The token goes in the environment, not on the command line (where any
 # local user could read it with ps).
-ZYVON_GH_TOKEN="$TOKEN" python3 - "$REPO" "$OUT" "$MANIFEST" << 'PY'
+ZYVON_GH_TOKEN="$TOKEN" python3 - "$REPO" "$OUT" "$MANIFEST" "$UPDATE_ONLY" << 'PY'
 import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
 token = os.environ.pop("ZYVON_GH_TOKEN")
-repo, out, manifest = sys.argv[1:4]
+repo, out, manifest, update_only = sys.argv[1:5]
 m = json.load(open(manifest))
 version, edition, ename = m["version"], m.get("edition", 1), m.get("edition_name", "")
 tag = f"v{version}"
@@ -57,13 +61,19 @@ def req(method, url, data=None, headers=None, timeout=60):
 
 
 notes = "\n".join(f"• {n}" for n in m.get("release_notes", []))
+if update_only:
+    how = (f"This version is an update, without an ISO of its own. Update an installed {edition}.x system: "
+           f"`sudo pkx -Syu`.\n"
+           f"New install: take the ISO from https://zyvon.download/download, then the same command.\n")
+else:
+    how = (f"Install: boot the ISO, log in as zyvon / zyvon, run `sudo zyvon-install`.\n"
+           f"Update an installed {edition}.x system: `sudo pkx -Syu`.\n")
 body = (f"zyvon OS {version} — edition {edition} ({ename})\n\n"
         f"⚠ Experimental software.\n\n"
-        f"Install: boot the ISO, log in as zyvon / zyvon, run `sudo zyvon-install`.\n"
-        f"Update an installed {edition}.x system: `sudo pkx -Syu`.\n"
+        f"{how}"
         f"Kernel: {m.get('kernel_release') or 'Debian stable'}\n"
         f"Website: https://zyvon.download\n\n{notes}\n\n"
-        f"sha256 (ISO): {m.get('sha256', '')}\n"
+        + ("" if update_only else f"sha256 (ISO): {m.get('sha256', '')}\n") +
         f"sha256 (update payload): {m.get('update_sha256', '')}\n")
 
 st, raw = req("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
@@ -81,7 +91,7 @@ else:
     rel = json.loads(raw)
 print(f"release {tag} id {rel['id']}", flush=True)
 
-for key in ("iso_filename", "update_filename"):
+for key in ("update_filename",) if update_only else ("iso_filename", "update_filename"):
     name = m.get(key)
     if not name:
         continue
