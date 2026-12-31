@@ -60,7 +60,7 @@ pub fn gate() -> i32 {
     if asked {
         let _ = fs::remove_file(FLAG);
     }
-    if !asked && display_manager() {
+    if !asked && display_manager().is_some() {
         boot::wait_for_graphics();
     }
     let ask = boot::hand_over();
@@ -256,7 +256,7 @@ impl Screen<'_> {
         }
         add(Repair, "Check and repair");
         add(Errors, "Errors and warnings of this start");
-        if matches!(self.mode, Mode::Asked | Mode::Bad) && display_manager() {
+        if matches!(self.mode, Mode::Asked | Mode::Bad) && display_manager().is_some() {
             add(TextLogin, "Start with a plain text login, without a desktop");
         }
         if grub_can_choose() && kernels().len() > 1 {
@@ -377,7 +377,7 @@ impl Screen<'_> {
                 sys::run_quiet("systemctl", &["reset-failed"]);
                 // The login that belongs here, and what lets users log in:
                 // now, whatever else the start is still waiting for.
-                let unit = if display_manager() { "display-manager.service" } else { "getty@tty1.service" };
+                let unit = display_manager().unwrap_or("getty@tty1.service");
                 for u in ["systemd-user-sessions.service", unit] {
                     sys::run_quiet("systemctl", &["start", "--no-block", "--job-mode=ignore-dependencies", u]);
                 }
@@ -509,9 +509,13 @@ fn system_disk() -> Option<String> {
     d.exists().then(|| d.display().to_string())
 }
 
-/// A login screen is set up (duxdm, gdm, …)?
-fn display_manager() -> bool {
-    Path::new("/etc/systemd/system/display-manager.service").exists()
+/// The login screen that is switched on (duxdm, gdm, …). While duxdm is,
+/// another one stays off, whoever has the general name.
+fn display_manager() -> Option<&'static str> {
+    [("multi-user.target.wants/duxdm.service", "duxdm.service"), ("display-manager.service", "display-manager.service")]
+        .iter()
+        .find(|(link, _)| Path::new("/etc/systemd/system").join(link).exists())
+        .map(|(_, unit)| *unit)
 }
 
 // ── What else this PC can start ───────────────────────────────────
