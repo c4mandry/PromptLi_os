@@ -162,13 +162,23 @@ pub fn show_vt(n: u16) {
     }
 }
 
+/// The drivers that show the text consoles: "(M) frame buffer device",
+/// "(S) VGA+", "(S) dummy device".
+pub fn console_drivers() -> Vec<String> {
+    let read = |p: std::path::PathBuf| fs::read_to_string(p).unwrap_or_default();
+    fs::read_dir("/sys/class/vtconsole")
+        .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| read(p.join("bind")).trim() == "1")
+        .map(|p| read(p.join("name")))
+        .collect()
+}
+
 /// Is there a screen at all? A server may have only a serial line: then the
 /// kernel's text consoles go nowhere ("dummy device").
 pub fn has_screen() -> bool {
-    let read = |p: std::path::PathBuf| fs::read_to_string(p).unwrap_or_default();
-    fs::read_dir("/sys/class/vtconsole").is_ok_and(|d| {
-        d.flatten().any(|e| read(e.path().join("bind")).trim() == "1" && !read(e.path().join("name")).contains("dummy"))
-    })
+    console_drivers().iter().any(|n| !n.contains("dummy"))
 }
 
 /// An empty text screen with a cursor: what the login finds.

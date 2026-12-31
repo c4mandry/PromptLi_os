@@ -19,6 +19,7 @@ mod source;
 mod sys;
 mod term;
 mod ui;
+mod vga;
 
 use std::process::exit;
 

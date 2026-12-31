@@ -212,10 +212,14 @@ X
 echo "[*] Customizing bootloader (no menu, zyvon branding)..."
 mkdir -p config/bootloaders/isolinux config/bootloaders/syslinux_common config/bootloaders/grub-pc
 
+# Both loaders clear the screen: it stays black until the boot screen comes
+# (in a file for isolinux, a form feed does that).
+printf '\f' > config/bootloaders/isolinux/black.msg
 cat > config/bootloaders/isolinux/isolinux.cfg << 'X'
 default live
 prompt 0
 timeout 0
+display black.msg
 
 include live.cfg
 X
@@ -240,6 +244,7 @@ set default=0
 set timeout=0
 
 menuentry "zyvon OS ${VERSION}" {
+	clear
 	linux	@KERNEL_LIVE@ @APPEND_LIVE@
 	initrd	@INITRD_LIVE@
 }
