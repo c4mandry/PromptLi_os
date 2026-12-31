@@ -5,6 +5,10 @@ ConditionPathExists=!/run/live/medium
 
 [Service]
 Type=oneshot
+# What zyvon-migrate checks at every boot (before the login it runs only once
+# per release).
+Environment=ZYVON_MIGRATE_BOOT=1
+ExecStartPre=-/usr/local/sbin/zyvon-migrate
 # Nothing to do on most boots: it only checks the firmware entries. Once
 # per release it may rebuild the initramfs (seconds), so no short timeout.
 ExecStart=/usr/local/sbin/zyvon-boot-tune apply --if-needed

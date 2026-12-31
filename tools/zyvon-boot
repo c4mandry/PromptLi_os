@@ -3,26 +3,28 @@
 #
 #   UEFI: the firmware starts the kernel directly (Linux EFI stub). The
 #         kernel + initrd are copied to the ESP (\EFI\zyvon\) and a firmware
-#         boot entry "zyvon OS" points at them. GRUB stays installed, hidden,
-#         as the fallback.
-#         A new entry is tried ONCE (BootNext). It becomes the default only
-#         after a boot through it reached multi-user; if that boot never
-#         came up, the next (GRUB) boot marks direct boot failed and stays on GRUB.
-#   BIOS: GRUB with no menu and no delay.
-#   Both: zyvon-bootkey gives a 1.5 s window: hold any key for recovery.
+#         boot entry "zyvon OS" points at them. GRUB stays installed, without
+#         a menu, as the fallback.
+#         A new entry, and every new kernel or initramfs, is tried ONCE
+#         (BootNext) with GRUB behind it. It becomes the default only after a
+#         boot through it reached multi-user; if that boot never came up, the
+#         next one goes through GRUB, which can start the older kernel.
+#   BIOS: GRUB with no menu and no delay (zyvon-boot-tune, as everywhere).
 #
 #   zyvon-boot setup       install/refresh (image build, updater; idempotent)
 #   zyvon-boot sync        keep the ESP copy + firmware entry right (kernel hooks)
 #   zyvon-boot sync --boot the same, run once per boot: judges/arms the trial
 #   zyvon-boot status      show what boots and how
 #   zyvon-boot menu-next   show the full GRUB menu on the next boot only
-#   zyvon-boot disable     stop booting directly (GRUB, still hidden)
+#   zyvon-boot grub-next   go through GRUB on the next boot only (the recovery
+#                          screen uses it to start another kernel)
+#   zyvon-boot disable     stop booting directly (GRUB, still without a menu)
 #   zyvon-boot enable      boot directly again
 #
 # POSIX sh. Edition 4 only, unless /etc/zyvon/boot.conf sets DIRECT_BOOT=1.
 set -u
 
-VERSION=1.1.1
+VERSION=1.3.0
 CONF=/etc/zyvon/boot.conf
 STATE_DIR=/var/lib/zyvon/boot
 ESP=/boot/efi
@@ -60,8 +62,11 @@ efi_ok() {
         && command -v efibootmgr >/dev/null 2>&1
 }
 
+# The newest kernel, but never one that did not come up on this PC
+# ("Stay with this Linux kernel" on the recovery screen).
 newest_kernel() {
-    ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | sort -V | tail -1
+    _skip=$(cat /var/lib/zyvon/boot-tune/skip-kernel 2>/dev/null)
+    ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | grep -vxF "${_skip:-none}" | sort -V | tail -1
 }
 
 # Same kernel command line GRUB would use.
@@ -83,6 +88,7 @@ cmdline() {
 # on the disk: a power cut leaves the old pair or the new one, never a cut
 # kernel, and hardly ever a kernel with the initrd of another one. On a full
 # EFI partition the old pair stays.
+COPIED=0
 copy_kernel() {   # <kernel version>
     _new=""
     for _p in "/boot/vmlinuz-$1:$ESP_DIR/vmlinuz.efi" "/boot/initrd.img-$1:$ESP_DIR/initrd.img"; do
@@ -100,6 +106,7 @@ copy_kernel() {   # <kernel version>
     sync
     for _dst in $_new; do mv -f "$_dst.new" "$_dst"; done
     sync
+    COPIED=1
     log "kernel $1 copied to the EFI partition"
 }
 
@@ -171,44 +178,18 @@ create_entry() {
 state() { cat "$STATE_DIR/state" 2>/dev/null || echo new; }
 set_state() { mkdir -p "$STATE_DIR" && echo "$1" > "$STATE_DIR/state"; }
 
-# GRUB: no menu, no delay; `menu-next` can show it for one boot.
-grub_hidden() {
-    _f=/etc/default/grub
-    [ -f "$_f" ] || return 0
-    _before=$(cksum < "$_f")
-    # A serial terminal makes GRUB's hidden wait poll the port for 3 s:
-    # there the menu style with no wait (zyvon-boot-tune does the same).
-    _style=hidden
-    grep -q '^GRUB_TERMINAL=.*serial' "$_f" && _style=menu
-    for kv in 'GRUB_TIMEOUT=0' "GRUB_TIMEOUT_STYLE=$_style" 'GRUB_RECORDFAIL_TIMEOUT=10'; do
-        k=${kv%%=*}
-        _cur=$(sed -n "s/^$k=//p" "$_f" | tail -1 | tr -d "\"'")
-        if [ "$_cur" = "${kv#*=}" ]; then
-            :
-        elif grep -q "^$k=" "$_f"; then
-            sed -i "s|^$k=.*|$kv|" "$_f"
-        else
-            echo "$kv" >> "$_f"
-        fi
-    done
-    _snip=/etc/grub.d/01_zyvon
-    _want='#!/bin/sh
-# zyvon OS: `zyvon-boot-tune menu-next` shows the GRUB menu once on the next boot.
-cat <<'"'"'G'"'"'
-if [ "${zyvon_menu}" = "1" ]; then
-  set zyvon_menu=0
-  save_env zyvon_menu
-  set timeout_style=menu
-  set timeout=30
-fi
-G'
-    if [ "$(cat "$_snip" 2>/dev/null)" != "$_want" ]; then
-        printf '%s\n' "$_want" > "$_snip" && chmod 755 "$_snip"
-        _before=changed
-    fi
-    if [ "$_before" != "$(cksum < "$_f")" ] && [ -f /boot/grub/grub.cfg ] && ! in_chroot; then
-        update-grub >/dev/null 2>&1 || log "update-grub failed"
-    fi
+# Boot entry $1 once on the next start, with GRUB behind it: what has never
+# booted this PC must not be the only thing the firmware tries. No GRUB
+# entry, no trial: it stays as it is.
+arm_trial() {
+    _g=$(grub_num) || return 1
+    set_first "$_g"
+    efibootmgr -q -n "$1" >/dev/null 2>&1 || return 1
+    set_state trial
+    # GRUB counts the starts that did not work, and it does not see this one:
+    # counted in advance. A start that works sets the count back to 0.
+    [ -f "$GRUBENV" ] && grub-editenv "$GRUBENV" set zyvon_fails=1 2>/dev/null
+    return 0
 }
 
 cmd_sync() {
@@ -226,15 +207,22 @@ cmd_sync() {
     _n=$(direct_num)
     if [ -n "$_n" ] && [ "$(cat "$STATE_DIR/args" 2>/dev/null)" != "$_args" ]; then
         efibootmgr -q -b "$_n" -B >/dev/null 2>&1; _n=""
+        COPIED=1
     fi
     if [ -z "$_n" ]; then
-        [ "$(state)" = failed ] && return 0
+        [ "$(state)" = failed ] && [ "$COPIED" = 0 ] && return 0
         create_entry "$_args" || return 0
         _n=$(direct_num)
         [ -n "$_n" ] || { log "boot entry not found after creating it"; return 0; }
         printf '%s\n' "$_args" > "$STATE_DIR/args"
         # Re-created while a trial is armed: point BootNext at the new entry.
         [ "$(state)" = trial ] && efibootmgr -q -n "$_n" >/dev/null 2>&1
+    fi
+    # Another kernel or initramfs, or another kernel line, than the one that
+    # booted this PC: it has to prove itself again.
+    if [ "$COPIED" = 1 ] && [ "$(state)" != new ]; then
+        arm_trial "$_n" && log "the new kernel gets one trial on the next boot, with GRUB behind it"
+        return 0
     fi
     # Only the once-per-boot run judges a trial (a kernel update installed
     # before the trial reboot must not count as a failed trial).
@@ -257,19 +245,17 @@ cmd_sync() {
         failed)
             : ;;
         *)
-            efibootmgr -q -n "$_n" >/dev/null 2>&1 && set_state trial \
-                && log "direct boot armed for the next boot (one trial)" ;;
+            arm_trial "$_n" && log "direct boot armed for the next boot (one trial)" ;;
     esac
 }
 
 cmd_setup() {
     wanted || { log "direct boot is for edition 4 (set DIRECT_BOOT=1 in $CONF to force)"; return 0; }
     mkdir -p "$STATE_DIR"
-    grub_hidden
     if command -v systemctl >/dev/null 2>&1; then
         in_chroot || systemctl daemon-reload >/dev/null 2>&1
-        systemctl enable --quiet zyvon-bootkey.service zyvon-boot-sync.service >/dev/null 2>&1 \
-            || log "could not enable the boot units"
+        systemctl enable --quiet zyvon-boot-sync.service >/dev/null 2>&1 \
+            || log "could not enable the boot unit"
     fi
     if efi_ok && ! command -v efibootmgr >/dev/null 2>&1; then
         log "efibootmgr missing"
@@ -290,7 +276,7 @@ cmd_status() {
             printf '  boot order  : %s\n' "$(boot_order)"
         fi
     else
-        printf '  firmware    : BIOS (GRUB, hidden)\n'
+        printf '  firmware    : BIOS (GRUB, no menu)\n'
     fi
     printf '  grub        : %s\n' "$(grep -E '^GRUB_TIMEOUT(_STYLE)?=' /etc/default/grub 2>/dev/null | tr '\n' ' ')"
 }
@@ -304,6 +290,16 @@ cmd_menu_next() {
         efibootmgr -q -n "$_g" >/dev/null 2>&1 || die "cannot set BootNext"
     fi
     log "the GRUB menu will show on the next boot"
+}
+
+# One boot through GRUB, whatever the order says. A trial that has not run
+# yet is armed again by that boot.
+cmd_grub_next() {
+    wanted && efi_ok || return 0
+    _g=$(grub_num) || die "no GRUB firmware entry found"
+    efibootmgr -q -n "$_g" >/dev/null 2>&1 || die "cannot set BootNext"
+    [ "$(state)" = trial ] && set_state new
+    return 0
 }
 
 # Set DIRECT_BOOT in boot.conf and keep the rest of the file: it also
@@ -324,7 +320,7 @@ cmd_disable() {
         _g=$(grub_num) && set_first "$_g"
     fi
     rm -f "$STATE_DIR/state" "$STATE_DIR/args"
-    log "direct boot off — GRUB (hidden) boots the system"
+    log "direct boot off — GRUB boots the system, without a menu"
 }
 
 cmd_enable() {
@@ -340,9 +336,10 @@ case "${1:-status}" in
     sync) cmd_sync "${2:-}" ;;
     status) cmd_status ;;
     menu-next) cmd_menu_next ;;
+    grub-next) cmd_grub_next ;;
     disable) cmd_disable ;;
     enable) cmd_enable ;;
     -V|--version) echo "zyvon-boot $VERSION" ;;
-    help|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' ;;
+    help|-h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $1 (try: zyvon-boot help)" ;;
 esac

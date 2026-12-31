@@ -1,0 +1,110 @@
+#!/bin/sh
+# zyvon recovery screen, "Check and repair". It asks nothing: every step only
+# puts back what should be there, and says what it did. Works without network
+# and in systemd's emergency mode.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 TERM="${TERM:-linux}"
+title() { printf '\n  \033[1m%s\033[0m\n' "$*"; }
+say() { printf '    %s\n' "$*"; }
+FSTAB=${ZYVON_FSTAB:-/etc/fstab}
+
+# ── The system disk ────────────────────────────────────────────────
+title "System disk"
+root_ro() { awk '$2 == "/" { o = $4 } END { exit !(("," o ",") ~ /,ro,/) }' /proc/self/mounts; }
+if root_ro; then
+    if mount -o remount,rw / 2>/dev/null && ! root_ro; then
+        say "it was read-only and can be written again"
+    else
+        say "it stays read-only: it has errors. Restart the PC: the start"
+        say "checks the disk, and offers a repair if it needs one."
+    fi
+else
+    say "it can be read and written"
+fi
+free_mb() { df -Pm / 2>/dev/null | awk 'NR == 2 { print $4 }'; }
+f=$(free_mb)
+if [ "${f:-9999}" -lt 500 ]; then
+    say "it is almost full ($f MB free): emptying the caches"
+    apt-get clean 2>/dev/null
+    rm -rf /var/cache/pacman/pkg/* /var/cache/pkx/* 2>/dev/null
+    journalctl --quiet --vacuum-size=20M >/dev/null 2>&1
+    say "$(free_mb) MB free now"
+else
+    say "$f MB free"
+fi
+
+# ── Other disks the start waits for ────────────────────────────────
+# A disk that was taken out, or got another file system, stops the start
+# when its line in /etc/fstab does not say "nofail".
+title "Other disks (/etc/fstab)"
+missing() {   # the device of a line, is it there?
+    case "$1" in
+        UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
+            v=$(printf '%s' "${1#*=}" | tr -d '"')
+            [ -z "$(blkid -l -t "${1%%=*}=$v" -o device 2>/dev/null)" ] ;;
+        /dev/*) [ ! -e "$1" ] ;;
+        *) return 1 ;;
+    esac
+}
+bad=""
+while read -r dev dir type opts _; do
+    case "$dev" in ''|\#*) continue ;; esac
+    case "$dir" in /|/usr) continue ;; esac
+    [ "$type" = swap ] && dir=swap
+    case ",$opts," in *,nofail,*|*,noauto,*) continue ;; esac
+    if missing "$dev"; then bad="$bad $dev"; say "$dir: $dev is not there"
+    elif [ "$dir" != swap ] && ! mountpoint -q "$dir" 2>/dev/null; then
+        mkdir -p "$dir" 2>/dev/null
+        if mount "$dir" 2>/dev/null; then say "$dir: works"
+        else bad="$bad $dev"; say "$dir: $dev cannot be opened"; fi
+    fi
+done < "$FSTAB"
+if [ -n "$bad" ]; then
+    if cp -p "$FSTAB" "$FSTAB.before-repair" 2>/dev/null; then
+        for d in $bad; do
+            D=$d awk '$1 == ENVIRON["D"] && $1 !~ /^#/ { $4 = $4 ",nofail" } { print }' "$FSTAB" > "$FSTAB.new" \
+                && cat "$FSTAB.new" > "$FSTAB"
+            rm -f "$FSTAB.new"
+        done
+        systemctl daemon-reload 2>/dev/null
+        say "zyvon starts without them from now on (\"nofail\"; the old file"
+        say "is $FSTAB.before-repair)"
+    else
+        say "/etc cannot be written now, so nothing was changed"
+    fi
+else
+    say "nothing is missing"
+fi
+
+# ── Packages ───────────────────────────────────────────────────────
+title "Packages"
+if root_ro; then
+    say "skipped, the system disk is read-only"
+else
+    # Changed configuration files stay as they are, new defaults go next to
+    # them as *.dpkg-dist.
+    export DEBIAN_FRONTEND=noninteractive
+    { dpkg --force-confdef --force-confold --configure -a
+      apt-get -o DPkg::Lock::Timeout=60 -o APT::Get::HideAutoRemove=1 -o Dpkg::Options::=--force-confdef \
+          -o Dpkg::Options::=--force-confold -y -f install; } 2>&1 | sed 's/^/    /' | tail -n 15
+    [ -x /usr/local/bin/pacman ] && /usr/local/bin/pacman --zyvon-selfheal 2>&1 | sed 's/^/    /'
+    left=$(dpkg --audit 2>/dev/null | sed -n '1,3p')
+    if [ -n "$left" ]; then say "still not right:"; printf '%s\n' "$left" | sed 's/^/    /'; else say "all complete"; fi
+
+    # A kernel without its initramfs does not start.
+    title "Linux kernels"
+    for k in /boot/vmlinuz-*; do
+        [ -f "$k" ] || continue
+        v=${k#/boot/vmlinuz-}
+        if [ -s "/boot/initrd.img-$v" ]; then say "$v: complete"
+        else say "$v: its initramfs was missing, making it"; update-initramfs -c -k "$v" >/dev/null 2>&1 || say "that did not work"; fi
+    done
+    [ -s /boot/grub/grub.cfg ] || { say "the GRUB menu was missing, making it"; update-grub >/dev/null 2>&1; }
+fi
+
+# ── What still does not run ────────────────────────────────────────
+title "Services that did not start"
+systemctl reset-failed 2>/dev/null
+u=$(systemctl list-units --failed --no-legend --plain 2>/dev/null | awk '{ print $1 }' | tr '\n' ' ')
+if [ -z "$u" ]; then say "a restart shows whether everything works again"; else say "$u"; fi
+echo
+exit 0
