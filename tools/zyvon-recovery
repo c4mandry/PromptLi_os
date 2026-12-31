@@ -1,93 +1,68 @@
 #!/bin/sh
-# zyvon-recovery — the menu you get by holding a key during the edition 4
-# boot window (zyvon-bootkey). Runs on tty1 while the rest of the system
-# keeps booting in the background; leaving it gives tty1 back to the normal
-# login.
-VERSION=1.0.0
-export TERM="${TERM:-linux}" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# zyvon-recovery: restart into the recovery screen.
+#
+# It is the only way to choose how this PC starts: with another kernel,
+# without the desktop, into another system or the firmware settings, with a
+# repair or a command line. The screen comes instead of the login at the
+# next start, once. The PC asks for the password of this account first.
+VERSION=2.0.0
+FLAG=/var/lib/zyvon/recovery-next
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+SELF=/usr/local/bin/zyvon-recovery
 
-case "${1:-}" in -V|--version) echo "zyvon-recovery $VERSION"; exit 0 ;; esac
-
-# Throw away keys typed before the prompt (auto-repeat of the held key).
-flush_input() {
-    _tty=$(stty -g 2>/dev/null) || return 0
-    stty -icanon min 0 time 1 2>/dev/null && cat > /dev/null
-    stty "$_tty" 2>/dev/null
+usage() {
+    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+    printf '\n  zyvon-recovery           ask for the password, then restart the PC\n'
+    printf '  zyvon-recovery --later   the same, but restart it yourself\n'
 }
 
-pause() { printf '\n  press Enter to return to the menu '; read -r _; }
-
-check() {
-    printf '\n  -- quick system check --\n'
-    printf '  zyvon   : %s\n' "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-?}")"
-    printf '  kernel  : %s\n' "$(uname -r)"
-    printf '  boot    : %s\n' "$(systemctl is-system-running 2>/dev/null)"
-    df -h / /boot/efi 2>/dev/null | sed 's/^/  /'
-    printf '  memory  : %s\n' "$(free -h | awk '/^Mem/ {print $3" used / "$2}')"
-    _f=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
-    printf '  failed  : %s\n' "${_f:-none}"
-    _a=$(dpkg --audit 2>/dev/null | head -3)
-    printf '  packages: %s\n' "${_a:-consistent}"
-    _ip=$(ip -br -4 addr 2>/dev/null | awk '$1 != "lo" {print $1" "$3}' | tr '\n' ' ')
-    printf '  network : %s\n' "${_ip:-no IPv4 address yet}"
-    [ -x /usr/local/bin/zyvon-boot ] && /usr/local/bin/zyvon-boot status | sed 's/^/  /'
-}
-
-repair() {
-    printf '\n  -- repairing packages --\n'
-    # No questions: this menu opens without a password, and a conffile
-    # prompt offers a root shell (Z) or a pager. Changed config files are
-    # kept, new defaults go next to them as *.dpkg-dist.
-    DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 \
-        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y -f install
-    [ -x /usr/local/bin/pacman ] && /usr/local/bin/pacman --zyvon-selfheal
-    printf '\n  done.\n'
-}
-
-# The key that opened this menu is probably still held, and it auto-repeats:
-# wait until it is released (max 15 s), then throw away what it typed.
-printf '\n  zyvon recovery — release the key...\n'
-_i=0
-while [ $_i -lt 150 ] && /usr/local/bin/zyvon-bootkey --held 2>/dev/null; do
-    sleep 0.1; _i=$((_i + 1))
-done
-sleep 0.4    # repeats already in flight when the key came up
-flush_input
-
-while :; do
-    clear
-    cat <<M
-
-  zyvon OS — recovery                (the system keeps booting meanwhile)
-
-    1  continue to login
-    2  root shell (root password)
-    3  quick system check
-    4  repair packages (dpkg / apt / pacman)
-    5  errors from this boot
-    6  show the full boot menu (GRUB) on the next boot
-    7  reboot
-    8  power off
-
-M
-    flush_input
-    printf '  choose 1-8 [1]: '
-    read -r c || exit 0
-    # Empty = 1; otherwise the LAST digit typed counts (leftover repeats of
-    # the held key in front of it are ignored); no digit at all = redraw.
-    if [ -n "$c" ]; then
-        c=$(printf '%s' "$c" | tr -cd '1-8' | tail -c 1)
-        [ -n "$c" ] || continue
-    fi
-    case "${c:-1}" in
-        1|q|Q) exit 0 ;;
-        2) sulogin || { printf '\n  root has no password here — choose 1 and use sudo.\n'; pause; } ;;
-        3) check; pause ;;
-        4) repair; pause ;;
-        5) journalctl -b -p err --no-pager 2>/dev/null | tail -40; pause ;;
-        6) /usr/local/bin/zyvon-boot menu-next; pause ;;
-        7) systemctl reboot; exit 0 ;;
-        8) systemctl poweroff; exit 0 ;;
+LATER=0 GO=0
+for a in "$@"; do
+    case "$a" in
+        -V|--version) echo "zyvon-recovery $VERSION"; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
+        --later) LATER=1 ;;
+        --go) GO=1 ;;          # the part that runs as root
+        *) usage >&2; exit 2 ;;
     esac
 done
+[ -d /run/live/medium ] && { echo "zyvon-recovery: this is the live USB; there is nothing to recover into" >&2; exit 1; }
+
+if [ "$GO" = 1 ] && [ "$(id -u)" = 0 ]; then
+    mkdir -p "${FLAG%/*}" && : > "$FLAG" || exit 1
+    sync
+    if [ "$LATER" = 1 ]; then
+        echo "The recovery screen comes at the next start."
+    else
+        echo "Restarting…"
+        systemctl reboot
+    fi
+    exit 0
+fi
+
+if [ "$LATER" = 1 ]; then
+    echo "The next start of this PC opens the recovery screen."
+else
+    echo "This restarts the PC and opens the recovery screen."
+fi
+set --
+[ "$LATER" = 1 ] && set -- --later
+
+# The password, always: also when sudo still remembers it (-k), and when this
+# account may use sudo without one (then su asks).
+if [ "$(id -u)" = 0 ]; then
+    u=${SUDO_USER:-}
+    if [ -n "$u" ] && [ "$u" != root ]; then
+        # sudo zyvon-recovery: root would not be asked, so ask as nobody
+        printf 'Password of %s\n' "$u"
+        setpriv --reuid=65534 --regid=65534 --clear-groups su "$u" -s /bin/sh -c true || exit 1
+    fi
+    exec "$SELF" --go "$@"
+fi
+if sudo -k -n true 2>/dev/null; then
+    printf 'Password of %s\n' "$(id -un)"
+    su "$(id -un)" -s /bin/sh -c true || exit 1
+    exec sudo -n "$SELF" --go "$@"
+fi
+exec sudo -k -p "Password of %p: " "$SELF" --go "$@"

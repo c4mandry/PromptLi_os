@@ -1,0 +1,20 @@
+#!/bin/sh
+# zyvon OS: the boot screen from here on: black, the logo, and a QR code with
+# the errors and warnings so far. Half a second after the kernel starts, and
+# next to everything else: the search for the disk does not wait for it. The
+# same for what is read ahead from a hard disk.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+
+# The live USB has its own way of starting.
+[ "${BOOT:-local}" = local ] || exit 0
+
+# On a hard disk: what the last start read is asked for all at once, in the
+# order of the disk, as soon as the system's disk is there.
+[ "${init:-/sbin/init}" = /sbin/init ] && /usr/bin/zyvon-qr ahead "$rootmnt" </dev/null >/dev/null 2>&1 &
+
+# An encrypted system asks for its password in here, in text.
+[ -s /cryptroot/crypttab ] && exit 0
+/usr/bin/zyvon-qr early </dev/null >/dev/null 2>&1 &
+exit 0

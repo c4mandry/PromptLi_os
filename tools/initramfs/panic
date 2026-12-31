@@ -1,0 +1,23 @@
+#!/bin/sh
+# zyvon OS: the system on the disk cannot be started. Instead of a bare
+# shell: the recovery screen, with what went wrong (and "Command line").
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+
+why="The system on the disk could not be started"
+case "$ROOT" in
+    UUID=*) dev="/dev/disk/by-uuid/${ROOT#UUID=}" ;;
+    PARTUUID=*) dev="/dev/disk/by-partuuid/${ROOT#PARTUUID=}" ;;
+    LABEL=*) dev="/dev/disk/by-label/${ROOT#LABEL=}" ;;
+    *) dev=$ROOT ;;
+esac
+if [ ! -e "$dev" ]; then
+    why="The disk with the system was not found ($ROOT)"
+elif ! mountpoint -q "${rootmnt:-/root}" 2>/dev/null; then
+    why="The system disk has errors, or it cannot be read"
+fi
+/usr/bin/zyvon-qr recovery initramfs "$why"
+# "Command line": the shell comes after this. Every other choice has
+# restarted the PC or turned it off.
+exit 0

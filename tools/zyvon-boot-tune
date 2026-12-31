@@ -8,16 +8,26 @@
 #   zyvon-boot-tune status             what is tuned, what boots, how long it took
 #   zyvon-boot-tune efi                tidy the firmware boot entries only
 #   zyvon-boot-tune initramfs          rebuild the small initramfs now
+#   zyvon-boot-tune screen on|off      the boot screen (logo and QR code), or
+#                                      the kernel's and systemd's messages
+#   zyvon-boot-tune keep-kernel        start the kernel that runs now, not the
+#                                      newest one, until a newer one comes;
+#                                      keep-kernel off: the newest one again
 #   zyvon-boot-tune menu-next          show the GRUB menu on the next boot only
+#                                      (zyvon-recovery has a better one)
 #
 # What `apply` changes, each only when needed:
 #   initramfs  only the drivers that find a disk on any PC (no GPU or WiFi
 #              firmware): about 30 MB instead of 110 MB, so GRUB loads it
 #              in a moment. This PC's own disk drivers are always in it.
 #              The live-boot packages (only the live USB needs them) go.
-#   GRUB       no menu and no wait. Hold Shift or press Esc while it starts
-#              to get the menu; after a boot that did not come up it shows
-#              by itself for 10 s.
+#              It paints the boot screen, waits for the system's disk
+#              only, not for every USB device, and on a hard disk it reads
+#              ahead what the last start read, in the order of the disk.
+#   GRUB       no menu, no key that opens one and no wait: the PC starts
+#              zyvon. zyvon-recovery (asks for the password) is the way to
+#              start something else. When Linux did not come up twice in a
+#              row, the kernel before it starts, with the recovery screen.
 #   fstab      the EFI partition is mounted when something uses it, not
 #              during boot; a missing swap partition never stops the boot.
 #   services   the console mouse starts without its 1 s sleep; daily and
@@ -28,7 +38,8 @@
 #              libvirt with no VM set to autostart start one minute after
 #              the boot; nothing starts that this system does not use
 #              (ifupdown with no interfaces, LVM monitoring with no LVM
-#              disk, a Bluetooth media proxy per login).
+#              disk, a Bluetooth media proxy per login, systemd's search
+#              for partitions when all of them are in /etc/fstab).
 #   console    the serial console the installer used to add goes on PCs
 #              with no serial port, and on desktops and laptops.
 #   EFI        one firmware entry "zyvon OS". The "debian" copy, and the
@@ -46,6 +57,9 @@
 #                     finds zyvon; the firmware lists it as "UEFI OS")
 #   SERIAL_CONSOLE=keep  keep the serial console on a desktop or laptop
 #   DEFER=0           start smartd and libvirt during the boot as before
+#   BOOT_SCREEN=0     no boot screen (use: zyvon-boot-tune screen off)
+#   READ_AHEAD=0      on a hard disk: do not read ahead what the last start
+#                     read (then: zyvon-boot-tune initramfs)
 #
 # POSIX sh. Never runs on the live USB, and never writes firmware
 # variables from a chroot (that would change the BUILD machine).
@@ -53,9 +67,9 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=1.1.1
+VERSION=1.2.0
 # Bump TUNE when `apply` gains a step that machines tuned before need.
-TUNE=3
+TUNE=4
 CONF=/etc/zyvon/boot.conf
 STATE=/var/lib/zyvon/boot-tune
 ESP=/boot/efi
@@ -194,12 +208,31 @@ root_drivers() {
     done | sort -u
 }
 
+# The boot screen, the short wait for the disk and the recovery screen in
+# the initramfs. Returns 0 when it changed.
+SCREEN_SRC=/usr/local/lib/zyvon/initramfs
+screen_files() {
+    [ -x /usr/local/bin/zyvon-qr ] && [ -f "$SCREEN_SRC/hook" ] || return 1
+    _sf=1
+    _i=/etc/initramfs-tools
+    # Under a name that sorts first: the screen comes before the disk drivers.
+    for _p in hook:hooks/zyvon-screen init-top:scripts/init-top/00-zyvon-screen \
+              init-bottom:scripts/init-bottom/zyvon-screen panic:scripts/panic/zyvon-recovery; do
+        mkdir -p "$(dirname "$_i/${_p#*:}")"
+        put 755 "$_i/${_p#*:}" < "$SCREEN_SRC/${_p%%:*}" && _sf=0
+    done
+    # A newer zyvon-qr has to get in there as well.
+    [ "$(cat "$STATE/zyvon-qr.sum" 2>/dev/null)" = "$(cksum < /usr/local/bin/zyvon-qr)" ] || _sf=0
+    return $_sf
+}
+
 tune_initramfs() {
     command -v update-initramfs >/dev/null 2>&1 || return 0
     _c=0
     mkdir -p /etc/initramfs-tools/conf.d /etc/initramfs-tools/hooks /etc/zyvon
     initramfs_conf | put 644 /etc/initramfs-tools/conf.d/zyvon.conf && _c=1
     initramfs_hook | put 755 /etc/initramfs-tools/hooks/zz-zyvon-portable && _c=1
+    screen_files && _c=1
     _mods=$(root_drivers)
     if [ -n "$_mods" ]; then
         { echo "# zyvon-boot-tune: drivers of this PC's boot disk (always in the initramfs)"
@@ -215,6 +248,7 @@ tune_initramfs() {
     [ "$_c" = 1 ] || [ "${1:-}" = force ] || return 0
     log "building the small initramfs (a few seconds per kernel)…"
     if update-initramfs -u -k all >"$STATE/initramfs.log" 2>&1; then
+        [ -x /usr/local/bin/zyvon-qr ] && cksum < /usr/local/bin/zyvon-qr > "$STATE/zyvon-qr.sum"
         for _i in /boot/initrd.img-*; do
             [ -f "$_i" ] && log "  $(basename "$_i"): $(du -m "$_i" | cut -f1) MB"
         done
@@ -297,23 +331,56 @@ drop_serial() {
 bootcheck_snippet() {
     cat << 'EOF'
 #!/bin/sh
-# zyvon OS (zyvon-boot-tune): the menu stays hidden, unless the last boot
-# never came up. GRUB notes each boot here; grub-common.service clears the
-# note once the system is up. A boot that hung or crashed shows the menu
-# for GRUB_RECORDFAIL_TIMEOUT seconds next time (pick another kernel).
+# zyvon OS (zyvon-boot-tune): the PC starts zyvon at once, without a menu.
+# GRUB counts the starts, and the running system sets the count back to 0
+# when it works. Two starts in a row that never got that far mean that Linux
+# itself does not come up, where nothing in zyvon can help: the third start
+# takes the kernel before the newest one, and the recovery screen opens
+# there. If that does not come up either, GRUB shows its own menu.
 # Only where GRUB can write (plain ext2/3/4 or FAT, no LVM/RAID/LUKS).
 set -e
+older=""; newest=""; writes=1
 if [ -z "${ZYVON_GRUB_CHECK:-}" ]; then     # (tests print it without probing)
     fs=$(grub-probe --target=fs /boot/grub 2>/dev/null || true)
     abstraction=$(grub-probe --target=abstraction /boot/grub 2>/dev/null || true)
-    case "$fs" in ext2|fat) ;; *) exit 0 ;; esac
-    [ -z "$abstraction" ] || exit 0
+    case "$fs" in ext2|fat) ;; *) writes=0 ;; esac
+    [ -z "$abstraction" ] || writes=0
+    # The names 10_linux gives its entries
+    uuid=$(grub-probe --target=fs_uuid / 2>/dev/null || true)
+    all=$(ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | sort -V)
+    newest=$(printf '%s\n' "$all" | tail -n 1)
+    v=$(printf '%s\n' "$all" | tail -n 2 | head -n 1)
+    if [ -n "$uuid" ] && [ -n "$v" ] && [ "$v" != "$newest" ]; then
+        older="gnulinux-$v-advanced-$uuid"
+        case "${GRUB_DISABLE_SUBMENU:-}" in y|true) ;; *) older="gnulinux-advanced-$uuid>$older" ;; esac
+    fi
 fi
-cat << 'G'
-if [ -n "${have_grubenv}" ]; then
-  if [ -z "${boot_once}" ]; then
-    set recordfail=1
-    save_env recordfail
+# "Stay with this Linux kernel" on the recovery screen: until a newer one
+# than the one that did not come up is installed.
+if [ -n "$older" ] && [ "$(cat /var/lib/zyvon/boot-tune/skip-kernel 2>/dev/null)" = "$newest" ]; then
+    printf 'if [ -z "${boot_once}" ]; then\n  set default='"'%s'"'\nfi\n' "$older"
+fi
+[ "$writes" = 1 ] || exit 0
+pick=""
+[ -z "$older" ] || pick="set default='$older'"
+cat << G
+if [ -n "\${have_grubenv}" ]; then
+  if [ -z "\${boot_once}" ]; then
+    if [ "\${zyvon_fails}" = "3" ]; then
+      set timeout_style=menu
+      set timeout=30
+      $pick
+    elif [ "\${zyvon_fails}" = "2" ]; then
+      set zyvon_fails=3
+      save_env zyvon_fails
+      $pick
+    elif [ "\${zyvon_fails}" = "1" ]; then
+      set zyvon_fails=2
+      save_env zyvon_fails
+    else
+      set zyvon_fails=1
+      save_env zyvon_fails
+    fi
   fi
 fi
 G
@@ -323,8 +390,13 @@ EOF
 menu_snippet() {
     cat << 'EOF'
 #!/bin/sh
-# zyvon OS: `zyvon-boot-tune menu-next` shows the GRUB menu once on the next boot.
+# zyvon OS (zyvon-boot-tune): GRUB leaves the screen black. It writes
+# "Booting ..." before it runs an entry, and the entry begins with this.
+# `zyvon-boot-tune menu-next` shows the GRUB menu once on the next boot.
 cat <<'G'
+function recordfail {
+  clear
+}
 if [ "${zyvon_menu}" = "1" ]; then
   set zyvon_menu=0
   save_env zyvon_menu
@@ -340,12 +412,25 @@ tune_grub() {
     [ -f "$_f" ] || return 0
     _before=$(cksum < "$_f")
     set_kv "$_f" GRUB_TIMEOUT 0
-    set_kv "$_f" GRUB_RECORDFAIL_TIMEOUT 10
-    # quiet + loglevel=3: only real errors on the screen (and on a serial
-    # console, where every line costs time at 115200 baud).
-    case " $(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT) " in
-        "  "|" quiet ") set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "quiet loglevel=3" ;;
-    esac
+    del_kv "$_f" GRUB_RECORDFAIL_TIMEOUT      # (up to 1.45: a menu after one failed boot)
+    # "quiet" is what the boot screen goes by, and loglevel=3 keeps
+    # everything but real errors off a serial console, where every line
+    # costs time at 115200 baud.
+    if ! off BOOT_SCREEN 1; then
+        case " $(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT) " in
+            "  "|" quiet ") set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "quiet loglevel=3" ;;
+            *" quiet "*) ;;
+            *) [ -e "$STATE/screen" ] || \
+                set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "quiet $(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT)" ;;
+        esac
+        : > "$STATE/screen"      # once: later the line is the user's
+    fi
+    # A BIOS PC starts Linux in VGA text mode, where no picture can be shown:
+    # ask for a graphics mode (GRUB goes back to text where there is none).
+    # UEFI PCs have one already.
+    if [ "$IMAGE" = 0 ] && [ ! -d /sys/firmware/efi ] && [ -z "$(get_kv "$_f" GRUB_GFXPAYLOAD_LINUX)" ]; then
+        set_kv "$_f" GRUB_GFXPAYLOAD_LINUX "1024x768x32,1024x768,auto"
+    fi
     # The installer used to add a serial console on every PC. With no
     # serial chip, or on a desktop or laptop, it only slows GRUB and the
     # kernel down; take it out.
@@ -361,14 +446,14 @@ tune_grub() {
             *serial*) set_kv "$_f" GRUB_TERMINAL console; del_kv "$_f" GRUB_SERIAL_COMMAND ;;
         esac
     fi
-    # Hidden: Esc or Shift while GRUB starts shows the menu. With a serial
-    # terminal GRUB's hidden wait polls the port for 3 s, so there the menu
-    # style with no wait is used (same speed; `menu-next` and a failed boot
-    # still show the menu).
-    case "$(get_kv "$_f" GRUB_TERMINAL)" in
-        *serial*) set_kv "$_f" GRUB_TIMEOUT_STYLE menu ;;
-        *) set_kv "$_f" GRUB_TIMEOUT_STYLE hidden ;;
-    esac
+    # "menu" with no timeout starts the first entry without looking at the
+    # keyboard; "hidden" would still open the menu for Esc or Shift.
+    set_kv "$_f" GRUB_TIMEOUT_STYLE menu
+    # Not even "Loading Linux ..." on the way: quiet_boot. With quick_boot
+    # every entry calls "recordfail" first, which 01_zyvon makes a "clear".
+    if grep -qE '^(quiet_boot|quick_boot)="0"' /etc/grub.d/10_linux 2>/dev/null; then
+        sed -i -E 's/^(quiet_boot|quick_boot)="0"/\1="1"/' /etc/grub.d/10_linux && _before=changed
+    fi
     _snip=0
     bootcheck_snippet | put 755 /etc/grub.d/02_zyvon_bootcheck && _snip=1
     menu_snippet | put 755 /etc/grub.d/01_zyvon && _snip=1
@@ -388,7 +473,7 @@ tune_grub() {
             fi
             rm -f "$STATE/grub-pending"
         fi
-        log "GRUB: no menu, no wait (hold Shift or press Esc for the menu)"
+        log "GRUB: starts zyvon at once, no menu (zyvon-recovery is the way to choose)"
     fi
     return 0
 }
@@ -551,6 +636,26 @@ tune_services() {
         RELOAD=1; log "ifupdown (networking.service): off, no interfaces configured there"
     fi
     return 0
+}
+
+# Before anything else starts, systemd looks through all partitions of the
+# disk for ones that are not in /etc/fstab. A hard disk needs a third of a
+# second for that, and the kernel forgets what it knew of the disk. Off where
+# a trial run finds nothing to add; decided once, on the running system.
+partition_search() {
+    _g=/usr/lib/systemd/system-generators/systemd-gpt-auto-generator
+    _l=/etc/systemd/system-generators/systemd-gpt-auto-generator
+    in_chroot || [ -e "$STATE/partition-search" ] || [ ! -x "$_g" ] && return 0
+    _t=$(mktemp -d) && mkdir "$_t/n" "$_t/e" "$_t/l" || return 0
+    if [ ! -e "$_l" ] && [ ! -L "$_l" ] && "$_g" "$_t/n" "$_t/e" "$_t/l" >/dev/null 2>&1; then
+        if [ -z "$(find "$_t" ! -type d)" ]; then
+            mkdir -p "${_l%/*}" && ln -s /dev/null "$_l" && log "systemd: no search for partitions at boot, all are in /etc/fstab"
+            echo off > "$STATE/partition-search"
+        else
+            echo on > "$STATE/partition-search"
+        fi
+    fi
+    rm -rf "$_t"
 }
 
 # Any interface other than lo in /etc/network/interfaces(.d)?
@@ -844,6 +949,61 @@ EOF
     return 0
 }
 
+# Other systems in the firmware's list, for the recovery screen: number and
+# name of every entry that starts something from a disk or a USB stick and is
+# not this zyvon.
+cmd_others() {
+    command -v efibootmgr >/dev/null 2>&1 && [ -d /sys/firmware/efi ] || return 0
+    ls "$ESP/" >/dev/null 2>&1      # mounts it
+    _mine=$(findmnt -rno PARTUUID -t vfat --target "$ESP" 2>/dev/null | tail -1 | tr 'A-F' 'a-f')
+    { efibootmgr -v 2>/dev/null | grep -i '/USB(' | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | sed 's/$/\tusb/'
+      entries; } | M="$_mine" awk -F'\t' '
+        $2 == "usb" && NF == 2 { usb[$1] = 1; next }
+        $3 != "" && $3 == ENVIRON["M"] && $4 ~ /^\\efi\\(zyvon|boot)\\/ { next }
+        $4 != "" || ($1 in usb) { printf "%s\t%s\n", $1, $2 }'
+}
+
+# The newest kernel does not come up on this PC: start the one that runs now
+# until a newer one than that is installed (recovery screen). off: the newest
+# one again.
+cmd_keep_kernel() {
+    is_installed || die "not on the live USB"
+    if [ "${1:-}" = off ]; then
+        rm -f "$STATE/skip-kernel"
+        update-grub >"$STATE/grub.log" 2>&1 || die "update-grub failed (see $STATE/grub.log)"
+        if direct_boot && [ -x /usr/local/bin/zyvon-boot ]; then /usr/local/bin/zyvon-boot sync; fi
+        log "the newest Linux kernel starts again"
+        return 0
+    fi
+    _new=$(ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | sort -V | tail -1)
+    [ -n "$_new" ] && [ "$_new" != "$(uname -r)" ] || die "the kernel that runs now is the newest one"
+    mkdir -p "$STATE"
+    printf '%s\n' "$_new" > "$STATE/skip-kernel"
+    update-grub >"$STATE/grub.log" 2>&1 || { rm -f "$STATE/skip-kernel"; die "update-grub failed (see $STATE/grub.log)"; }
+    if direct_boot && [ -x /usr/local/bin/zyvon-boot ]; then /usr/local/bin/zyvon-boot sync; fi
+    log "Linux $_new is left out until a newer one is installed (keep-kernel off undoes it)"
+}
+
+# The boot screen, or the messages it hides.
+cmd_screen() {
+    is_installed || die "not on the live USB"
+    _f=/etc/default/grub
+    mkdir -p "$STATE" "$(dirname "$CONF")"
+    [ -e "$CONF" ] || : > "$CONF"
+    _cl=$(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT)
+    _rest=$(printf ' %s ' "$_cl" | sed -E 's/ (quiet|loglevel=3|systemd\.show_status=1) / /g; s/ (quiet|loglevel=3|systemd\.show_status=1) / /g; s/^ +//; s/ +$//; s/  +/ /g')
+    case "${1:-}" in
+        on)  set_kv "$CONF" BOOT_SCREEN 1; _cl="quiet loglevel=3 $_rest" ;;
+        off) set_kv "$CONF" BOOT_SCREEN 0; _cl="systemd.show_status=1 $_rest" ;;
+        *)   die "screen on, or screen off" ;;
+    esac
+    [ -f "$_f" ] && set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "$(printf '%s' "$_cl" | sed 's/ *$//')"
+    [ -f /boot/grub/grub.cfg ] && update-grub >"$STATE/grub.log" 2>&1
+    tune_initramfs force || return 1
+    if direct_boot && [ -x /usr/local/bin/zyvon-boot ]; then /usr/local/bin/zyvon-boot sync; fi
+    log "boot screen: $1, from the next start on"
+}
+
 # ── apply / status ─────────────────────────────────────────────────
 cmd_apply() {
     _if_needed=0
@@ -858,6 +1018,8 @@ cmd_apply() {
     mkdir -p "$STATE"
     if [ "$_if_needed" = 1 ] && [ "$(cat "$STATE/tuned" 2>/dev/null)" = "$TUNE" ]; then
         [ -e "$STATE/grub-pending" ] && tune_grub
+        screen_files && tune_initramfs force     # an update brought a newer zyvon-qr
+        partition_search
         cmd_efi
         return 0
     fi
@@ -866,6 +1028,7 @@ cmd_apply() {
     _ok=1
     tune_fstab
     tune_services
+    partition_search
     tune_grub || _ok=0
     tune_initramfs || _ok=0
     if [ "$RELOAD" = 1 ] && ! in_chroot && [ -d /run/systemd/system ]; then
@@ -897,7 +1060,8 @@ cmd_status() {
     for _i in /boot/initrd.img-*; do
         [ -f "$_i" ] && printf '  initramfs   : %s %s MB\n' "${_i#/boot/initrd.img-}" "$(du -m "$_i" | cut -f1)"
     done
-    printf '  grub        : %s\n' "$(grep -E '^GRUB_(TIMEOUT|TIMEOUT_STYLE|RECORDFAIL_TIMEOUT)=' /etc/default/grub 2>/dev/null | tr '\n' ' ')"
+    printf '  grub        : %s\n' "$(grep -E '^GRUB_(TIMEOUT|TIMEOUT_STYLE)=' /etc/default/grub 2>/dev/null | tr '\n' ' ')"
+    printf '  boot screen : %s\n' "$(off BOOT_SCREEN 1 && echo off || echo on)"
     printf '  cmdline     : %s\n' "$(cat /proc/cmdline 2>/dev/null)"
     printf '  efi mount   : %s\n' "$(awk '$2 == "/boot/efi" { print $4 }' /etc/fstab 2>/dev/null)"
     if [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
@@ -916,6 +1080,7 @@ cmd_menu_next() {
     [ -f /boot/grub/grubenv ] || grub-editenv /boot/grub/grubenv create
     grub-editenv /boot/grub/grubenv set zyvon_menu=1 || die "cannot write /boot/grub/grubenv"
     log "the GRUB menu will show on the next boot (30 s)"
+    log "(zyvon-recovery opens the recovery screen instead: kernels, other systems, repair)"
 }
 
 case "${1:-status}" in
@@ -926,7 +1091,7 @@ esac
 _cmd=${1:-status}; [ $# -gt 0 ] && shift
 # One run at a time (the boot timer and a manual or update run can meet).
 case "$_cmd" in
-    apply|efi|initramfs|image)
+    apply|efi|initramfs|image|screen|keep-kernel)
         mkdir -p "$STATE" 2>/dev/null
         if command -v flock >/dev/null 2>&1 && exec 9>"$STATE/lock"; then
             flock -w 900 9 || die "another zyvon-boot-tune run did not finish"
@@ -943,8 +1108,11 @@ case "$_cmd" in
     image) cmd_image ;;
     initramfs) mkdir -p "$STATE"; is_installed || die "not on the live USB"; tune_initramfs force ;;
     status) cmd_status ;;
+    screen) cmd_screen "$@" ;;
+    others) cmd_others ;;
+    keep-kernel) cmd_keep_kernel "$@" ;;
     menu-next) cmd_menu_next ;;
     -V|--version) echo "zyvon-boot-tune $VERSION" ;;
-    help|-h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
+    help|-h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $_cmd (try: zyvon-boot-tune help)" ;;
 esac
