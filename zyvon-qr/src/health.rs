@@ -25,6 +25,12 @@ pub fn started() {
     }
 }
 
+/// Started from the live USB: there is no installed system to repair, and no
+/// other kernel. What went wrong is in the QR code, and that is all.
+pub fn live() -> bool {
+    Path::new("/run/live/medium").exists()
+}
+
 /// Why the recovery screen opens, one reason per line.
 const PROBLEMS: &str = "/run/zyvon/problems";
 /// The process that shows the recovery screen.
@@ -96,6 +102,9 @@ pub fn suspicious(log: &Log) -> bool {
 /// systemd, for what has failed.
 pub fn before_login(ask: bool) -> Vec<String> {
     let mut out = Vec::new();
+    if live() {
+        return out;
+    }
     let read = |p: &str| fs::read_to_string(p).unwrap_or_default();
     if root_read_only(&read("/proc/self/mounts"), &read("/etc/fstab")) {
         out.push("The system disk is read-only: it has errors, or its check failed".to_string());
@@ -199,6 +208,9 @@ pub fn noted(r: &mut Record) {
 
 /// Open the recovery screen on tty1, in place of the login that is not there.
 pub fn open_recovery(problems: &[String]) {
+    if live() {
+        return;
+    }
     note(problems);
     sys::run_quiet("systemctl", &["start", "--no-block", "zyvon-recovery.service"]);
 }

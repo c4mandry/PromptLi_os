@@ -641,6 +641,9 @@ pub fn run() -> i32 {
 /// After the login should have come: is it there and can it work? If not,
 /// the recovery screen comes in its place. True when all is well.
 fn watch_login(boot: &Boot, waiting: &mut Waiting, now: f64) -> bool {
+    if health::live() {
+        return true;
+    }
     let login = health::login();
     if login == Login::Recovery {
         *waiting = Waiting::default();
