@@ -1,0 +1,20 @@
+# Black, the logo, and a QR code with this boot's errors and warnings. Nothing
+# waits for it. It paints on the first text console until the login comes
+# (zyvon-bootscreen-end.service), and writes what zyvon-qr shows later.
+[Unit]
+Description=zyvon: the boot screen, and this boot's errors for zyvon-qr
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+# Once per boot: later the console belongs to the user.
+ConditionPathExists=!/run/zyvon/bootscreen.done
+
+[Service]
+ExecStart=/usr/local/bin/zyvon-qr boot
+# Whatever happened to it, the text console comes back.
+ExecStopPost=-/usr/local/bin/zyvon-qr stopped
+TimeoutStopSec=5s
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,275 @@
+//! The small part of Linux this program needs: time, the kernel command
+//! line, who we are, the text console, child processes.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+
+/// Seconds since the kernel started (the journal's monotonic clock).
+pub fn uptime() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// Unix time.
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn sleep_ms(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn local(t: u64) -> libc::tm {
+    let tt = t as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&tt, &mut tm) };
+    tm
+}
+
+/// "31 Dec 2026 15:04" in the PC's time zone.
+pub fn date(t: u64) -> String {
+    let tm = local(t);
+    format!(
+        "{} {} {} {:02}:{:02}",
+        tm.tm_mday,
+        MONTHS[(tm.tm_mon.clamp(0, 11)) as usize],
+        tm.tm_year + 1900,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+/// "2026-12-31_15-04", for a directory name.
+pub fn date_file(t: u64) -> String {
+    let tm = local(t);
+    format!("{:04}-{:02}-{:02}_{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// This boot's ID the way the journal writes it: 32 hex digits.
+pub fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().replace('-', "")
+}
+
+pub fn cmdline() -> String {
+    fs::read_to_string("/proc/cmdline").unwrap_or_default().trim().to_string()
+}
+
+pub fn kernel() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string()
+}
+
+pub fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// KEY=value from a shell-style file, without its quotes.
+pub fn conf_value(text: &str, key: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .filter_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+        .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        .next()
+}
+
+/// "1.46.0 Fun" from os-release.
+pub fn os_version() -> String {
+    let text = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let v = conf_value(&text, "VERSION_ID").unwrap_or_default();
+    let e = conf_value(&text, "VARIANT").unwrap_or_default();
+    format!("{v} {e}").trim().to_string()
+}
+
+/// `KEY=0` (or no/off/false) in /etc/zyvon/boot.conf.
+pub fn boot_conf_off(key: &str) -> bool {
+    let text = fs::read_to_string("/etc/zyvon/boot.conf").unwrap_or_default();
+    matches!(conf_value(&text, key).as_deref(), Some("0" | "no" | "off" | "false"))
+}
+
+// ── The text console ──────────────────────────────────────────────
+
+/// Chooses the letters for the size of the screen.
+pub const FONT: &str = "/usr/local/bin/zyvon-console-font";
+
+const KDSETMODE: libc::c_ulong = 0x4B3A;
+const KDGETMODE: libc::c_ulong = 0x4B3B;
+const VT_GETSTATE: libc::c_ulong = 0x5603;
+const VT_ACTIVATE: libc::c_ulong = 0x5606;
+const VT_WAITACTIVE: libc::c_ulong = 0x5607;
+
+pub fn open_tty(path: &str) -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_CLOEXEC).open(path)
+}
+
+/// Is the console in graphics mode (nothing the kernel writes shows)?
+pub fn is_graphics(tty: &File) -> bool {
+    let mut mode: libc::c_int = 0;
+    unsafe { libc::ioctl(tty.as_raw_fd(), KDGETMODE as _, &mut mode) == 0 && mode == 1 }
+}
+
+pub fn set_graphics(tty: &File, on: bool) -> bool {
+    unsafe { libc::ioctl(tty.as_raw_fd(), KDSETMODE as _, on as libc::c_int) == 0 }
+}
+
+/// The number of the VT on the screen.
+pub fn active_vt() -> Option<u16> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct VtStat {
+        active: u16,
+        signal: u16,
+        state: u16,
+    }
+    let tty = open_tty("/dev/tty0").ok()?;
+    let mut st = VtStat::default();
+    (unsafe { libc::ioctl(tty.as_raw_fd(), VT_GETSTATE as _, &mut st) } == 0).then_some(st.active)
+}
+
+/// Bring VT `n` to the screen (used before the recovery screen).
+pub fn show_vt(n: u16) {
+    if active_vt() == Some(n) {
+        return;
+    }
+    if let Ok(tty) = open_tty("/dev/tty0") {
+        unsafe {
+            libc::ioctl(tty.as_raw_fd(), VT_ACTIVATE as _, n as libc::c_int);
+            libc::ioctl(tty.as_raw_fd(), VT_WAITACTIVE as _, n as libc::c_int);
+        }
+    }
+}
+
+/// Is there a screen at all? A server may have only a serial line: then the
+/// kernel's text consoles go nowhere ("dummy device").
+pub fn has_screen() -> bool {
+    let read = |p: std::path::PathBuf| fs::read_to_string(p).unwrap_or_default();
+    fs::read_dir("/sys/class/vtconsole").is_ok_and(|d| {
+        d.flatten().any(|e| read(e.path().join("bind")).trim() == "1" && !read(e.path().join("name")).contains("dummy"))
+    })
+}
+
+/// An empty text screen with a cursor: what the login finds.
+pub fn clear_text(mut tty: &File) {
+    let _ = tty.write_all(b"\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[?25h");
+}
+
+// ── Programs ──────────────────────────────────────────────────────
+
+/// The daemon blocks some signals for its signalfd; the programs it starts
+/// must not inherit that.
+pub fn command(prog: &str) -> Command {
+    let mut c = Command::new(prog);
+    unsafe {
+        c.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    c
+}
+
+/// Run a program without showing anything; its output when it succeeded.
+pub fn output(prog: &str, args: &[&str]) -> Option<String> {
+    let o = command(prog).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// The same, but the output counts whatever the exit code says (systemctl
+/// answers "is it active" with one).
+pub fn output_any(prog: &str, args: &[&str]) -> String {
+    command(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+pub fn run_quiet(prog: &str, args: &[&str]) -> bool {
+    command(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// systemd's own lines on the console ("[FAILED] ...", "A start job is
+/// running ..."): off while somebody uses it, and back to what was set.
+pub fn systemd_lines(on: bool) {
+    if !std::path::Path::new("/run/systemd/system").exists() {
+        return;
+    }
+    if on {
+        let m = "org.freedesktop.systemd1";
+        let path = "/org/freedesktop/systemd1";
+        run_quiet("busctl", &["call", m, path, "org.freedesktop.systemd1.Manager", "SetShowStatus", "s", ""]);
+    } else {
+        unsafe { libc::kill(1, libc::SIGRTMIN() + 21) };
+    }
+}
+
+/// Write a file so that a reader never sees half of it.
+pub fn write_atomic(path: &std::path::Path, text: &str, mode: u32) -> std::io::Result<()> {
+    let tmp = path.with_extension("new");
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    drop(f);
+    fs::rename(&tmp, path)
+}
+
+/// The numeric ID of a group (static binary: no NSS, zyvon's groups are in
+/// /etc/group).
+pub fn group_id(name: &str) -> Option<u32> {
+    fs::read_to_string("/etc/group").ok()?.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == name).then(|| f.nth(1)?.parse().ok()).flatten()
+    })
+}
+
+/// name, uid, gid, home of an account in /etc/passwd.
+pub fn account(uid: u32) -> Option<(String, u32, String)> {
+    fs::read_to_string("/etc/passwd").ok()?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7 && f[2].parse() == Ok(uid)).then(|| (f[0].to_string(), f[3].parse().unwrap_or(0), f[5].to_string()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_from_shell_style_files() {
+        let t = "# x\nA=1\nVERSION_ID=\"1.46.0\"\nA='2'\nAB=3\n";
+        assert_eq!(conf_value(t, "VERSION_ID").as_deref(), Some("1.46.0"));
+        assert_eq!(conf_value(t, "A").as_deref(), Some("2")); // the last one counts
+        assert_eq!(conf_value(t, "B"), None);
+    }
+
+    #[test]
+    fn dates_are_plain() {
+        // Whatever the time zone of the build machine: right shape.
+        let d = date(1_767_000_000);
+        assert!(d.contains("2025") && d.contains(':'), "{d}");
+        assert_eq!(date_file(1_767_000_000).len(), 16);
+    }
+
+    #[test]
+    fn boot_id_is_32_hex_digits() {
+        let b = boot_id();
+        assert_eq!(b.len(), 32);
+        assert!(b.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+}
