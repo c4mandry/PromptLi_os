@@ -116,7 +116,7 @@ if [ "$(dirname "$_out")" = / ]; then
 fi
 _sudo_home=$(getent passwd "${SUDO_USER:-}" 2>/dev/null | cut -d: -f6 || true)
 for _keep in "$HOME" "$_sudo_home" "$SCRIPT_DIR_REPO/output" "$BUILD_DIR" "${ZYVON_KERNEL_DEB:-}" \
-             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_BOOTKEY_BIN:-}"; do
+             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_QR_BIN:-}"; do
     [ -n "$_keep" ] || continue
     case "$(realpath -m -- "$_keep")/" in
         "$_out"/*)

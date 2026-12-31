@@ -262,7 +262,7 @@ impl Screen<'_> {
         if grub_can_choose() && kernels().len() > 1 {
             add(Kernels, "Start with another Linux kernel");
         }
-        if !systems().is_empty() {
+        if !systems().is_empty() || worth_a_search() {
             add(Systems, "Start another system");
         }
         add(Shell, "Command line (asks for a password)");
@@ -334,7 +334,18 @@ impl Screen<'_> {
                     }
                 }
                 Action::Systems => {
-                    if let Some(id) = self.choose("Start another system", &systems()) {
+                    if systems().is_empty() {
+                        self.ui.put("\x1b[0m\x1b[H\x1b[2J\r\n  Looking for other systems on the disks ...\r\n");
+                        let _ = sys::command("update-grub")
+                            .env("GRUB_DISABLE_OS_PROBER", "false")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    if systems().is_empty() {
+                        self.say("No other system was found on the disks of this PC.");
+                    } else if let Some(id) = self.choose("Start another system", &systems()) {
                         let ok = match id.strip_prefix("efi:") {
                             Some(n) => sys::run_quiet("efibootmgr", &["-q", "-n", n]),
                             None => sys::run_quiet("grub-reboot", &[&id]),
@@ -570,9 +581,13 @@ fn kernels_of(entries: &[(String, String)], running: &str) -> Vec<(String, Strin
         .collect()
 }
 
+fn uefi() -> bool {
+    Path::new("/sys/firmware/efi").exists()
+}
+
 /// Other systems: from the firmware's list on UEFI, from GRUB's on BIOS.
 fn systems() -> Vec<(String, String)> {
-    if Path::new("/sys/firmware/efi").exists() {
+    if uefi() {
         let text = sys::output("/usr/local/sbin/zyvon-boot-tune", &["others"]).unwrap_or_default();
         return text
             .lines()
@@ -580,7 +595,26 @@ fn systems() -> Vec<(String, String)> {
             .map(|(n, label)| (label.to_string(), format!("efi:{n}")))
             .collect();
     }
-    grub_cfg().into_iter().filter(|(_, i)| i.starts_with("osprober-")).collect()
+    grub_cfg().into_iter().filter(|(_, i)| i.starts_with("osprober-") && !i.contains('>')).collect()
+}
+
+/// On a BIOS PC, GRUB knows another system only after a search on all disks.
+/// That takes some seconds, so it waits until somebody asks: is there a
+/// partition that could hold one?
+fn worth_a_search() -> bool {
+    !uefi() && grub_can_choose() && {
+        let disks = sys::output("lsblk", &["-Pno", "TYPE,FSTYPE,UUID,MOUNTPOINTS"]).unwrap_or_default();
+        strange_partition(&disks, &fs::read_to_string("/etc/fstab").unwrap_or_default())
+    }
+}
+
+/// A partition with a file system that this system does not use.
+fn strange_partition(lsblk: &str, fstab: &str) -> bool {
+    lsblk.lines().any(|l| {
+        let get = |k: &str| l.split_once(&format!("{k}=\"")).and_then(|(_, r)| r.split('"').next()).unwrap_or("");
+        let system = ["ntfs", "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat"].contains(&get("FSTYPE"));
+        get("TYPE") == "part" && system && get("MOUNTPOINTS").is_empty() && !fstab.contains(get("UUID"))
+    })
 }
 
 /// Can the firmware's settings be opened from here?
@@ -624,6 +658,18 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
             blockers(&l),
             ["/dev/disk/by-uuid/1 was not found (it is in /etc/fstab)", "/data could not be mounted (it is in /etc/fstab)"]
         );
+    }
+
+    #[test]
+    fn partitions_of_other_systems() {
+        let ours = "TYPE=\"disk\" FSTYPE=\"\" UUID=\"\" MOUNTPOINTS=\"\"\n\
+                    TYPE=\"part\" FSTYPE=\"ext4\" UUID=\"aa-1\" MOUNTPOINTS=\"/\"\n\
+                    TYPE=\"part\" FSTYPE=\"swap\" UUID=\"bb-2\" MOUNTPOINTS=\"\"\n\
+                    TYPE=\"part\" FSTYPE=\"ext4\" UUID=\"cc-3\" MOUNTPOINTS=\"\"\n";
+        let fstab = "UUID=aa-1 / ext4 defaults 0 1\nUUID=cc-3 /data ext4 noauto 0 0\n";
+        assert!(!strange_partition(ours, fstab));
+        let windows = "TYPE=\"part\" FSTYPE=\"ntfs\" UUID=\"0A1B\" MOUNTPOINTS=\"\"\n";
+        assert!(strange_partition(&format!("{ours}{windows}"), fstab));
     }
 
     #[test]
