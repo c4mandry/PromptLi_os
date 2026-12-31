@@ -25,4 +25,4 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 port = int(sys.argv[1]) if len(sys.argv) > 1 else 8090
 open(OUT, "wb").close()
-http.server.HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
