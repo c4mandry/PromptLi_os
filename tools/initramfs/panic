@@ -5,9 +5,9 @@ PREREQ=""
 prereqs() { echo "$PREREQ"; }
 case "$1" in prereqs) prereqs; exit 0 ;; esac
 
-# The live USB: nothing to repair. The text comes back, with a shell.
+# The live USB: nothing to repair. The messages come back, and a shell.
 if [ "${BOOT:-local}" != local ]; then
-    /usr/bin/zyvon-qr text
+    /usr/bin/zyvon-qr text all
     exit 0
 fi
 

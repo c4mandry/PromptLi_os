@@ -19,6 +19,7 @@ mod source;
 mod sys;
 mod term;
 mod ui;
+mod vga;
 
 use std::process::exit;
 
@@ -126,7 +127,7 @@ fn system(args: &[String]) -> Option<i32> {
     let words: Vec<String> = args.get(2..).unwrap_or_default().iter().filter(|w| !w.is_empty()).cloned().collect();
     Some(match (args.first()?.as_str(), args.get(1).map(String::as_str)) {
         ("early", _) => boot::early(),
-        ("text", _) => boot::text(),
+        ("text", what) => boot::text(what == Some("all")),
         ("stopped", _) => boot::stopped(),
         ("boot", _) => boot::run(),
         ("gate", _) => recovery::gate(),

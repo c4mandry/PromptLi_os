@@ -13,6 +13,7 @@ use crate::qr::{self, Code};
 use crate::record::{Record, State};
 use crate::source::{Export, FIELDS, Kmsg};
 use crate::health::{self, Login};
+use crate::vga::{self, TextMode};
 use crate::{sys, term};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -77,7 +78,7 @@ struct Screen {
     painted: Option<(String, u32, u32)>,
     text: String,
     status: String,
-    /// No framebuffer: the code is made of characters.
+    /// No framebuffer so far: the code is made of characters.
     cells: bool,
     /// When it was last painted.
     at: f64,
@@ -93,19 +94,18 @@ impl Screen {
     /// Paint what changed. `text` makes the content for a number of bytes.
     fn update(&mut self, text: &dyn Fn(usize) -> String, status: &str) {
         let Some(fb) = Fb::open(VT) else {
-            self.update_cells(text);
+            if sys::is_graphics(&self.tty) {
+                self.update_text_mode(text);
+            } else {
+                self.update_letters(text);
+            }
             return;
         };
         let identity = fb.identity();
         let lay = layout(fb.w(), fb.h());
         let first = !self.shown;
-        if first {
-            // The cursor goes with the text; the login gets it back.
-            let _ = (&self.tty).write_all(b"\x1b[?25l");
-            if !sys::set_graphics(&self.tty, true) {
-                return;
-            }
-            self.shown = true;
+        if first && !self.hide_console() {
+            return;
         }
         let new_screen = first || self.painted.as_ref() != Some(&identity);
         let now = sys::uptime();
@@ -164,17 +164,48 @@ impl Screen {
         sys::set_graphics(&self.tty, true);
     }
 
-    /// A PC without a framebuffer (old BIOS, text mode): the code out of
-    /// half blocks, as large as the 80 by 25 characters allow.
-    fn update_cells(&mut self, text: &dyn Fn(usize) -> String) {
+    /// Nothing that is written to the console shows any more. The cursor
+    /// goes too; the login gets it back.
+    fn hide_console(&mut self) -> bool {
+        let _ = (&self.tty).write_all(b"\x1b[?25l");
+        self.shown = sys::set_graphics(&self.tty, true);
+        self.shown
+    }
+
+    /// No framebuffer yet, the console hidden by `early`: the code as large
+    /// as the 80 by 25 cells of the PC's text mode allow. (For a moment, when
+    /// one graphics driver follows another, there is nothing to write to.)
+    fn update_text_mode(&mut self, text: &dyn Fn(usize) -> String) {
+        self.shown = true;
+        let (Some(mode), Some((cols, rows))) = (TextMode::open(), term::size(&self.tty)) else { return };
+        let version = qr::version_for((rows * 2).min(cols), 1);
+        let content = text(qr::capacity(version));
+        let now = sys::uptime();
+        if self.cells && (content == self.text || now - self.at < REPAINT) {
+            return;
+        }
+        self.at = now;
+        if mode.draw(&vga::cells(&Code::new(&content, version), cols, rows)).is_ok() {
+            self.cells = true;
+            self.text = content;
+        }
+    }
+
+    /// The same with the console's own letters, where it was not hidden from
+    /// the start (an encrypted system asks for its password in text).
+    fn update_letters(&mut self, text: &dyn Fn(usize) -> String) {
         let Some((cols, rows)) = term::size(&self.tty) else { return };
         let version = qr::version_for((rows * 2).min(cols), 1);
         let content = text(qr::capacity(version));
-        // Again every second: when the console gets another font, what is on
-        // the screen turns into other characters.
+        // Again every second: something may have written over it.
         let now = sys::uptime();
         if self.cells && content == self.text && now - self.at < 1.0 {
             return;
+        }
+        if !self.cells {
+            // The login's letters now. When a console gets others later,
+            // what is on the screen turns into other characters.
+            sys::run_quiet(sys::FONT, &["tty1"]);
         }
         self.at = now;
         let lines = term::half_blocks(&Code::new(&content, version));
@@ -203,7 +234,7 @@ impl Screen {
     /// The end: an empty black text console for the login.
     fn release(&mut self) {
         if self.shown {
-            release_tty(&self.tty);
+            release_tty(&self.tty, false);
             self.shown = false;
         }
     }
@@ -221,14 +252,19 @@ pub fn letters() {
     }
 }
 
-/// Leave the screen black and in text mode.
-fn release_tty(tty: &File) {
-    if sys::is_graphics(tty)
-        && let Some(fb) = Fb::open(VT)
-    {
-        let _ = fb.clear();
+/// Leave the screen black and in text mode, or with `keep` with everything
+/// on it that was written while it did not show.
+fn release_tty(tty: &File, keep: bool) {
+    if keep {
+        let _ = (&*tty).write_all(b"\x1b[0m\x1b[?25h");
+    } else {
+        if sys::is_graphics(tty)
+            && let Some(fb) = Fb::open(VT)
+        {
+            let _ = fb.clear();
+        }
+        sys::clear_text(tty);
     }
-    sys::clear_text(tty);
     sys::set_graphics(tty, false);
 }
 
@@ -237,10 +273,13 @@ fn release_tty(tty: &File) {
 /// Paint once and go. The console stays in graphics mode, so nothing the
 /// kernel or the initramfs prints can be seen until the service takes over.
 pub fn early() -> i32 {
-    if !wanted() || Fb::open(VT).is_none() {
+    if !wanted() {
         return 1;
     }
     let Some(mut screen) = Screen::open() else { return 1 };
+    if Fb::open(VT).is_none() && (TextMode::open().is_none() || !screen.hide_console()) {
+        return 1;
+    }
     let mut log = Log::default();
     if let Some(mut k) = Kmsg::open() {
         for m in k.read_new() {
@@ -254,7 +293,7 @@ pub fn early() -> i32 {
 
 /// Back to text: the initramfs calls this when the system it found has no
 /// boot screen, and before it asks for anything.
-pub fn text() -> i32 {
+pub fn text(keep: bool) -> i32 {
     if Path::new("/scripts/init-top").exists() {
         // `early` runs next to the initramfs; it may still be painting.
         for _ in 0..200 {
@@ -267,7 +306,7 @@ pub fn text() -> i32 {
     if let Ok(tty) = sys::open_tty(TTY)
         && sys::is_graphics(&tty)
     {
-        release_tty(&tty);
+        release_tty(&tty, keep);
     }
     0
 }
@@ -280,7 +319,7 @@ pub fn stopped() -> i32 {
         health::started();
         return 0;
     }
-    text()
+    text(false)
 }
 
 // ── The journal as it grows ───────────────────────────────────────
@@ -707,7 +746,7 @@ pub fn hand_over() -> bool {
     if let Ok(tty) = sys::open_tty(TTY) {
         sys::set_colours(&tty);
     }
-    text();
+    text(false);
     // Without an answer: look closely.
     fs::read_to_string(DONE).map_or(true, |t| t == ASK)
 }

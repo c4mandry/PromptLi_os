@@ -82,7 +82,7 @@ pub fn gate() -> i32 {
 
 pub fn run(mode: Mode, reasons: &[String]) -> i32 {
     if mode == Mode::Initramfs {
-        boot::text();
+        boot::text(false);
     } else {
         boot::hand_over();
         boot::letters();
@@ -336,12 +336,7 @@ impl Screen<'_> {
                 Action::Systems => {
                     if systems().is_empty() {
                         self.ui.put("\x1b[0m\x1b[H\x1b[2J\r\n  Looking for other systems on the disks ...\r\n");
-                        let _ = sys::command("update-grub")
-                            .env("GRUB_DISABLE_OS_PROBER", "false")
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
+                        search_systems();
                     }
                     if systems().is_empty() {
                         self.say("No other system was found on the disks of this PC.");
@@ -572,7 +567,7 @@ fn newer_kernel() -> Option<String> {
 fn kernels_of(entries: &[(String, String)], running: &str) -> Vec<(String, String)> {
     entries
         .iter()
-        .filter(|(t, i)| !i.contains("-recovery-") && t.contains(", with "))
+        .filter(|(t, i)| !i.contains("-recovery-") && !i.contains("osprober-") && t.contains(", with "))
         .map(|(t, i)| {
             let name = t.rsplit(", with ").next().unwrap_or(t).to_string();
             let here = name.strip_prefix("Linux ") == Some(running);
@@ -606,6 +601,17 @@ fn worth_a_search() -> bool {
         let disks = sys::output("lsblk", &["-Pno", "TYPE,FSTYPE,UUID,MOUNTPOINTS"]).unwrap_or_default();
         strange_partition(&disks, &fs::read_to_string("/etc/fstab").unwrap_or_default())
     }
+}
+
+/// GRUB's list with the other systems in it, this one time: zyvon has the
+/// search switched off, and grub-mkconfig listens to its settings only.
+fn search_systems() {
+    const DIR: &str = "/etc/default/grub.d";
+    let once = Path::new(DIR).join("zz-zyvon-search.cfg");
+    let _ = fs::create_dir_all(DIR);
+    let _ = fs::write(&once, "# zyvon-recovery: for one update-grub only\nGRUB_DISABLE_OS_PROBER=false\n");
+    sys::run_quiet("update-grub", &[]);
+    let _ = fs::remove_file(once);
 }
 
 /// A partition with a file system that this system does not use.
@@ -642,6 +648,10 @@ submenu 'Advanced options for zyvon OS' $menuentry_id_option 'gnulinux-advanced-
 }
 menuentry 'Windows 10 (on /dev/sda1)' --class windows $menuentry_id_option 'osprober-chain-1234' {
 }
+submenu 'Advanced options for Debian (on /dev/sdb2)' $menuentry_id_option 'osprober-gnulinux-advanced-VV' {
+\tmenuentry 'Debian, with Linux 6.12.1 (on /dev/sdb2)' $menuentry_id_option 'osprober-gnulinux-/vmlinuz-6.12.1--VV' {
+\t}
+}
 menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
 }
 ";
@@ -675,7 +685,7 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
     #[test]
     fn grubs_entries() {
         let e = grub_entries(CFG);
-        assert_eq!(e.len(), 6);
+        assert_eq!(e.len(), 7);
         assert_eq!(e[1].1, "gnulinux-advanced-UU>gnulinux-7.3.8-zyvon-advanced-UU");
         assert_eq!(e[4], ("Windows 10 (on /dev/sda1)".into(), "osprober-chain-1234".into()));
         let k = kernels_of(&e, "7.3.8-zyvon");
