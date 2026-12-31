@@ -259,10 +259,8 @@ pub fn console_number(tty: &File) -> Option<u32> {
     if !is_console(tty) {
         return None;
     }
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    // state ppid pgrp session tty_nr, after the name in parentheses
-    let nr: u32 = stat.rsplit_once(')')?.1.split_whitespace().nth(4)?.parse().ok()?;
-    let (major, minor) = (nr >> 8 & 0xfff, nr & 0xff);
+    let dev = sys::terminal_of(&std::fs::read_to_string("/proc/self/stat").ok()?)?;
+    let (major, minor) = (libc::major(dev), libc::minor(dev));
     (major == 4 && (1..64).contains(&minor)).then_some(minor)
 }
 

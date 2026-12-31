@@ -103,8 +103,15 @@ fi
 
 # ── What still does not run ────────────────────────────────────────
 title "Services that did not start"
-systemctl reset-failed 2>/dev/null
-u=$(systemctl list-units --failed --no-legend --plain 2>/dev/null | awk '{ print $1 }' | tr '\n' ' ')
-if [ -z "$u" ]; then say "a restart shows whether everything works again"; else say "$u"; fi
+u=$(systemctl list-units --failed --no-legend --plain 2>/dev/null | awk '{ print $1 }')
+if [ -z "$u" ]; then
+    say "none"
+else
+    n=$(printf '%s\n' "$u" | wc -l)
+    printf '%s\n' "$u" | head -n 6 | sed 's/^/    /'
+    [ "$n" -le 6 ] || say "and $((n - 6)) more"
+    say "A restart shows whether they work again."
+    systemctl reset-failed 2>/dev/null
+fi
 echo
 exit 0
