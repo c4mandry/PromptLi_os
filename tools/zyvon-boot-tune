@@ -1041,14 +1041,16 @@ cmd_apply() {
 }
 
 # Image build (build_zyvon.sh chroot hook): what is right for every machine
-# and for the live USB too. Never the initramfs, fstab or firmware entries:
-# those belong to the installed system.
+# and for the live USB too. Never the small initramfs, fstab or firmware
+# entries: those belong to the installed system. (The live USB's own
+# initramfs, made after this, shows the boot screen as well.)
 cmd_image() {
     in_chroot || die "image: only inside the image build chroot"
     IMAGE=1; RELOAD=0
     mkdir -p "$STATE"
     tune_services
     tune_grub
+    screen_files || true
 }
 
 cmd_status() {

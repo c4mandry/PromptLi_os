@@ -7,12 +7,11 @@ PREREQ=""
 prereqs() { echo "$PREREQ"; }
 case "$1" in prereqs) prereqs; exit 0 ;; esac
 
-# The live USB has its own way of starting.
-[ "${BOOT:-local}" = local ] || exit 0
-
 # On a hard disk: what the last start read is asked for all at once, in the
-# order of the disk, as soon as the system's disk is there.
-[ "${init:-/sbin/init}" = /sbin/init ] && /usr/bin/zyvon-qr ahead "$rootmnt" </dev/null >/dev/null 2>&1 &
+# order of the disk, as soon as the system's disk is there. (Not on the live
+# USB, where every start is the first.)
+[ "${BOOT:-local}" = local ] && [ "${init:-/sbin/init}" = /sbin/init ] && \
+    /usr/bin/zyvon-qr ahead "$rootmnt" </dev/null >/dev/null 2>&1 &
 
 # An encrypted system asks for its password in here, in text.
 [ -s /cryptroot/crypttab ] && exit 0

@@ -5,6 +5,12 @@ PREREQ=""
 prereqs() { echo "$PREREQ"; }
 case "$1" in prereqs) prereqs; exit 0 ;; esac
 
+# The live USB: nothing to repair. The text comes back, with a shell.
+if [ "${BOOT:-local}" != local ]; then
+    /usr/bin/zyvon-qr text
+    exit 0
+fi
+
 why="The system on the disk could not be started"
 case "$ROOT" in
     UUID=*) dev="/dev/disk/by-uuid/${ROOT#UUID=}" ;;

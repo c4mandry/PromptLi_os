@@ -751,7 +751,8 @@ ln -sf /etc/systemd/system/zyvon-bootscreen.service \
     "$INCLUDES/etc/systemd/system/sysinit.target.wants/zyvon-bootscreen.service"
 ln -sf /etc/systemd/system/zyvon-bootscreen-end.service \
     "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-bootscreen-end.service"
-for u in emergency.service:emergency rescue.service:rescue plymouth-start.service:plymouth getty@tty1.service:getty-tty1; do
+for u in emergency.service:emergency rescue.service:rescue plymouth-start.service:plymouth getty@tty1.service:getty-tty1 \
+    duxdm.service:duxdm; do
     install -D -m 644 "$SCRIPT_DIR_REPO/tools/systemd/${u#*:}-zyvon.conf" \
         "$INCLUDES/etc/systemd/system/${u%%:*}.d/zyvon-screen.conf"
 done
@@ -1721,9 +1722,10 @@ mkdir -p "$INCLUDES/usr/share/zyvon/extras"
 install -m 755 "$SCRIPT_DIR_REPO"/tools/extras/*.sh "$INCLUDES/usr/share/zyvon/extras/"
 cat > "$INCLUDES/usr/share/zyvon/extras/duxdm.sh" << 'X'
 #!/bin/sh
-# duxdm — the zyvon TUI display manager (Rust): console login + a menu to
-# pick your desktop. Installed from its signed apt repository, so later
-# versions arrive with `pkx update` like every other package.
+# duxdm — the zyvon TUI display manager (Rust): a login in a box in the
+# middle of the screen, then your desktop. Installed from its signed apt
+# repository, so later versions arrive with `pkx update` like every other
+# package.
 set -e
 REPO_URL="https://zyvon.download/duxdm-repo"
 KEYRING=/etc/apt/keyrings/duxdm.gpg
@@ -1744,6 +1746,9 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y duxdm
 echo
 echo "duxdm is installed. It takes over tty1 from the next boot"
 echo "(start it now: sudo systemctl start duxdm)."
+echo "With one desktop installed it starts after your password. With more you"
+echo "choose from a list, or write your default into ~/.config/duxdm/config"
+echo "(Ctrl+Y at the login brings the list then)."
 echo "Back to the plain login: sudo systemctl disable duxdm"
 X
 chmod 755 "$INCLUDES/usr/share/zyvon/extras/duxdm.sh"
@@ -3708,7 +3713,8 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/multi-user.target.wants/zyvon-bootscreen-end.service \
   etc/systemd/system/emergency.service.d/zyvon-screen.conf etc/systemd/system/rescue.service.d/zyvon-screen.conf \
   etc/systemd/system/plymouth-start.service.d/zyvon-screen.conf \
-  etc/systemd/system/getty@tty1.service.d/zyvon-screen.conf etc/tmpfiles.d/10-zyvon-resolv.conf \
+  etc/systemd/system/getty@tty1.service.d/zyvon-screen.conf etc/systemd/system/duxdm.service.d/zyvon-screen.conf \
+  etc/tmpfiles.d/10-zyvon-resolv.conf \
   usr/local/bin/zyvon-driver usr/local/bin/prime-run usr/local/bin/zyvon-wifi etc/systemd/system/zyvon-driver.service \
   etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf etc/dkms/framework.conf.d/zyvon.conf \
   etc/X11/Xsession.d/38zyvon-refresh \

@@ -19,6 +19,8 @@ fi
 # the disk with the system on it; the real system finds the rest while it
 # starts everything else, on all processor cores. Only where the system is on
 # a plain partition: LVM, RAID and encryption need their other devices too.
+# Not on the live USB, which has no system in its fstab.
+awk '$1 !~ /^#/ && $2 == "/" { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null || exit 0
 src=$(findmnt -no SOURCE / 2>/dev/null | head -1)
 kinds=$(lsblk -nsro TYPE "$src" 2>/dev/null | sort -u | tr '\n' ' ')
 case "$kinds" in "disk part "|"part "|"disk ") ;; *) exit 0 ;; esac

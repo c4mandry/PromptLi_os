@@ -704,6 +704,9 @@ pub fn hand_over() -> bool {
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
+    if let Ok(tty) = sys::open_tty(TTY) {
+        sys::set_colours(&tty);
+    }
     text();
     // Without an answer: look closely.
     fs::read_to_string(DONE).map_or(true, |t| t == ASK)
