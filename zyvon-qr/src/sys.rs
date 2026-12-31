@@ -99,6 +99,8 @@ pub const FONT: &str = "/usr/local/bin/zyvon-console-font";
 
 const KDSETMODE: libc::c_ulong = 0x4B3A;
 const KDGETMODE: libc::c_ulong = 0x4B3B;
+const GIO_CMAP: libc::c_ulong = 0x4B70;
+const PIO_CMAP: libc::c_ulong = 0x4B71;
 const VT_GETSTATE: libc::c_ulong = 0x5603;
 const VT_ACTIVATE: libc::c_ulong = 0x5606;
 const VT_WAITACTIVE: libc::c_ulong = 0x5607;
@@ -115,6 +117,22 @@ pub fn is_graphics(tty: &File) -> bool {
 
 pub fn set_graphics(tty: &File, on: bool) -> bool {
     unsafe { libc::ioctl(tty.as_raw_fd(), KDSETMODE as _, on as libc::c_int) == 0 }
+}
+
+/// zyvon's red in place of magenta, as the colour every text console starts
+/// with: also those that open later, and those whose colours a program (a
+/// login screen, systemd) puts back to normal.
+pub fn set_colours(tty: &File) {
+    let mut map = [0u8; 16 * 3];
+    unsafe {
+        if libc::ioctl(tty.as_raw_fd(), GIO_CMAP as _, map.as_mut_ptr()) != 0 {
+            return;
+        }
+        for magenta in [5, 13] {
+            map[magenta * 3..][..3].copy_from_slice(&[0xd7, 0x0a, 0x53]);
+        }
+        libc::ioctl(tty.as_raw_fd(), PIO_CMAP as _, map.as_ptr());
+    }
 }
 
 /// The number of the VT on the screen.
