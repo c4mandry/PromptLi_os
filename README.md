@@ -108,7 +108,8 @@ with the errors and warnings of this boot as plain text.
 
 ```sh
 git checkout 2.x                      # pick the edition
-sudo ./build_zyvon.sh              # or: sudo env VERSION=2.3.0 ./build_zyvon.sh
+tools/build-programs.sh               # pkx, zyvon-install, zyvon-qr (Rust)
+sudo ./build_zyvon.sh                 # or: sudo env VERSION=2.3.0 ./build_zyvon.sh
 ```
 
 Output goes to `ZYVON_OUTPUT_DIR` (default `~/zyvon-os-output`). The
