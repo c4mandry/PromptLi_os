@@ -18,9 +18,15 @@ pub fn unfinished_starts() -> u32 {
     sys::conf_value(&text, "zyvon_fails").and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-/// This start works: GRUB begins to count from the start again.
+/// This start works: GRUB begins to count from the start again. On edition 4
+/// the next start may be a new kernel's one trial without GRUB; GRUB does not
+/// see that one, so it is counted in advance (as zyvon-boot does).
 pub fn started() {
-    if unfinished_starts() > 0 {
+    let trial = fs::read_to_string("/var/lib/zyvon/boot/state").is_ok_and(|s| s.trim() == "trial");
+    let n = unfinished_starts();
+    if trial && n != 1 {
+        sys::run_quiet("grub-editenv", &[GRUBENV, "set", "zyvon_fails=1"]);
+    } else if !trial && n > 0 {
         sys::run_quiet("grub-editenv", &[GRUBENV, "unset", "zyvon_fails"]);
     }
 }

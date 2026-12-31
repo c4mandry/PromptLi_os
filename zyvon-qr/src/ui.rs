@@ -158,6 +158,12 @@ impl Ui {
         self.put("\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[?25h");
     }
 
+    /// Grey, for what matters less. In a PC's old text mode, with the
+    /// letters that zyvon uses, dark grey is black: not there.
+    fn dim(&self) -> &'static str {
+        if self.vt.is_some_and(|v| Fb::open(v).is_none()) { "\x1b[0;37m" } else { "\x1b[0;37;2m" }
+    }
+
     pub fn flush_input(&self) {
         use std::os::fd::AsRawFd;
         unsafe { libc::tcflush(self.tty.as_raw_fd(), libc::TCIFLUSH) };
@@ -272,6 +278,7 @@ impl Ui {
         if all {
             out += "\x1b[0m\x1b[2J";
         }
+        let dim = self.dim();
         let title: String = l.title.chars().take(inner - 2).collect();
         let dash = "\u{2500}".repeat(w - 5 - title.chars().count());
         out += &format!("\x1b[{};{x}H\x1b[0;35m\u{250c}\u{2500} \x1b[1;37m{title}\x1b[0;35m {dash}\u{2510}", y + 1);
@@ -281,7 +288,7 @@ impl Ui {
             let body = match item {
                 Some(n) if n == at => format!("\x1b[1;37;45m> {t}{pad}"),
                 Some(_) => format!("\x1b[0;37m  {t}{pad}"),
-                None if i == lines.len() - 1 => format!("\x1b[0;37;2m{t}{pad}"),
+                None if i == lines.len() - 1 => format!("{dim}{t}{pad}"),
                 None => format!("\x1b[0;37m{t}{pad}"),
             };
             out += &format!("\x1b[{};{x}H\x1b[0;35m\u{2502}\x1b[0m {body}\x1b[0m \x1b[0;35m\u{2502}", y + 2 + i as i32);
@@ -358,7 +365,8 @@ impl Ui {
             out += &format!(" {l}\r\n");
         }
         let end = (top + page).min(lines.len());
-        out += &format!("\x1b[{};2H\x1b[2m{end} of {} lines    up/down, page up/down    Esc: back\x1b[0m", self.rows, lines.len());
+        let (row, dim) = (self.rows, self.dim());
+        out += &format!("\x1b[{row};2H{dim}{end} of {} lines    up/down, page up/down    Esc: back\x1b[0m", lines.len());
         self.put(&out);
     }
 

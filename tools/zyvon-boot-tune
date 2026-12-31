@@ -349,15 +349,17 @@ if [ -z "${ZYVON_GRUB_CHECK:-}" ]; then     # (tests print it without probing)
     uuid=$(grub-probe --target=fs_uuid / 2>/dev/null || true)
     all=$(ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||' | sort -V)
     newest=$(printf '%s\n' "$all" | tail -n 1)
-    v=$(printf '%s\n' "$all" | tail -n 2 | head -n 1)
-    if [ -n "$uuid" ] && [ -n "$v" ] && [ "$v" != "$newest" ]; then
+    # The newest of the others, but not one that is known not to come up
+    skip=$(cat /var/lib/zyvon/boot-tune/skip-kernel 2>/dev/null || true)
+    v=$(printf '%s\n' "$all" | grep -vxF -e "$newest" -e "${skip:-none}" | tail -n 1 || true)
+    if [ -n "$uuid" ] && [ -n "$v" ]; then
         older="gnulinux-$v-advanced-$uuid"
         case "${GRUB_DISABLE_SUBMENU:-}" in y|true) ;; *) older="gnulinux-advanced-$uuid>$older" ;; esac
     fi
 fi
 # "Stay with this Linux kernel" on the recovery screen: until a newer one
 # than the one that did not come up is installed.
-if [ -n "$older" ] && [ "$(cat /var/lib/zyvon/boot-tune/skip-kernel 2>/dev/null)" = "$newest" ]; then
+if [ -n "$older" ] && [ "$skip" = "$newest" ]; then
     printf 'if [ -z "${boot_once}" ]; then\n  set default='"'%s'"'\nfi\n' "$older"
 fi
 [ "$writes" = 1 ] || exit 0
