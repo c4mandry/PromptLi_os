@@ -115,7 +115,9 @@ time.sleep(45)
 shot("01-live")
 login(wait=8)
 type_text("sh -c 'test -d /sys/firmware/efi && echo UEFI-LIVE'", sleep=2)
-type_text("sudo zyvon-install --disk vda --hostname t4 --user zyvon --password zyvon --no-swap", sleep=3)
+# (The report server also stands in for the site: a test PC registers nowhere.)
+type_text("sudo zyvon-install --disk vda --hostname t4 --user zyvon --password zyvon --no-swap "
+          "--drivers none --site http://10.0.2.2:8090", sleep=3)
 type_text("zyvon", sleep=2)  # sudo password, if asked
 print("[*] installing…", flush=True)
 time.sleep(300)
