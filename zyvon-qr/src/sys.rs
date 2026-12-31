@@ -162,6 +162,22 @@ pub fn show_vt(n: u16) {
     }
 }
 
+/// Does a program run on text console `n`, as its own terminal? (A login of
+/// any kind, or somebody's shell.)
+pub fn on_console(n: u32) -> bool {
+    let dev = |stat: &str| terminal_of(stat).is_some_and(|d| (libc::major(d), libc::minor(d)) == (4, n));
+    fs::read_dir("/proc").is_ok_and(|d| {
+        d.flatten()
+            .filter(|e| e.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit))
+            .any(|e| fs::read_to_string(e.path().join("stat")).is_ok_and(|s| dev(&s)))
+    })
+}
+
+/// The terminal in /proc/PID/stat: "12 (a name) S ppid pgrp session tty …".
+pub fn terminal_of(stat: &str) -> Option<libc::dev_t> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(4)?.parse().ok()
+}
+
 /// The drivers that show the text consoles: "(M) frame buffer device",
 /// "(S) VGA+", "(S) dummy device".
 pub fn console_drivers() -> Vec<String> {
@@ -284,6 +300,15 @@ mod tests {
         assert_eq!(conf_value(t, "VERSION_ID").as_deref(), Some("1.46.0"));
         assert_eq!(conf_value(t, "A").as_deref(), Some("2")); // the last one counts
         assert_eq!(conf_value(t, "B"), None);
+    }
+
+    #[test]
+    fn the_terminal_of_a_program() {
+        assert_eq!(terminal_of("812 (agetty) S 1 812 812 1025 812 4194560 1"), Some(libc::makedev(4, 1)));
+        assert_eq!(terminal_of("9 (a) b) c) S 1 9 9 34816 9 0"), Some(libc::makedev(136, 0)));
+        assert_eq!(terminal_of("1 (systemd) S 0 1 1 0 -1 4194560"), Some(0));
+        assert_eq!(terminal_of(""), None);
+        assert!(!on_console(63));
     }
 
     #[test]
