@@ -33,7 +33,6 @@ LOADER='\EFI\zyvon\vmlinuz.efi'
 INITRD_EFI='\EFI\zyvon\initrd.img'
 LABEL='zyvon OS'
 MARK='zyvon.direct=1'
-GRUB_LABELS='zyvon zyvun promptli debian'
 GRUBENV=/boot/grub/grubenv
 
 log() { printf 'zyvon-boot: %s\n' "$*"; }
@@ -110,53 +109,65 @@ copy_kernel() {   # <kernel version>
     log "kernel $1 copied to the EFI partition"
 }
 
-# efibootmgr: "Boot0003* zyvon OS<TAB>HD(...)" (older: two spaces + path)
-entry_num() {
-    efibootmgr 2>/dev/null | awk -v want="$1" '
-        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
-            n = substr($0, 5, 4)
-            rest = substr($0, 9); sub(/^\*?[ ]/, "", rest)
-            sub(/\t.*/, "", rest)
-            sub(/[ ]+(HD|PciRoot|VenHw|VenMedia|File|Pci|BBS)\(.*/, "", rest)
-            if (rest == want) { print n; exit }
-        }'
+# This system's EFI partition, the way the firmware's entries name it.
+own_esp() {
+    ls "$ESP/" >/dev/null 2>&1     # an automounted EFI partition mounts now
+    findmnt -rno PARTUUID -t vfat --target "$ESP" 2>/dev/null | tail -1 | tr 'A-F' 'a-f'
 }
 
-# Entries by the file they start (efibootmgr -v): "NUM<TAB>file", lowercase.
+# The firmware's entries that start a file from this system's EFI partition
+# (efibootmgr -v): "NUM<TAB>file", lowercase. By file and partition, not by
+# name: every other disk can have a zyvon OS of its own, and zyvon-boot-tune
+# names the GRUB entry here "zyvon OS (GRUB)".
 entry_files() {
-    efibootmgr -v 2>/dev/null | awk '
+    efibootmgr -v 2>/dev/null | P="$(own_esp)" awk '
         /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ && match($0, /(^|\/)File\([^)]*\)/) {
             f = substr($0, RSTART, RLENGTH); sub(/^\/?File\(/, "", f); sub(/\)$/, "", f)
+            u = ""
+            if (match($0, /HD\([0-9]+,GPT,[^,)]*/)) {
+                u = substr($0, RSTART, RLENGTH); sub(/.*,/, "", u); u = tolower(u)
+            }
+            if (u != "" && ENVIRON["P"] != "" && u != ENVIRON["P"]) next
             printf "%s\t%s\n", substr($0, 5, 4), tolower(f)
         }'
 }
 
-# The direct-boot entry: the one that starts \EFI\zyvon\vmlinuz.efi (by
-# file, not by name: zyvon-boot-tune names the GRUB entry "zyvon OS (GRUB)").
+# The direct-boot entry: the one that starts \EFI\zyvon\vmlinuz.efi.
 direct_num() {
     _n=$(entry_files | awk -F'\t' '$2 == "\\efi\\zyvon\\vmlinuz.efi" { print $1; exit }')
     [ -n "$_n" ] && echo "$_n"
 }
 
+# The GRUB entry: \EFI\zyvon, or the directory of an older install.
 grub_num() {
-    _n=$(entry_files | awk -F'\t' '$2 == "\\efi\\zyvon\\shimx64.efi" || $2 == "\\efi\\zyvon\\grubx64.efi" { print $1; exit }')
-    [ -n "$_n" ] && { echo "$_n"; return 0; }
-    for _l in $GRUB_LABELS; do
-        _n=$(entry_num "$_l")
-        [ -n "$_n" ] && { echo "$_n"; return 0; }
-    done
-    return 1
+    _n=$(entry_files | awk -F'\t' '
+        $2 !~ /\\(shim|grub)x64\.efi$/ { next }
+        $2 ~ /^\\efi\\zyvon\\/ { print $1; found = 1; exit }
+        old == "" { old = $1 }
+        END { if (!found && old != "") print old }')
+    [ -n "$_n" ] && echo "$_n"
 }
 
 boot_order() { efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p'; }
 
+# $1 before the other one of our two entries (direct, GRUB). Where they stand
+# in the firmware's order is the user's business: a system on another disk
+# that comes first stays first. Without a place yet: at the front.
 # Runs on every boot (sync --boot): write BootOrder only when it changes,
 # not one firmware variable write per boot for an order that is already right.
 set_first() {
-    _sf_old=$(boot_order)
-    _rest=$(printf '%s\n' "$_sf_old" | tr ',' '\n' | grep -vix "$1" | paste -sd, -)
-    _sf_new="$1${_rest:+,$_rest}"
-    [ "$(printf '%s' "$_sf_new" | tr 'a-f' 'A-F')" = "$(printf '%s' "$_sf_old" | tr 'a-f' 'A-F')" ] && return 0
+    _sf_old=$(boot_order | tr 'a-f' 'A-F')
+    _sf_new=$(printf '%s\n' "$_sf_old" | tr ',' '\n' | K="$1" O=" $(direct_num) $(grub_num) $1 " awk '
+        BEGIN { k = toupper(ENVIRON["K"]); ours = toupper(ENVIRON["O"]) }
+        $0 != "" { o[++n] = $0; if (index(ours, " " $0 " ")) hit = 1 }
+        END {
+            if (!hit) { print k; done = 1 }
+            for (i = 1; i <= n; i++) {
+                if (!done && index(ours, " " o[i] " ")) { print k; done = 1 }
+                if (o[i] != k) print o[i]
+            }
+        }' | paste -sd, -)
+    [ "$_sf_new" = "$_sf_old" ] && return 0
     efibootmgr -q -o "$_sf_new" >/dev/null 2>&1
 }
 

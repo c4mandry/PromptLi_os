@@ -44,20 +44,25 @@ const OPEN: &str = "/run/zyvon/recovery.pid";
 /// So many failed services are no accident any more.
 const MANY: usize = 12;
 
-/// `systemctl show -p Id,LoadState,ActiveState` for several units.
+/// `systemctl show` for several units, with what `parse_states` needs.
 fn states(units: &[&str]) -> Vec<(String, String)> {
-    let mut args = vec!["show", "-p", "Id,LoadState,ActiveState", "--no-pager"];
+    let mut args = vec!["show", "-p", "Id,LoadState,ActiveState,UnitFileState", "--no-pager"];
     args.extend(units);
     parse_states(&sys::output_any("systemctl", &args))
 }
 
-/// (unit, "active" / "failed" / …), "missing" for a unit that is not there.
+/// (unit, "active" / "failed" / …), "missing" for a unit that is not there,
+/// "off" for one that does not run because somebody has switched it off.
 fn parse_states(text: &str) -> Vec<(String, String)> {
     text.split("\n\n")
         .filter_map(|block| {
             let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("");
             let id = get("Id=");
-            let state = if get("LoadState=") == "not-found" { "missing" } else { get("ActiveState=") };
+            let state = match (get("LoadState="), get("ActiveState="), get("UnitFileState=")) {
+                ("not-found", _, _) => "missing",
+                ("masked", _, _) | (_, "inactive", "disabled") => "off",
+                (_, state, _) => state,
+            };
             (!id.is_empty()).then(|| (id.to_string(), state.to_string()))
         })
         .collect()
@@ -147,7 +152,7 @@ pub fn login() -> Login {
     let used = fs::read_dir("/run/systemd/sessions")
         .map(|d| d.flatten().any(|e| !e.file_name().to_string_lossy().ends_with(".ref")))
         .unwrap_or(false);
-    if used {
+    if used || sys::on_console(1) {
         return Login::Works;
     }
     let others = sys::output_any(
@@ -169,10 +174,13 @@ fn login_of(units: &[(String, String)], other_consoles: &str) -> Login {
     if logins.iter().any(|(_, s)| alive(s)) || !other_consoles.trim().is_empty() {
         return Login::Works;
     }
-    match logins.iter().find(|(_, s)| s == "failed") {
-        Some((u, _)) => Login::Broken(format!("There is no login: {u} does not start")),
-        None => Login::Waiting,
+    if let Some((u, _)) = logins.iter().find(|(_, s)| s == "failed") {
+        return Login::Broken(format!("There is no login: {u} does not start"));
     }
+    // Whoever switches off the only login on the screen wants none there (a
+    // server that is reached over the network).
+    let is = |unit: &str, state: &str| logins.iter().any(|(u, s)| u == unit && s == state);
+    if is("getty@tty1.service", "off") && is("display-manager.service", "missing") { Login::Works } else { Login::Waiting }
 }
 
 pub fn note(problems: &[String]) {
@@ -267,11 +275,27 @@ mod tests {
         // A desktop's login instead of the text one
         let dm = u(&[(GATE, "active"), ("getty@tty1.service", "failed"), ("display-manager.service", "active")]);
         assert_eq!(login_of(&dm, ""), Login::Works);
+        // Nobody wants a login on the screen; but one that is set up has to come.
+        let off = |dm: &str| u(&[(GATE, "active"), ("getty@tty1.service", "off"), ("display-manager.service", dm)]);
+        assert_eq!(login_of(&off("missing"), ""), Login::Works);
+        assert_eq!(login_of(&off("inactive"), ""), Login::Waiting);
+        assert!(matches!(login_of(&off("failed"), ""), Login::Broken(_)));
     }
 
     #[test]
     fn unit_states() {
-        let t = "Id=dbus.service\nLoadState=loaded\nActiveState=active\n\nId=x.service\nLoadState=not-found\nActiveState=inactive\n";
-        assert_eq!(parse_states(t), [("dbus.service".into(), "active".into()), ("x.service".into(), "missing".into())]);
+        let block = |id: &str, load: &str, active: &str, file: &str| {
+            format!("Id={id}\nLoadState={load}\nActiveState={active}\nUnitFileState={file}\n")
+        };
+        let t = [
+            block("dbus.service", "loaded", "active", "static"),
+            block("x.service", "not-found", "inactive", ""),
+            block("getty@tty1.service", "loaded", "inactive", "enabled"),
+            block("a.service", "masked", "inactive", "masked"),
+            block("b.service", "loaded", "inactive", "disabled"),
+            block("c.service", "loaded", "active", "disabled"),
+        ];
+        let states: Vec<String> = parse_states(&t.join("\n")).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(states, ["active", "missing", "inactive", "off", "off", "active"]);
     }
 }
