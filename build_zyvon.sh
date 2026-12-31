@@ -116,7 +116,7 @@ if [ "$(dirname "$_out")" = / ]; then
 fi
 _sudo_home=$(getent passwd "${SUDO_USER:-}" 2>/dev/null | cut -d: -f6 || true)
 for _keep in "$HOME" "$_sudo_home" "$SCRIPT_DIR_REPO/output" "$BUILD_DIR" "${ZYVON_KERNEL_DEB:-}" \
-             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_BOOTKEY_BIN:-}"; do
+             "${ZYVON_INSTALLER_BIN:-}" "${ZYVON_PKX_BIN:-}" "${ZYVON_QR_BIN:-}"; do
     [ -n "$_keep" ] || continue
     case "$(realpath -m -- "$_keep")/" in
         "$_out"/*)
@@ -212,10 +212,14 @@ X
 echo "[*] Customizing bootloader (no menu, zyvon branding)..."
 mkdir -p config/bootloaders/isolinux config/bootloaders/syslinux_common config/bootloaders/grub-pc
 
+# Both loaders clear the screen: it stays black until the boot screen comes
+# (in a file for isolinux, a form feed does that).
+printf '\f' > config/bootloaders/isolinux/black.msg
 cat > config/bootloaders/isolinux/isolinux.cfg << 'X'
 default live
 prompt 0
 timeout 0
+display black.msg
 
 include live.cfg
 X
@@ -240,6 +244,7 @@ set default=0
 set timeout=0
 
 menuentry "zyvon OS ${VERSION}" {
+	clear
 	linux	@KERNEL_LIVE@ @APPEND_LIVE@
 	initrd	@INITRD_LIVE@
 }
@@ -713,6 +718,50 @@ for u in zyvon-boot-tune.service zyvon-boot-tune.timer; do
 done
 ln -sf /etc/systemd/system/zyvon-boot-tune.timer \
     "$INCLUDES/etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer"
+# systemd starts everything at the same time, on all processor cores, with one
+# exception: after five changes of the mount table it starts no other mount
+# until the second is over. /tmp and binfmt_misc, and with them the whole rest
+# of the boot, stood still that long, once or twice at every start. Ten
+# changes in a fifth of a second still keep a flood of mounts in check.
+mkdir -p "$INCLUDES/etc/systemd/system.conf.d"
+cat > "$INCLUDES/etc/systemd/system.conf.d/zyvon-boot.conf" << 'X'
+# zyvon OS: mounts do not hold up the boot
+[Manager]
+ManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_INTERVAL_SEC=200ms SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=10
+X
+
+# ── The boot screen (every edition) ──
+# zyvon-qr: black, the logo and a QR code with the errors and warnings of
+# the boot instead of the log; afterwards the command shows them again. It is
+# also the recovery screen, which comes when a boot went wrong or when the
+# user asks for it (zyvon-recovery, with the account's password): the only
+# place left to choose how the PC starts.
+QR_SRC="${ZYVON_QR_BIN:-$SCRIPT_DIR_REPO/zyvon-qr/target/x86_64-unknown-linux-gnu/release/zyvon-qr}"
+if [ ! -x "$QR_SRC" ]; then
+    echo "ERROR: $QR_SRC missing — run: (cd zyvon-qr && cargo build --release)" >&2
+    exit 1
+fi
+install -D -m 755 "$QR_SRC" "$INCLUDES/usr/local/bin/zyvon-qr"
+install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-recovery" "$INCLUDES/usr/local/bin/zyvon-recovery"
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-repair" "$INCLUDES/usr/local/lib/zyvon/repair"
+# zyvon-boot-tune puts these into the initramfs of an installed system.
+for f in hook init-top init-bottom panic; do
+    install -D -m 755 "$SCRIPT_DIR_REPO/tools/initramfs/$f" "$INCLUDES/usr/local/lib/zyvon/initramfs/$f"
+done
+for u in zyvon-bootscreen zyvon-bootscreen-end zyvon-recovery; do
+    install -D -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u.service" "$INCLUDES/etc/systemd/system/$u.service"
+done
+mkdir -p "$INCLUDES/etc/systemd/system/sysinit.target.wants" "$INCLUDES/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/zyvon-bootscreen.service \
+    "$INCLUDES/etc/systemd/system/sysinit.target.wants/zyvon-bootscreen.service"
+ln -sf /etc/systemd/system/zyvon-bootscreen-end.service \
+    "$INCLUDES/etc/systemd/system/multi-user.target.wants/zyvon-bootscreen-end.service"
+for u in emergency.service:emergency rescue.service:rescue plymouth-start.service:plymouth getty@tty1.service:getty-tty1 \
+    duxdm.service:duxdm; do
+    install -D -m 644 "$SCRIPT_DIR_REPO/tools/systemd/${u#*:}-zyvon.conf" \
+        "$INCLUDES/etc/systemd/system/${u%%:*}.d/zyvon-screen.conf"
+done
+echo "[✓] Boot screen + recovery screen ($("$QR_SRC" -V))"
 
 # ── Drivers (every edition) ──
 # zyvon-driver looks at the hardware and installs what is missing; the
@@ -744,26 +793,15 @@ ln -sf /etc/systemd/system/zyvon-driver-pending.timer \
 
 # ── Edition 4 (Fast): boot straight into zyvon, no bootloader in the way ──
 # UEFI firmware starts the kernel directly (EFI stub, trial-booted once
-# before it becomes the default), GRUB stays as a hidden fallback, and
-# zyvon-bootkey gives a 1.5 s window: hold any key for the recovery menu.
-# See tools/zyvon-boot.
+# before it becomes the default); GRUB, without a menu, stays as the way
+# back. See tools/zyvon-boot.
 if [ "$EDITION" = 4 ]; then
-    BOOTKEY_SRC="${ZYVON_BOOTKEY_BIN:-$SCRIPT_DIR_REPO/zyvon-bootkey/target/release/zyvon-bootkey}"
-    if [ ! -x "$BOOTKEY_SRC" ]; then
-        echo "ERROR: $BOOTKEY_SRC missing — run: cargo build --release --manifest-path zyvon-bootkey/Cargo.toml" >&2
-        exit 1
-    fi
-    install -m 755 "$BOOTKEY_SRC" "$INCLUDES/usr/local/bin/zyvon-bootkey"
     install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot" "$INCLUDES/usr/local/bin/zyvon-boot"
-    install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-recovery" "$INCLUDES/usr/local/bin/zyvon-recovery"
-    mkdir -p "$INCLUDES/etc/systemd/system" "$INCLUDES/etc/kernel/postinst.d" \
-             "$INCLUDES/etc/initramfs/post-update.d"
-    for u in zyvon-bootkey zyvon-recovery zyvon-boot-sync; do
-        install -m 644 "$SCRIPT_DIR_REPO/tools/systemd/$u.service" "$INCLUDES/etc/systemd/system/$u.service"
-    done
+    mkdir -p "$INCLUDES/etc/kernel/postinst.d" "$INCLUDES/etc/initramfs/post-update.d"
+    install -m 644 "$SCRIPT_DIR_REPO/tools/systemd/zyvon-boot-sync.service" "$INCLUDES/etc/systemd/system/zyvon-boot-sync.service"
     install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-kernel-hook" "$INCLUDES/etc/kernel/postinst.d/zz-zyvon-boot"
     install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-boot-kernel-hook" "$INCLUDES/etc/initramfs/post-update.d/zz-zyvon-boot"
-    echo "[✓] Edition 4 direct boot + 1.5 s recovery window ($("$BOOTKEY_SRC" -V))"
+    echo "[✓] Edition 4 direct boot ($(sh "$SCRIPT_DIR_REPO/tools/zyvon-boot" -V))"
 fi
 
 # ── Vendored packages (makedeb .deb for AUR support) ────
@@ -991,19 +1029,20 @@ chmod +x "$INCLUDES/usr/local/bin/zyvon-v"
 # patched 10_linux (see the customize hook) drops the " GNU/Linux"
 # suffix from menu entries: the installed menu reads
 # "zyvon OS, with Linux <version>".
-# No menu and no wait: hold Shift or press Esc while GRUB starts for the
-# menu; after a boot that did not come up it shows by itself for 10 s
+# No menu, no wait and no key that opens one: the PC starts zyvon, and
+# zyvon-recovery is the way to start something else. When Linux did not come
+# up twice in a row, the kernel before it starts with the recovery screen
 # (/etc/grub.d/02_zyvon_bootcheck, zyvon-boot-tune). Text console: no
 # graphics mode switch before Linux starts (the installer adds the serial
 # terminal where the machine has a serial port).
 mkdir -p "$INCLUDES/etc/default"
 cat > "$INCLUDES/etc/default/grub" << 'X'
-# zyvon OS GRUB defaults. `sudo zyvon-boot-tune menu-next` shows the menu
-# on the next boot.
+# zyvon OS GRUB defaults. `zyvon-recovery` opens the recovery screen (other
+# kernels, other systems, repair); `sudo zyvon-boot-tune menu-next` shows
+# GRUB's own menu on the next boot.
 GRUB_DEFAULT=0
 GRUB_TIMEOUT=0
-GRUB_TIMEOUT_STYLE=hidden
-GRUB_RECORDFAIL_TIMEOUT=10
+GRUB_TIMEOUT_STYLE=menu
 GRUB_DISTRIBUTOR="zyvon OS"
 GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3"
 GRUB_CMDLINE_LINUX=""
@@ -1621,19 +1660,52 @@ if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ -x /usr/loca
     [ -z "$NVC" ] || say "graphics: ${NVC%%:*} runs on the slow open driver. NVIDIA's own: sudo zyvon-driver install nvidia"
 fi
 
+# ── 18. The boot screen (zyvon-qr) ─────────────────────────────
+# Edition 4's key window (hold any key while it starts) is gone: the way to
+# the recovery screen is the command zyvon-recovery.
+if [ -x /usr/local/bin/zyvon-qr ]; then
+    for f in /etc/systemd/system/sysinit.target.wants/zyvon-bootkey.service \
+             /etc/systemd/system/zyvon-bootkey.service /usr/local/bin/zyvon-bootkey; do
+        { [ -e "$f" ] || [ -L "$f" ]; } && rm -f "$f" && SYSTEMD_CHANGED=1
+    done
+    # The boots of the last weeks, from the journal, so that zyvon-qr -l has
+    # something to show from the start.
+    if [ "$IN_CHROOT" = 0 ] && [ "${ZYVON_MIGRATE_BOOT:-0}" != 1 ] && [ ! -e "$M/qr-1" ]; then
+        nice /usr/local/bin/zyvon-qr import >/dev/null 2>&1
+        : > "$M/qr-1"
+        say "new: zyvon-qr shows the errors of a boot as a QR code (zyvon-qr -h), zyvon-recovery opens the recovery screen"
+    fi
+fi
+# /etc/resolv.conf is a line for systemd-tmpfiles now: the service for it
+# held up every boot.
+if [ -f /etc/tmpfiles.d/10-zyvon-resolv.conf ] && [ -f /etc/systemd/system/zyvon-resolvconf.service ]; then
+    rm -f /etc/systemd/system/sysinit.target.wants/zyvon-resolvconf.service /etc/systemd/system/zyvon-resolvconf.service
+    SYSTEMD_CHANGED=1
+fi
+
 if [ "$SYSTEMD_CHANGED" = 1 ] && [ "$IN_CHROOT" = 0 ]; then
     systemctl daemon-reload 2>/dev/null || true
 fi
 if [ "${ZYVON_MIGRATE_BOOT:-0}" = 1 ] && [ "$QUICK" = 0 ] && [ "$DEFERRED" = 0 ] && [ -n "$STAMP" ]; then
     echo "$STAMP" > "$M/boot-stamp"
 fi
+# The boot need not wait for this script again until it changes.
+if [ -n "$STAMP" ] && [ "$(cat "$M/boot-stamp" 2>/dev/null)" = "$STAMP" ] && [ ! -e "$M/booted-$STAMP" ]; then
+    rm -f "$M"/booted-*
+    : > "$M/booted-$STAMP"
+fi
 exit 0
 X
-cat > "$INCLUDES/etc/systemd/system/zyvon-migrate.service" << 'X'
+# Before the login only on the first boot after this script changed (the
+# mark is its checksum); on the others zyvon-boot-tune.service runs it, half
+# a minute after the boot.
+MIGRATE_STAMP=$(cksum < "$INCLUDES/usr/local/sbin/zyvon-migrate" | cut -d' ' -f1)
+cat > "$INCLUDES/etc/systemd/system/zyvon-migrate.service" << X
 [Unit]
 Description=zyvon: move older installs to the current names and defaults
 After=local-fs.target
 Before=systemd-user-sessions.service getty.target zyvon-console-font.service
+ConditionPathExists=!/var/lib/zyvon/migrate/booted-$MIGRATE_STAMP
 
 [Service]
 Type=oneshot
@@ -1655,9 +1727,10 @@ mkdir -p "$INCLUDES/usr/share/zyvon/extras"
 install -m 755 "$SCRIPT_DIR_REPO"/tools/extras/*.sh "$INCLUDES/usr/share/zyvon/extras/"
 cat > "$INCLUDES/usr/share/zyvon/extras/duxdm.sh" << 'X'
 #!/bin/sh
-# duxdm — the zyvon TUI display manager (Rust): console login + a menu to
-# pick your desktop. Installed from its signed apt repository, so later
-# versions arrive with `pkx update` like every other package.
+# duxdm — the zyvon TUI display manager (Rust): a login in a box in the
+# middle of the screen, then your desktop. Installed from its signed apt
+# repository, so later versions arrive with `pkx update` like every other
+# package.
 set -e
 REPO_URL="https://zyvon.download/duxdm-repo"
 KEYRING=/etc/apt/keyrings/duxdm.gpg
@@ -1678,6 +1751,9 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y duxdm
 echo
 echo "duxdm is installed. It takes over tty1 from the next boot"
 echo "(start it now: sudo systemctl start duxdm)."
+echo "With one desktop installed it starts after your password. With more you"
+echo "choose from a list, or write your default into ~/.config/duxdm/config"
+echo "(Ctrl+Y at the login brings the list then)."
 echo "Back to the plain login: sudo systemctl disable duxdm"
 X
 chmod 755 "$INCLUDES/usr/share/zyvon/extras/duxdm.sh"
@@ -2127,7 +2203,14 @@ cat > "$INCLUDES/usr/local/bin/zyvon-console-font" << 'X'; chmod +x "$INCLUDES/u
 #   zyvon-console-font          apply the configured choice (boot does this)
 #   zyvon-console-font 16|24|32 use this size from now on
 #   zyvon-console-font auto     choose by screen width again (default)
+# (tty1: only the first console, right before the login comes on it;
+#  others: the other five, a moment later.)
 CONF=/etc/zyvon/console-font
+TTYS='1 2 3 4 5 6'
+case "${1:-}" in
+    tty1) TTYS=1; shift ;;
+    others) TTYS='2 3 4 5 6'; shift ;;
+esac
 if [ -n "${1:-}" ]; then
     case "$1" in
         16|24|32|auto) ;;
@@ -2157,7 +2240,7 @@ if [ "$(id -u)" != 0 ]; then
     echo "Console font: zyvon$WANT ($CHOICE). Change it: sudo zyvon-console-font 16|24|32|auto"
     exit 0
 fi
-for t in 1 2 3 4 5 6; do
+for t in $TTYS; do
     [ -e /dev/tty$t ] || continue
     [ -f "$FONT" ] && setfont -C /dev/tty$t "$FONT" 2>/dev/null
     # Mouse pointer: gpm marks the pointer cell by XOR-ing its colours with
@@ -2174,13 +2257,14 @@ X
 cat > "$INCLUDES/etc/systemd/system/zyvon-console-font.service" << 'X'
 [Unit]
 Description=zyvon console font for the screen size
+# (The first console gets it from zyvon-bootscreen-end.service, before the
+# login; nothing has to wait for the other five.)
 After=systemd-vconsole-setup.service console-setup.service systemd-udev-trigger.service
-Before=getty@tty1.service
 ConditionPathExists=/usr/share/consolefonts/zyvon32.psf.gz
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/zyvon-console-font
+ExecStart=/usr/local/bin/zyvon-console-font others
 
 [Install]
 WantedBy=multi-user.target
@@ -3267,26 +3351,15 @@ ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
 # ── Ensure resolv.conf at boot ─────────────────────────────
 # live-build empties /etc/resolv.conf after the chroot hooks, so the
-# symlink above does not survive into the image. Recreate it at boot
-# (before resolved/networkd come up) so tools that read resolv.conf
-# directly see the stub. libnss-resolve already handles most lookups.
-mkdir -p /etc/systemd/system/sysinit.target.wants
-cat > /etc/systemd/system/zyvon-resolvconf.service << 'SVC'
-[Unit]
-Description=Link /etc/resolv.conf to systemd-resolved stub
-DefaultDependencies=no
-After=systemd-tmpfiles-setup.service
-Before=systemd-resolved.service network.target
-
-[Service]
-Type=oneshot
-ExecStart=/bin/sh -c 'rm -f /etc/resolv.conf && ln -s /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf'
-RemainAfterExit=yes
-
-[Install]
-WantedBy=sysinit.target
-SVC
-ln -sf /etc/systemd/system/zyvon-resolvconf.service /etc/systemd/system/sysinit.target.wants/zyvon-resolvconf.service
+# symlink above does not survive into the image. Put it back at every boot
+# (also when a program has replaced it), so that tools that read resolv.conf
+# directly see the stub. libnss-resolve already handles most lookups. A line
+# for systemd-tmpfiles, which runs anyway: a service of its own held up the
+# whole boot. (10-: before systemd's own line for the same file.)
+cat > /etc/tmpfiles.d/10-zyvon-resolv.conf << 'TMPF'
+# zyvon OS: names are looked up by systemd-resolved
+L+! /etc/resolv.conf - - - - ../run/systemd/resolve/stub-resolv.conf
+TMPF
 
 # ── NO autologin ──────────────────────────────────────────
 # live-config ships a systemd generator that auto-logs the live user in on
@@ -3479,16 +3552,15 @@ DefaultRestartSec=100ms
 DefaultStartLimitIntervalSec=10s
 FB
     echo "[✓] Edition 4 fast boot profile applied"
-    # Direct boot + hidden GRUB + the recovery key window (units enabled,
-    # /etc/default/grub set to no menu / no delay). Firmware entries are
-    # created on the installed machine's first boot, never here.
+    # Direct boot, with GRUB behind it. Firmware entries are created on the
+    # installed machine's first boot, never here.
     /usr/local/bin/zyvon-boot setup || echo "[!] zyvon-boot setup failed"
 fi
 
 # Boot-speed defaults that suit every machine and the live USB too: gpm
 # without its 1 s sleep, daily/weekly jobs 15 min after boot (never during
 # it), polkit on demand, no ifupdown with nothing to bring up, no per-login
-# Bluetooth media proxy, GRUB's boot check. The installed system gets the
+# Bluetooth media proxy, GRUB without a menu. The installed system gets the
 # rest (initramfs, fstab, firmware entry) from the installer.
 /usr/local/sbin/zyvon-boot-tune image || echo "[!] zyvon-boot-tune image failed"
 
@@ -3638,6 +3710,16 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/multi-user.target.wants/zyvon-migrate.service \
   usr/local/sbin/zyvon-boot-tune etc/systemd/system/zyvon-boot-tune.service \
   etc/systemd/system/zyvon-boot-tune.timer etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer \
+  etc/systemd/system.conf.d/zyvon-boot.conf \
+  usr/local/bin/zyvon-qr usr/local/bin/zyvon-recovery usr/local/lib/zyvon/repair usr/local/lib/zyvon/initramfs \
+  etc/systemd/system/zyvon-bootscreen.service etc/systemd/system/zyvon-bootscreen-end.service \
+  etc/systemd/system/zyvon-recovery.service \
+  etc/systemd/system/sysinit.target.wants/zyvon-bootscreen.service \
+  etc/systemd/system/multi-user.target.wants/zyvon-bootscreen-end.service \
+  etc/systemd/system/emergency.service.d/zyvon-screen.conf etc/systemd/system/rescue.service.d/zyvon-screen.conf \
+  etc/systemd/system/plymouth-start.service.d/zyvon-screen.conf \
+  etc/systemd/system/getty@tty1.service.d/zyvon-screen.conf etc/systemd/system/duxdm.service.d/zyvon-screen.conf \
+  etc/tmpfiles.d/10-zyvon-resolv.conf \
   usr/local/bin/zyvon-driver usr/local/bin/prime-run usr/local/bin/zyvon-wifi etc/systemd/system/zyvon-driver.service \
   etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf etc/dkms/framework.conf.d/zyvon.conf \
   etc/X11/Xsession.d/38zyvon-refresh \
@@ -3657,8 +3739,7 @@ case "$EDITION" in
         ;;
     4)
         UPDATE_PATHS="$UPDATE_PATHS usr/local/bin/locakhost etc/fish \
-          usr/local/bin/zyvon-boot usr/local/bin/zyvon-bootkey usr/local/bin/zyvon-recovery \
-          etc/systemd/system/zyvon-bootkey.service etc/systemd/system/zyvon-recovery.service \
+          usr/local/bin/zyvon-boot \
           etc/systemd/system/zyvon-boot-sync.service etc/grub.d/01_zyvon \
           etc/kernel/postinst.d/zz-zyvon-boot etc/initramfs/post-update.d/zz-zyvon-boot"
         ;;

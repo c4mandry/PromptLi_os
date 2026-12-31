@@ -1,0 +1,47 @@
+#!/bin/sh
+# zyvon OS: the boot screen (zyvon-qr) and the short wait for the system's
+# disk, inside the initramfs.
+PREREQ="udev"
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+
+[ -x /usr/local/bin/zyvon-qr ] || exit 0
+copy_exec /usr/local/bin/zyvon-qr /usr/bin/zyvon-qr
+# Is the boot screen switched off (zyvon-boot-tune screen off)?
+if [ -r /etc/zyvon/boot.conf ]; then
+    mkdir -p "$DESTDIR/etc/zyvon"
+    cp /etc/zyvon/boot.conf "$DESTDIR/etc/zyvon/boot.conf"
+fi
+
+# Debian's initramfs waits until every device of the PC has answered: USB
+# adapters, touchpads, empty SATA ports, a sleeping disk. The boot only needs
+# the disk with the system on it; the real system finds the rest while it
+# starts everything else, on all processor cores. Only where the system is on
+# a plain partition: LVM, RAID and encryption need their other devices too.
+# Not on the live USB, which has no system in its fstab.
+awk '$1 !~ /^#/ && $2 == "/" { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null || exit 0
+src=$(findmnt -no SOURCE / 2>/dev/null | head -1)
+kinds=$(lsblk -nsro TYPE "$src" 2>/dev/null | sort -u | tr '\n' ' ')
+case "$kinds" in "disk part "|"part "|"disk ") ;; *) exit 0 ;; esac
+case "$(findmnt -no FSTYPE / 2>/dev/null | head -1)" in ext2|ext3|ext4|xfs|f2fs) ;; *) exit 0 ;; esac
+[ -e "$DESTDIR/usr/bin/udevadm" ] && [ ! -e "$DESTDIR/usr/sbin/udevadm" ] || exit 0
+# /usr/sbin comes before /usr/bin in there.
+cat > "$DESTDIR/usr/sbin/udevadm" << 'W'
+#!/bin/sh
+# zyvon OS: wait for the system's disk only, not for every device.
+case "$1" in
+    settle)
+        /usr/bin/zyvon-qr wait-disk && exit 0 ;;
+    control)
+        case " $* " in *" --exit "*|*" -e "*)
+            /usr/bin/udevadm "$@"
+            # Nothing may work in here any more when the initramfs goes.
+            /usr/bin/zyvon-qr wait-udev-end
+            exit 0 ;;
+        esac ;;
+esac
+exec /usr/bin/udevadm "$@"
+W
+chmod 755 "$DESTDIR/usr/sbin/udevadm"
+exit 0

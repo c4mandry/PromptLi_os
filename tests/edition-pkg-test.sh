@@ -268,7 +268,16 @@ fi
 echo ===BOOT
 # The image: boot-speed defaults, but still a working live USB.
 chk boot-tune-tool "sh -n /usr/local/sbin/zyvon-boot-tune && [ -L /etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer ] && grep -q \"apply --if-needed\" /etc/systemd/system/zyvon-boot-tune.service"
-chk grub-hidden "grep -qx GRUB_TIMEOUT=0 /etc/default/grub && grep -qx GRUB_TIMEOUT_STYLE=hidden /etc/default/grub && grep -qx GRUB_RECORDFAIL_TIMEOUT=10 /etc/default/grub && [ -x /etc/grub.d/02_zyvon_bootcheck ] && [ -x /etc/grub.d/01_zyvon ]"
+chk grub-no-menu "grep -qx GRUB_TIMEOUT=0 /etc/default/grub && grep -qx GRUB_TIMEOUT_STYLE=menu /etc/default/grub && ! grep -q ^GRUB_RECORDFAIL_TIMEOUT=[1-9] /etc/default/grub && [ -x /etc/grub.d/02_zyvon_bootcheck ] && [ -x /etc/grub.d/01_zyvon ]"
+# The boot screen, zyvon-qr and the recovery screen.
+chk boot-screen "zyvon-qr -V && [ -L /etc/systemd/system/sysinit.target.wants/zyvon-bootscreen.service ] && [ -L /etc/systemd/system/multi-user.target.wants/zyvon-bootscreen-end.service ]"
+chk boot-screen-units "systemd-analyze verify /etc/systemd/system/zyvon-bootscreen.service /etc/systemd/system/zyvon-bootscreen-end.service /etc/systemd/system/zyvon-recovery.service 2>&1 | grep zyvon-; [ \$? = 1 ]"
+chk recovery-screen "[ -f /etc/systemd/system/emergency.service.d/zyvon-screen.conf ] && [ -f /etc/systemd/system/rescue.service.d/zyvon-screen.conf ] && sh -n /usr/local/lib/zyvon/repair && zyvon-recovery -h | grep -qi password"
+chk qr-options "zyvon-qr -h | grep -q \"zyvon-qr -t -Y\" && ! zyvon-qr -l 0 && ! zyvon-qr -z"
+chk duxdm-fast "grep -qx Type=simple /etc/systemd/system/duxdm.service.d/zyvon-screen.conf"
+# The live USB has the boot screen in its own initramfs, without the parts for an installed system.
+chk live-boot-screen "lsinitramfs /boot/initrd.img-\$(ls /lib/modules | sort -V | tail -1) > /tmp/lv.lst && grep -qx usr/bin/zyvon-qr /tmp/lv.lst && grep -qx scripts/init-top/00-zyvon-screen /tmp/lv.lst && grep -q ^scripts/live /tmp/lv.lst && ! grep -qx usr/sbin/udevadm /tmp/lv.lst"
+chk no-boot-chooser "[ ! -e /usr/local/bin/zyvon-bootkey ] && [ ! -e /etc/systemd/system/zyvon-bootkey.service ]"
 chk grub-snippets "sh /etc/grub.d/01_zyvon > /tmp/g1 && grub-script-check /tmp/g1 && ZYVON_GRUB_CHECK=1 sh /etc/grub.d/02_zyvon_bootcheck > /tmp/g2 && grep -q save_env /tmp/g2 && grub-script-check /tmp/g2"
 chk image-keeps-live "dpkg -s live-boot && [ ! -e /etc/initramfs-tools/conf.d/zyvon.conf ]"
 chk gpm-no-sleep "[ -x /usr/local/lib/zyvon/gpm-start ] && sh -n /usr/local/lib/zyvon/gpm-start && grep -qx ExecStart=/usr/local/lib/zyvon/gpm-start /etc/systemd/system/gpm.service.d/zyvon-fast.conf"
@@ -289,13 +298,14 @@ lsinitramfs /boot/initrd.img-$K > /tmp/ird.lst 2>/dev/null
 cat /tmp/ird.lst /lib/modules/$K/modules.builtin > /tmp/ird2.lst 2>/dev/null
 chk tune-initramfs-disks "grep -q /nvme.ko /tmp/ird2.lst && grep -q /ahci.ko /tmp/ird2.lst && grep -q /virtio_blk.ko /tmp/ird2.lst && grep -q /usb-storage.ko /tmp/ird2.lst && grep -q /xhci-pci.ko /tmp/ird2.lst && grep -q /usbhid.ko /tmp/ird2.lst && grep -q /ext4.ko /tmp/ird2.lst"
 chk tune-initramfs-trim "! grep -qE \"/(amdgpu|i915|nouveau|iwlwifi|cxgb4|qla2xxx)\\.ko\" /tmp/ird.lst && ! grep -q scripts/live /tmp/ird.lst"
+chk tune-boot-screen "grep -qx usr/bin/zyvon-qr /tmp/ird.lst && grep -qx scripts/init-top/00-zyvon-screen /tmp/ird.lst && grep -qx scripts/init-bottom/zyvon-screen /tmp/ird.lst && grep -qx scripts/panic/zyvon-recovery /tmp/ird.lst"
 chk tune-live-gone "! dpkg -s live-boot && ! dpkg -s live-tools"
 chk tune-fstab "grep -q x-systemd.automount /etc/fstab && grep -q sw,nofail /etc/fstab"
 chk tune-grub "grep -q \"loglevel=3\" /etc/default/grub && [ -f /var/lib/zyvon/boot-tune/tuned ]"
 chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small initramfs\""
 chk tune-defer "[ ! -e /etc/systemd/system/multi-user.target.wants/smartmontools.service ] && [ -L /etc/systemd/system/zyvon-later.target.wants/smartmontools.service ] && grep -qx OnBootSec=60s /etc/systemd/system/zyvon-later.timer && [ -L /etc/systemd/system/timers.target.wants/zyvon-later.timer ]"
 chk pcspkr-one-driver "grep -qx \"blacklist snd_pcsp\" /etc/modprobe.d/zyvon-pcspkr.conf"
-chk tune-version "zyvon-boot-tune --version | grep -q \" 1.1\""
+chk tune-version "zyvon-boot-tune --version | grep -q \" 1.2\""
 echo ===MIGRATE-REFS
 # A unit written by the user that calls an old /usr/local/sbin/promptli-* script:
 # migrate renames both, and the unit calls the new name (it failed with 203/EXEC).

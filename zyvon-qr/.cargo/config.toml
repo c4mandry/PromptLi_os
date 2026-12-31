@@ -1,0 +1,7 @@
+# One static binary: the same file runs in the initramfs, where there is no
+# libc, and in the installed system.
+[build]
+target = "x86_64-unknown-linux-gnu"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "relocation-model=static"]
