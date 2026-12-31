@@ -5,7 +5,8 @@
 Description=zyvon: from the boot screen to the login
 After=systemd-user-sessions.service zyvon-migrate.service console-setup.service
 Before=zyvon-console-font.service getty@tty1.service display-manager.service duxdm.service
-Before=gdm.service gdm3.service sddm.service lightdm.service lxdm.service xdm.service greetd.service ly.service
+Before=gdm.service gdm3.service sddm.service lightdm.service lxdm.service xdm.service greetd.service
+Before=ly.service ly@tty1.service ly@tty2.service plasmalogin.service emptty.service lemurs.service
 ConditionPathExists=/dev/tty1
 
 [Service]
