@@ -661,7 +661,7 @@ if [ -f "$INSTALLER_SRC" ]; then
 else
     # Every image and update payload needs it (the payload tar would fail
     # only after the whole ISO is built).
-    echo "ERROR: installer binary not found at $INSTALLER_SRC (run cargo build --release in zyvon-installer/ first)" >&2
+    echo "ERROR: installer binary not found at $INSTALLER_SRC (run tools/build-programs.sh first)" >&2
     exit 1
 fi
 
@@ -673,7 +673,7 @@ if [ -f "$PKX_SRC" ]; then
     chmod +x "$INCLUDES/usr/local/bin/pkx"
     echo "[✓] Bundled pkx package installer from $PKX_SRC"
 else
-    echo "ERROR: pkx binary not found at $PKX_SRC (run cargo build --release in pkx/ first)" >&2
+    echo "ERROR: pkx binary not found at $PKX_SRC (run tools/build-programs.sh first)" >&2
     exit 1
 fi
 
@@ -738,7 +738,7 @@ X
 # place left to choose how the PC starts.
 QR_SRC="${ZYVON_QR_BIN:-$SCRIPT_DIR_REPO/zyvon-qr/target/x86_64-unknown-linux-gnu/release/zyvon-qr}"
 if [ ! -x "$QR_SRC" ]; then
-    echo "ERROR: $QR_SRC missing — run: (cd zyvon-qr && cargo build --release)" >&2
+    echo "ERROR: $QR_SRC missing (run tools/build-programs.sh first)" >&2
     exit 1
 fi
 install -D -m 755 "$QR_SRC" "$INCLUDES/usr/local/bin/zyvon-qr"
