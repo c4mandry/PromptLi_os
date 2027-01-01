@@ -110,7 +110,16 @@ with the errors and warnings of this boot as plain text.
   that nobody could use (`health.rs`).
 - GRUB shows no menu and takes no key. It counts the starts that did not reach
   the login (`zyvon_fails` in `grubenv`): the third one takes the kernel before
-  the newest and opens the recovery screen, and only after that the menu comes.
+  the newest, or the start files (initramfs) from before the last update, and
+  opens the recovery screen. Only after that the menu comes.
+- Nobody has to press a key for that: a kernel that crashes restarts the PC after
+  30 seconds (`panic=30`), and the recovery screen in the initramfs after 60 where
+  a restart is the best choice. On a PC with UEFI the next QR code names the crash.
+- A new initramfs is used only when it is complete (`tools/initramfs/check`; on a
+  full disk mkinitramfs leaves parts out without a word). The one that has started
+  the PC stays beside it as `initrd.img-*.bak`, for GRUB's `11_zyvon_before`.
+- A full disk is the first error in the code: `health.rs` looks at it before
+  anything else. Then the boots are kept in `/run` until there is room.
 - Secure Boot: editions 2 and 3 start with it, their kernel has Debian's
   signature. The zyvon kernel of 1 and 4 has none, and GRUB refuses it: the image
   and an installed system then say so and open the PC's settings (Esc), or start

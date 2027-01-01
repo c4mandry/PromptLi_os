@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 
 /// syslog priority 0–3 is an error, 4 a warning.
 pub const WARNING: u8 = 4;
-const ERROR: u8 = 3;
+pub const ERROR: u8 = 3;
 
 /// Different messages kept per boot (and as many notes). A failing disk
 /// writes thousands.

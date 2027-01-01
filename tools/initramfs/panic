@@ -22,6 +22,12 @@ if [ ! -e "$dev" ]; then
     why="The disk with the system was not found ($ROOT)"
 elif ! mountpoint -q "${rootmnt:-/root}" 2>/dev/null; then
     why="The system disk has errors, or it cannot be read"
+    # Or is it healthy, and Linux has no driver for it in here?
+    type=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
+    [ -z "$type" ] || modprobe -q "$type" 2>/dev/null
+    if [ -n "$type" ] && ! grep -qw "$type" /proc/filesystems; then
+        why="The start files (initramfs) are incomplete: no driver for the system disk ($type)"
+    fi
 fi
 /usr/bin/zyvon-qr recovery initramfs "$why"
 # "Command line": the shell comes after this. Every other choice has
