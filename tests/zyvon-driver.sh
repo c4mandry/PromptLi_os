@@ -118,6 +118,21 @@ printf 'usr/lib/firmware/mediatek/WIFI_MT7902.bin non-free-firmware/firmware-med
 mkdir -p "$T/lib/firmware/i915"; : > "$T/lib/firmware/i915/tgl_dmc.bin"
 r=$(printf '%s\n' rtl_nic/rtl8168h-2.fw mediatek/WIFI_MT7902.bin rtl_nic/rtl8127a-1.fw i915/tgl_dmc.bin iwl-debug-yoyo.bin | firmware_packages | tr '\n' ' ')
 is "missing files to packages" "$r" "firmware-realtek firmware-mediatek/trixie-backports firmware-realtek/trixie-backports "
+printf 'usr/lib/firmware/intel/sof-ipc4/ptl/sof-ptl.ri          non-free-firmware/kernel/firmware-sof-signed\nusr/lib/firmware/mediatek/new.bin non-free-firmware/kernel/firmware-mediatek\n' | gzip > "$T/cache/firmware-forky.gz"
+r=$(printf '%s\n' intel/sof-ipc4/ptl/sof-ptl.ri mediatek/new.bin | firmware_packages | tr '\n' ' ')
+is "from Debian's next release only the sound firmware" "$r" "firmware-sof-signed/forky "
+cat > "$T/klog" << 'X'
+[    4.321000] sof-audio-pci-intel-ptl 0000:00:1f.3: SOF firmware and/or topology file not found.
+[    4.321010] sof-audio-pci-intel-ptl 0000:00:1f.3: - ipc type 1 (Requested):
+[    4.321020] sof-audio-pci-intel-ptl 0000:00:1f.3:  Firmware file: intel/sof-ipc4/ptl/sof-ptl.ri
+[    4.321030] sof-audio-pci-intel-ptl 0000:00:1f.3:  Topology file: intel/sof-ipc4-tplg/sof-hda-generic.tplg
+[    4.321040] sof-audio-pci-intel-mtl 0000:00:1f.3:  Topology file:     function topologies
+X
+# (only root searches for firmware: here the function alone)
+eval "$(sed -n '/^find_firmware()/,/^}/p' "$T/tool")"
+klog() { cat "$T/klog"; }; put() { printf '%s|%s|%s\n' "$1" "$4" "$5"; }; size_of() { :; }
+is "the sound driver's own list" "$(find_firmware)" "missing|1 file(s) for hardware in this PC|firmware-sof-signed/forky"
+: > "$T/klog"; is "no firmware missing" "$(find_firmware)" ""
 
 # ── Commands ──
 run --help | grep -q 'zyvon-driver check' && ok "--help" || bad "--help"

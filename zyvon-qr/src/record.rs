@@ -83,7 +83,7 @@ impl Record {
         if self.log.more > 0 {
             t += &format!("more={}\n", self.log.more);
         }
-        for l in &self.log.lines {
+        for l in self.log.lines.iter().chain(&self.log.notes) {
             // One message can be a whole stack trace; 4000 characters of it do.
             let text: String = l.text.chars().take(4000).collect();
             t += &format!("line={}\t{}\t{:.3}\t{}\t{}\n", l.prio, l.count, l.at, esc(&l.source), esc(&text));
@@ -214,8 +214,9 @@ mod tests {
     fn sample(id: char, started: u64) -> Record {
         let mut log = Log::default();
         log.add(1_500_000, 3, "cups.service", "line one\n\tline \\two");
-        log.add(1_600_000, 4, "kernel", "a=b\tc");
-        log.add(1_700_000, 4, "kernel", "a=b\tc");
+        log.add(1_600_000, 4, "foo.service", "a=b\tc");
+        log.add(1_700_000, 4, "foo.service", "a=b\tc");
+        log.add(1_800_000, 4, "kernel", "a driver's greeting");
         Record {
             id: id.to_string().repeat(32),
             started,
@@ -237,6 +238,7 @@ mod tests {
         assert_eq!(b.problems, r.problems);
         assert_eq!(b.log.lines, r.log.lines);
         assert_eq!(b.log.lines[1].count, 2);
+        assert_eq!((b.log.notes.len(), &b.log.notes), (1, &r.log.notes));
     }
 
     #[test]

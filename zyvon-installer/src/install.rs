@@ -798,7 +798,8 @@ fn install_bootloader(root: &Path, parts: &PartitionResult) -> io::Result<()> {
             // fallback then added a "debian" one). zyvon-boot-tune makes one
             // "zyvon OS" entry below. \EFI\BOOT\BOOTX64.EFI is written too,
             // so a firmware that lost its entries still finds the loader;
-            // zyvon-boot-tune removes it once "zyvon OS" has booted the PC.
+            // zyvon-boot-tune removes it where the firmware's menu shows it
+            // next to "zyvon OS", once that has booted the PC.
             // GRUB there reads the grub.cfg next to it, and grub-install
             // writes that one only to \EFI\zyvon: without the copy, a disk
             // moved to another PC stopped at the "grub>" prompt.

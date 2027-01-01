@@ -1,6 +1,6 @@
 [package]
 name = "zyvon-qr"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "zyvon OS: the boot screen (black, logo, QR code with this boot's errors), zyvon-qr and the recovery screen"
 license = "MIT"
