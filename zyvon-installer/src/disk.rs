@@ -257,16 +257,8 @@ pub fn partition_disk(
     // Wipe any existing partition table signature.
     let _ = proc::run("sgdisk", &["--zap-all", &dev]);
     let _ = proc::run("wipefs", &["--all", &dev]);
-
-    // Refresh partition nodes after sfdisk below writes the table. In VMs
-    // (virtio/vda) the kernel's BLKRRPART re-read is sometimes a no-op or
-    // fails silently, so /dev/vda1 etc. would not exist when we go to mkfs.
-    // partprobe + udevadm settle makes this reliable across qemu/KVM/etc.
-    let settle_devs = || {
-        let _ = proc::run("partprobe", &[&dev]);
-        let _ = proc::run("udevadm", &["settle"]);
-        let _ = proc::run("partprobe", &[&dev]);
-    };
+    // (sfdisk refuses a disk while udev still looks into an old partition)
+    let _ = proc::run("udevadm", SETTLE);
 
     let swap_mb = if swap { swap_size_mb(disk.size_bytes) } else { None };
 
@@ -283,7 +275,7 @@ pub fn partition_disk(
             // (sgdisk --zap-all + wipefs --all above already cleaned the
             // disk; sfdisk itself creates the fresh GPT with the script.)
             write_stdin("sfdisk", &[&dev], &script)?;
-            settle_devs();
+            partitions_ready(&dev, if swap_mb.is_some() { 3 } else { 2 })?;
 
             proc::run("mkfs.fat", &["-F32", "-n", "EFI", &esp])?;
             proc::run("mkfs.ext4", &["-F", "-L", hostname, &root])?;
@@ -304,7 +296,7 @@ pub fn partition_disk(
                 None => "label: dos\n,,L,*\n".to_string(),
             };
             write_stdin("sfdisk", &[&dev], &script)?;
-            settle_devs();
+            partitions_ready(&dev, if swap_mb.is_some() { 2 } else { 1 })?;
             proc::run("mkfs.ext4", &["-F", "-L", hostname, &root])?;
             if let Some(sd) = &swap_dev {
                 proc::run("mkswap", &["-f", sd])?;
@@ -312,6 +304,24 @@ pub fn partition_disk(
             Ok(PartitionResult { disk: dev.clone(), layout, esp: None, root, swap: swap_dev })
         }
     }
+}
+
+const SETTLE: &[&str] = &["settle", "--timeout=30"];
+
+/// Wait until the new partitions are there to stay. Whenever a program closes
+/// the whole disk after writing, udev has the partition table read again, and
+/// the partitions are gone for that moment (2 ms, 30 on an eMMC disk): mkfs
+/// right after partprobe may not find them. `udevadm settle` returns after it.
+fn partitions_ready(dev: &str, count: usize) -> io::Result<()> {
+    for _ in 0..10 {
+        let _ = proc::run("partprobe", &[dev]);
+        let _ = proc::run("udevadm", SETTLE);
+        if (1..=count).all(|n| Path::new(&partition_path(dev, n)).exists()) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    Err(io::Error::other(format!("{dev} is partitioned, but Linux does not show its partitions")))
 }
 
 /// Auto swap sizing: 1G under 12G disk, 4G under 32G, 8G above. Returns
