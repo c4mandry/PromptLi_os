@@ -1,0 +1,8 @@
+# Only Intel's sound firmware comes from Debian's next release (zyvon-driver).
+Package: *
+Pin: release n=forky
+Pin-Priority: -10
+
+Package: firmware-sof-signed
+Pin: release n=forky
+Pin-Priority: 100

@@ -219,6 +219,9 @@ join() {   # <name> <password>
     wake
     _c=$(conf_of "$IF"); [ ! -e "$_c" ] || cp -p "$_c" "$_c.before"
     write_conf "$1" "$2"; write_network
+    # (off where NetworkManager was in charge until now)
+    systemctl is-active --quiet systemd-networkd ||
+        systemctl enable --quiet --now systemd-networkd.service systemd-networkd.socket 2>/dev/null
     networkctl reload 2>/dev/null
     systemctl enable --quiet "wpa_supplicant@$IF.service" 2>/dev/null
     systemctl restart "wpa_supplicant@$IF.service" || { warn "wpa_supplicant did not start"; back_out; return 1; }

@@ -11,6 +11,7 @@ mod fb;
 mod health;
 mod list;
 mod log;
+mod notes;
 mod picture;
 mod qr;
 mod record;
@@ -36,6 +37,8 @@ zyvon-qr: the errors and warnings of a boot, as a QR code or as text
   zyvon-qr -o ID       the QR code of the boot with that ID, also with -y
                        and -Y (the first characters of the ID are enough)
 
+What every healthy PC logs as an error (mistakes in its firmware, drivers that
+introduce themselves) does not count; -y lists it last, as notes.
 The same code is on the screen while the PC starts. To see the log there
 instead: sudo zyvon-boot-tune screen off
 On an iPhone tap the small yellow QR button and then Copy, and paste it into a

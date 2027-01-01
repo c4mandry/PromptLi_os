@@ -173,14 +173,18 @@ fn entry(f: &HashMap<String, Vec<u8>>) -> Option<Message> {
     let text = get("MESSAGE")?;
     // The boot is what the system does. What a user's own programs say
     // (_UID 1000 and up), or something started in a login session (sudo,
-    // cron), is not part of it.
+    // cron; a login screen has a session, too), is not part of it.
     let uid: Option<u32> = get("_UID").and_then(|u| u.parse().ok());
-    if uid.is_some_and(|u| (1000..65534).contains(&u)) || get("_AUDIT_LOGINUID").is_some() {
+    let unit = get("_SYSTEMD_UNIT").unwrap_or_default();
+    let ident = get("SYSLOG_IDENTIFIER").or_else(|| get("_COMM")).unwrap_or_default();
+    let session = unit.starts_with("user@") || unit.starts_with("session-") && unit.ends_with(".scope");
+    // sshd-session, sshd-auth: what somebody at the other end of a connection
+    // does wrong. (The server itself is called sshd.)
+    let session = session || ident.starts_with("sshd-");
+    if session || uid.is_some_and(|u| (1000..65534).contains(&u)) || get("_AUDIT_LOGINUID").is_some() {
         return None;
     }
     let kernel = get("_TRANSPORT").as_deref() == Some("kernel");
-    let ident = get("SYSLOG_IDENTIFIER").or_else(|| get("_COMM")).unwrap_or_default();
-    let unit = get("_SYSTEMD_UNIT").unwrap_or_default();
     let source = match (ident.as_str(), unit.as_str()) {
         ("kernel" | "systemd", _) => ident,
         (_, u) if u.ends_with(".service") && u != "init.scope" => unit,
@@ -217,6 +221,8 @@ mod tests {
         \x0a\0\0\0\0\0\0\0two\n\nlines\n\n\
         __MONOTONIC_TIMESTAMP=7\nPRIORITY=3\n_UID=1000\nMESSAGE=the user's own\n\n\
         __MONOTONIC_TIMESTAMP=8\nPRIORITY=1\n_UID=0\n_AUDIT_LOGINUID=1000\nSYSLOG_IDENTIFIER=sudo\nMESSAGE=wrong password\n\n\
+        __MONOTONIC_TIMESTAMP=8\nPRIORITY=3\n_UID=110\n_SYSTEMD_UNIT=session-c1.scope\nMESSAGE=the login screen\n\n\
+        __MONOTONIC_TIMESTAMP=8\nPRIORITY=2\n_UID=0\nSYSLOG_IDENTIFIER=sshd-session\n_SYSTEMD_UNIT=ssh.service\nMESSAGE=fatal\n\n\
         __MONOTONIC_TIMESTAMP=9000000\n_SOURCE_MONOTONIC_TIMESTAMP=8000000\n_TRANSPORT=kernel\nPRIORITY=4\n\
         SYSLOG_IDENTIFIER=kernel\nMESSAGE=ACPI: odd\n";
 

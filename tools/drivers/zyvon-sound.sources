@@ -1,0 +1,8 @@
+# Intel's sound firmware for laptops that came after Debian 13 (zyvon-driver):
+# Debian's next release has it. preferences.d/zyvon-sound.pref keeps
+# everything else of that release out.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: forky
+Components: non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
