@@ -3533,6 +3533,14 @@ if ! id zyvon >/dev/null 2>&1; then
     chown -R zyvon:zyvon /home/zyvon
 fi
 
+# ── The live USB's initramfs: without the driver for NVIDIA cards ──
+# live-boot puts nouveau in there with all its firmware, more than everything
+# else in it together, and the PC's firmware had to read that from the stick
+# before Linux started. Like the drivers for other new cards, it is loaded from
+# the system a moment later; until then the picture is the firmware's own.
+KMS=/usr/share/initramfs-tools/hooks/kms
+[ ! -f $KMS ] || sed -i '/^for module in /s/ nouveau//' $KMS
+
 # ── Optional custom kernel (opt-in via ZYVON_KERNEL_DEB) ──
 # Installed last: keep initramfs-tools, install the custom kernel, then drop
 # Debian's linux-image so the ISO ships exactly one kernel.
