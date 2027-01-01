@@ -194,19 +194,23 @@ lb config noauto \
 mkdir -p config/archives
 echo "deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware" \
     > config/archives/zyvon-backports.list.chroot
-cat > config/archives/zyvon-backports.pref.chroot << 'X'
-Package: firmware-*
-Pin: release n=trixie-backports
-Pin-Priority: 990
-X
 # The files for NVIDIA cards (nouveau) are 65 MB more there. zyvon's kernel
 # needs them: an RTX 50 card has no others, and its driver gave up at every
-# start. Debian's kernel knows neither these cards nor the new files.
-[ -n "${ZYVON_KERNEL_DEB:-}" ] || cat >> config/archives/zyvon-backports.pref.chroot << 'X'
-
+# start. Debian's kernel knows neither these cards nor the new files, so the
+# editions with it keep the small ones. (Of two entries that fit a package,
+# apt takes the first: this one has to be above "firmware-*".)
+PREF=config/archives/zyvon-backports.pref.chroot
+: > $PREF
+[ -n "${ZYVON_KERNEL_DEB:-}" ] || cat >> $PREF << 'X'
 Package: firmware-nvidia-*
 Pin: release n=trixie-backports
 Pin-Priority: 50
+
+X
+cat >> $PREF << 'X'
+Package: firmware-*
+Pin: release n=trixie-backports
+Pin-Priority: 990
 X
 
 # Intel's sound firmware is from January 2025 in both: a laptop with a later
