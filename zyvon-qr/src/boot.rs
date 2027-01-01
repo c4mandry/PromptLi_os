@@ -7,10 +7,11 @@
 //! Nothing waits for either of them: a boot is as fast with them as without.
 
 use crate::fb::Fb;
-use crate::log::{Head, Log, WARNING};
+use crate::log::{ERROR, Head, Log, WARNING};
 use crate::picture::{BLACK, LOGO_UNITS, Picture};
 use crate::qr::{self, Code};
 use crate::record::{Record, State};
+use crate::recovery::LAST_CHANCE;
 use crate::source::{Export, FIELDS, Kmsg};
 use crate::health::{self, Login};
 use crate::vga::{self, TextMode};
@@ -555,6 +556,18 @@ pub fn run() -> i32 {
         saved: String::new(),
     };
     let start = sys::uptime();
+    // A full disk is the cause of whatever else goes wrong: first of all.
+    if let Some(why) = health::full("/") {
+        boot.log.add((start * 1e6) as u64, ERROR, "disk", &why);
+    }
+    if sys::start_files_before() {
+        let (prio, why) = if health::unfinished_starts() >= LAST_CHANCE {
+            (ERROR, "Linux did not come up twice with its new start files (initramfs): the ones from before the last update are back")
+        } else {
+            (WARNING, "The start files (initramfs) from before the last update are back")
+        };
+        boot.log.add((start * 1e6) as u64, prio, "zyvon", why);
+    }
     let mut login: Option<f64> = None;
     let mut next_save = start + 2.0;
     let mut checked = false;
@@ -570,6 +583,12 @@ pub fn run() -> i32 {
                 login = Some(now);
                 boot.record.login = Some(now);
                 boot.record.state = State::Ok;
+                if let Some(why) = health::full("/home") {
+                    boot.log.add((now * 1e6) as u64, ERROR, "disk", &why);
+                }
+                if let Some(why) = health::crash() {
+                    boot.log.add((now * 1e6) as u64, ERROR, "zyvon", &why);
+                }
                 if let Some(mut s) = screen.take() {
                     s.release();
                 }

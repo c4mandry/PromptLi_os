@@ -789,7 +789,7 @@ install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-recovery" "$INCLUDES/usr/local/bin/
 install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-repair" "$INCLUDES/usr/local/lib/zyvon/repair"
 install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-package-fixes" "$INCLUDES/usr/local/lib/zyvon/package-fixes"
 # zyvon-boot-tune puts these into the initramfs of an installed system.
-for f in hook init-top init-bottom panic; do
+for f in hook init-top init-bottom panic check; do
     install -D -m 755 "$SCRIPT_DIR_REPO/tools/initramfs/$f" "$INCLUDES/usr/local/lib/zyvon/initramfs/$f"
 done
 for u in zyvon-bootscreen zyvon-bootscreen-end zyvon-recovery; do
@@ -1088,7 +1088,7 @@ GRUB_DEFAULT=0
 GRUB_TIMEOUT=0
 GRUB_TIMEOUT_STYLE=menu
 GRUB_DISTRIBUTOR="zyvon OS"
-GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3 panic=30"
 GRUB_CMDLINE_LINUX=""
 GRUB_TERMINAL=console
 X
@@ -1512,7 +1512,8 @@ case "$(uname -r)" in
                     || DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "$pk" >/dev/null 2>&1
             fi
             rm -rf "/lib/modules/$rel" "/usr/lib/modules/$rel"
-            rm -f "/boot/vmlinuz-$rel" "/boot/initrd.img-$rel" "/boot/config-$rel" "/boot/System.map-$rel"
+            rm -f "/boot/vmlinuz-$rel" "/boot/initrd.img-$rel" "/boot/initrd.img-$rel.bak" \
+                  "/boot/config-$rel" "/boot/System.map-$rel"
             KGONE=1
             say "removed the old kernel $rel"
         done

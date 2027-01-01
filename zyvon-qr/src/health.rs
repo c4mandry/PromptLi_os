@@ -86,6 +86,57 @@ fn root_read_only(mounts: &str, fstab: &str) -> bool {
     has(root[3], "ro") && !meant
 }
 
+/// With less room than this programs begin to fail: they cannot save their
+/// files, and a desktop may not even start.
+const FULL_MB: u64 = 50;
+const FULL_FILES: u64 = 200;
+
+/// Is the disk with `path` full? /home only where it is a disk of its own.
+pub fn full(path: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
+    if live() || (path != "/" && device(path) == device("/")) {
+        return None;
+    }
+    let (mb, files) = sys::free(path)?;
+    full_text(if path == "/" { "The system disk" } else { "The disk of /home" }, mb, files)
+}
+
+fn full_text(disk: &str, mb: u64, files: u64) -> Option<String> {
+    if mb < FULL_MB {
+        Some(format!("{disk} is full ({mb} MB free): programs cannot save their files. Make room, with sudo pkx clean for a start"))
+    } else if files < FULL_FILES {
+        Some(format!("{disk} takes no more files, there are too many small ones on it. Delete some, with sudo pkx clean for a start"))
+    } else {
+        None
+    }
+}
+
+/// Here systemd-pstore puts what the kernel has left in the memory of a UEFI
+/// PC's firmware when it crashed.
+const CRASHES: &str = "/var/lib/systemd/pstore";
+
+/// Did Linux crash before this start? (The PC restarts by itself then, and
+/// nobody has seen why.) Asked at the login, for the files of this boot.
+pub fn crash() -> Option<String> {
+    // (both are cut to whole seconds)
+    let booted = sys::now().saturating_sub(sys::uptime() as u64 + 2);
+    let new = |p: &Path| {
+        let t = fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        (t.as_secs() >= booted).then(|| fs::read(p).ok()).flatten()
+    };
+    let inside = |d: &Path| fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    // <time>/<number>/dmesg.txt
+    let texts = inside(Path::new(CRASHES)).into_iter().flat_map(|d| inside(&d)).filter_map(|d| new(&d.join("dmesg.txt")));
+    let why = texts.into_iter().find_map(|t| crash_text(&String::from_utf8_lossy(&t)))?;
+    Some(format!("Linux crashed before this start ({why}). Its last messages are in {CRASHES}"))
+}
+
+fn crash_text(dmesg: &str) -> Option<String> {
+    let l = dmesg.lines().find(|l| l.contains("Kernel panic - not syncing: "))?;
+    Some(l[l.find("Kernel panic")?..].replace("Kernel panic - not syncing: ", "kernel panic: ").trim().to_string())
+}
+
 fn failed_units() -> Vec<String> {
     sys::output_any("systemctl", &["list-units", "--failed", "--no-legend", "--plain", "--no-pager"])
         .lines()
@@ -242,6 +293,30 @@ mod tests {
         assert!(!root_read_only(ro, "UUID=1 / ext4 ro,noatime 0 1\n"));
         assert!(root_read_only(ro, "#UUID=1 / ext4 ro 0 1\n"));
         assert!(!root_read_only(live, ""));
+    }
+
+    #[test]
+    fn a_crash() {
+        let t = "Panic#1 Part1\n<6>[   87.9] sysrq: Trigger a crash\n\
+                 <0>[   88.1] Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0) \n\
+                 <4>[   88.2] CPU: 1 UID: 0 PID: 812 Comm: sh\n\
+                 <0>[   88.3] ---[ end Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0) ]---\n";
+        assert_eq!(crash_text(t).unwrap(), "kernel panic: VFS: Unable to mount root fs on unknown-block(0,0)");
+        // A program's error in the kernel (an "oops") did not stop the PC.
+        assert_eq!(crash_text("Oops#1 Part1\n<1>[  5.0] BUG: kernel NULL pointer dereference\n"), None);
+    }
+
+    #[test]
+    fn a_full_disk() {
+        let t = |mb, files| full_text("The system disk", mb, files).unwrap_or_default();
+        assert!(t(0, 9_000_000).starts_with("The system disk is full (0 MB free)"));
+        assert!(t(49, u64::MAX).contains("(49 MB free)"));
+        assert!(t(9_000, 3).contains("no more files"));
+        assert!(t(50, 200).is_empty() && t(900_000, u64::MAX).is_empty());
+        // It counts as an error, and not as a note.
+        let mut l = Log::default();
+        assert!(l.add(1, 3, "disk", &t(0, 0)) && l.errors() == 1);
+        assert!(sys::free("/").is_some_and(|(_, files)| files > 0) && sys::free("/no/such").is_none());
     }
 
     #[test]

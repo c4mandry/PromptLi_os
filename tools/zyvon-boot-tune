@@ -27,10 +27,16 @@
 #              It paints the boot screen, waits for the system's disk
 #              only, not for every USB device, and on a hard disk it reads
 #              ahead what the last start read, in the order of the disk.
+#              One with something missing (a full disk) is never used, and
+#              the one from before stays, as /boot/initrd.img-*.bak.
 #   GRUB       no menu, no key that opens one and no wait: the PC starts
 #              zyvon. zyvon-recovery (asks for the password) is the way to
 #              start something else. When Linux did not come up twice in a
-#              row, the kernel before it starts, with the recovery screen.
+#              row, the next start takes the initramfs from before the last
+#              update, or else the kernel before this one, and shows the
+#              recovery screen. A Linux that crashes restarts the PC after
+#              30 seconds (panic=30 in /etc/default/grub; take it out, and
+#              it stays out).
 #   fstab      the EFI partition is mounted when something uses it, not
 #              during boot; a missing swap partition never stops the boot.
 #   services   the console mouse starts without its 1 s sleep; daily and
@@ -126,9 +132,13 @@ direct_boot() {
 }
 
 # Write $2 from stdin when it differs; mode $1. Returns 0 when it changed.
+# On a full disk the old file stays, and $UNWRITTEN is there (not a variable:
+# this runs at the end of a pipe).
+UNWRITTEN=/run/zyvon-boot-tune.unwritten
 put() {
-    _t=$(mktemp "${2}.zbt.XXXXXX" 2>/dev/null) || { mkdir -p "$(dirname "$2")" && _t=$(mktemp "${2}.zbt.XXXXXX"); } || return 1
-    cat > "$_t"
+    _t=$(mktemp "${2}.zbt.XXXXXX" 2>/dev/null) ||
+        { mkdir -p "$(dirname "$2")" && _t=$(mktemp "${2}.zbt.XXXXXX"); } 2>/dev/null || { : > "$UNWRITTEN"; return 1; }
+    cat > "$_t" 2>/dev/null || { rm -f "$_t"; : > "$UNWRITTEN"; return 1; }
     if cmp -s "$_t" "$2" 2>/dev/null; then rm -f "$_t"; return 1; fi
     chmod "$1" "$_t" && mv -f "$_t" "$2"
 }
@@ -174,12 +184,20 @@ fi
 # Copy what the groups above queued now, so the trimming below sees it.
 apply_add_modules || exit $?
 
+# udev's hardware database (12 MB) only names devices; the real system
+# loads it right after the initramfs.
+rm -f "${DESTDIR}/usr/lib/udev/hwdb.bin" "${DESTDIR}/etc/udev/hwdb.bin"
+
 # SAN/FC and iSCSI-offload adapters (booting from a storage network) bring
-# 6 MB of firmware. A zyvon root is never there.
+# 6 MB of firmware. A zyvon root is never there; if this one is, they stay.
 MD="${DESTDIR}/lib/modules/${version}/"
 FW="${DESTDIR}/lib/firmware"
-for m in cxgb3i cxgb4i libcxgbi csiostor bnx2i bnx2fc qedi qedf qla2xxx qla4xxx \
-         lpfc bfa fnic snic be2iscsi fcoe libfcoe libfc cxgb4 cxgb3 libcxgb qed cnic; do
+san="cxgb3i cxgb4i libcxgbi csiostor bnx2i bnx2fc qedi qedf qla2xxx qla4xxx
+     lpfc bfa fnic snic be2iscsi fcoe libfcoe libfc cxgb4 cxgb3 libcxgb qed cnic"
+for m in $san; do
+    grep -qsx "$m" /etc/zyvon/initramfs-modules && exit 0
+done
+for m in $san; do
     for f in $(find "$MD" -name "${m}.ko*" 2>/dev/null); do
         for fw in $(modinfo -F firmware "$f" 2>/dev/null); do
             rm -f "$FW/$fw" "$FW/$fw".*
@@ -188,10 +206,6 @@ for m in cxgb3i cxgb4i libcxgbi csiostor bnx2i bnx2fc qedi qedf qla2xxx qla4xxx 
     done
 done
 rm -rf "$FW/cxgb4" "$FW/qed"
-
-# udev's hardware database (12 MB) only names devices; the real system
-# loads it right after the initramfs.
-rm -f "${DESTDIR}/usr/lib/udev/hwdb.bin" "${DESTDIR}/etc/udev/hwdb.bin"
 exit 0
 EOF
 }
@@ -215,7 +229,8 @@ root_drivers() {
 }
 
 # The boot screen, the short wait for the disk and the recovery screen in
-# the initramfs. Returns 0 when it changed.
+# the initramfs, and the check that nothing is missing in it. Returns 0 when
+# it changed.
 SCREEN_SRC=/usr/local/lib/zyvon/initramfs
 screen_files() {
     [ -x /usr/local/bin/zyvon-qr ] && [ -f "$SCREEN_SRC/hook" ] || return 1
@@ -223,13 +238,38 @@ screen_files() {
     _i=/etc/initramfs-tools
     # Under a name that sorts first: the screen comes before the disk drivers.
     for _p in hook:hooks/zyvon-screen init-top:scripts/init-top/00-zyvon-screen \
-              init-bottom:scripts/init-bottom/zyvon-screen panic:scripts/panic/zyvon-recovery; do
+              init-bottom:scripts/init-bottom/zyvon-screen panic:scripts/panic/zyvon-recovery \
+              check:hooks/zz-zyvon-check; do
         mkdir -p "$(dirname "$_i/${_p#*:}")"
         put 755 "$_i/${_p#*:}" < "$SCREEN_SRC/${_p%%:*}" && _sf=0
     done
     # A newer zyvon-qr has to get in there as well.
     [ "$(cat "$STATE/zyvon-qr.sum" 2>/dev/null)" = "$(cksum < /usr/local/bin/zyvon-qr)" ] || _sf=0
     return $_sf
+}
+
+# Where a new initramfs is put together (70 MB): in memory if there is room,
+# which is faster, and a full disk cannot get in the way. Empty: /var/tmp.
+build_place() {
+    [ "$(stat -f -c %T /tmp 2>/dev/null)" = tmpfs ] || return 0
+    [ "$(df -Pm /tmp 2>/dev/null | awk 'NR == 2 { print $4 }')" -ge 400 ] || return 0
+    awk '$1 == "MemAvailable:" && $2 > 900000 { f = 1 } END { exit !f }' /proc/meminfo && echo /tmp
+    return 0
+}
+
+# GRUB has started this PC with the initramfs from before the last update,
+# because the new one did not come up twice in a row: that one stays now,
+# until an update makes the next one. (/run: that has happened already, since
+# this start.)
+take_back() {
+    grep -qw zyvon.before /proc/cmdline 2>/dev/null && ! in_chroot || return 0
+    [ ! -e "/run/zyvon/initramfs-$(uname -r)" ] || return 0
+    _i=/boot/initrd.img-$(uname -r)
+    [ -s "$_i.bak" ] && ! cmp -s "$_i.bak" "$_i" || return 0
+    ln -f "$_i.bak" /boot/.zyvon-initrd && mv -f /boot/.zyvon-initrd "$_i" || return 0
+    sync
+    warn "the new initramfs did not start this PC: the one from before is back"
+    if direct_boot && [ -x /usr/local/bin/zyvon-boot ]; then /usr/local/bin/zyvon-boot sync; fi
 }
 
 tune_initramfs() {
@@ -253,9 +293,10 @@ tune_initramfs() {
     if purge_live; then _c=1; elif [ "$PURGE_FAILED" = 1 ]; then RETRY=1; fi
     [ "$_c" = 1 ] || [ "${1:-}" = force ] || return 0
     log "building the small initramfs (a few seconds per kernel)…"
-    if update-initramfs -u -k all >"$STATE/initramfs.log" 2>&1; then
+    if TMPDIR=$(build_place) update-initramfs -u -k all >"$STATE/initramfs.log" 2>&1; then
         [ -x /usr/local/bin/zyvon-qr ] && cksum < /usr/local/bin/zyvon-qr > "$STATE/zyvon-qr.sum"
         for _i in /boot/initrd.img-*; do
+            case "$_i" in *.bak) continue ;; esac
             [ -f "$_i" ] && log "  $(basename "$_i"): $(du -m "$_i" | cut -f1) MB"
         done
     else
@@ -458,6 +499,37 @@ secure_boot
 EOF
 }
 
+before_snippet() {
+    cat << 'EOF'
+#!/bin/sh
+# zyvon OS (zyvon-boot-tune): the first entry once more, with the initramfs
+# from before the last update, while there is one (/boot/initrd.img-*.bak; the
+# initramfs hook zz-zyvon-check keeps it). When zyvon has not come up twice in
+# a row (02_zyvon_bootcheck counts), the third start takes this one by itself:
+# most PCs have no other Linux kernel that could start instead.
+set -e
+[ -x /etc/grub.d/10_linux ] || exit 0
+/etc/grub.d/10_linux 2>/dev/null | awk -v q="'" '
+    /^menuentry / { on = 1 }
+    on { line[++n] = $0 }
+    on && /^}/ { exit }
+    END {
+        for (i = 1; i <= n; i++) if (line[i] ~ /^[ \t]*initrd[ \t]/) { old = i; m = split(line[i], f); img = f[m] }
+        if (img !~ /\/initrd\.img-[^\/]*$/ || line[n] !~ /^}/) exit
+        sub(q "[^" q "]*" q, q "zyvon OS, start files from before the last update" q, line[1])
+        if (!sub("menuentry_id_option " q "[^" q "]*" q, "menuentry_id_option " q "zyvon-before" q, line[1])) exit
+        line[old] = line[old] ".bak"
+        printf "if [ -f \"%s.bak\" ]; then\n", img
+        for (i = 1; i <= n; i++) print line[i] (line[i] ~ /^[ \t]*linux[ \t]/ ? " zyvon.before" : "")
+        # Later, in the menu, it is the older kernel again, if there is one.
+        print "if [ \"${zyvon_fails}\" = \"3\" -a -z \"${boot_once}\" ]; then"
+        print "  if [ \"${timeout}\" = \"0\" -o \"${default}\" = \"0\" ]; then"
+        print "    set default=" q "zyvon-before" q
+        print "  fi\nfi\nfi"
+    }'
+EOF
+}
+
 menu_snippet() {
     cat << 'EOF'
 #!/bin/sh
@@ -496,6 +568,17 @@ tune_grub() {
         esac
         : > "$STATE/screen"      # once: later the line is the user's
     fi
+    # A Linux that crashes stands still forever: nobody counts that start, and
+    # the third one in a row, which would work, never comes. It restarts
+    # after 30 seconds (also once; an own panic= stays).
+    if [ ! -e "$STATE/panic" ]; then
+        case " $(get_kv "$_f" GRUB_CMDLINE_LINUX) $(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT) " in
+            *" panic="*) ;;
+            *) _cl=$(get_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT)
+               set_kv "$_f" GRUB_CMDLINE_LINUX_DEFAULT "${_cl:+$_cl }panic=30" ;;
+        esac
+        : > "$STATE/panic"
+    fi
     # A BIOS PC starts Linux in VGA text mode, where no picture can be shown:
     # ask for a graphics mode (GRUB goes back to text where there is none).
     # UEFI PCs have one already.
@@ -528,6 +611,7 @@ tune_grub() {
     _snip=0
     bootcheck_snippet | put 755 /etc/grub.d/02_zyvon_bootcheck && _snip=1
     menu_snippet | put 755 /etc/grub.d/01_zyvon && _snip=1
+    before_snippet | put 755 /etc/grub.d/11_zyvon_before && _snip=1
     # GRUB updates must not add their own "zyvon" firmware entry next to
     # "zyvon OS", or put \EFI\BOOT back (zyvon-boot-tune efi keeps both right).
     if command -v debconf-set-selections >/dev/null 2>&1 && installed_pkg grub-efi-amd64; then
@@ -1188,6 +1272,7 @@ cmd_apply() {
     if off FAST_BOOT 1; then log "FAST_BOOT=0 in $CONF: nothing changed"; return 0; fi
     is_installed || { log "this is the live USB (or an image build): nothing to tune"; return 0; }
     mkdir -p "$STATE"
+    take_back
     if [ "$_if_needed" = 1 ] && [ "$(cat "$STATE/tuned" 2>/dev/null)" = "$TUNE" ]; then
         [ -e "$STATE/grub-pending" ] && tune_grub
         screen_files && tune_initramfs force     # an update brought a newer zyvon-qr
@@ -1198,6 +1283,7 @@ cmd_apply() {
     RELOAD=0
     RETRY=0
     _ok=1
+    rm -f "$UNWRITTEN"
     tune_fstab
     tune_services
     partition_search
@@ -1205,6 +1291,10 @@ cmd_apply() {
     tune_initramfs || _ok=0
     if [ "$RELOAD" = 1 ] && ! in_chroot && [ -d /run/systemd/system ]; then
         systemctl daemon-reload 2>/dev/null || true
+    fi
+    if [ -e "$UNWRITTEN" ]; then
+        rm -f "$UNWRITTEN"; _ok=0
+        warn "some files could not be written. Is the disk full? (sudo pkx clean makes room.) The next start tries again"
     fi
     [ "$_ok" = 1 ] && [ "$RETRY" = 0 ] && echo "$TUNE" > "$STATE/tuned"
     cmd_efi
@@ -1232,7 +1322,9 @@ cmd_status() {
         printf '  last boot   : %s\n' "$(systemd-analyze 2>/dev/null | head -1 | sed 's/^Startup finished in //')"
     fi
     for _i in /boot/initrd.img-*; do
-        [ -f "$_i" ] && printf '  initramfs   : %s %s MB\n' "${_i#/boot/initrd.img-}" "$(du -m "$_i" | cut -f1)"
+        _v=${_i#/boot/initrd.img-}
+        case "$_v" in *.bak) _v="${_v%.bak} from before the last update:" ;; esac
+        [ -f "$_i" ] && printf '  initramfs   : %s %s MB\n' "$_v" "$(du -m "$_i" | cut -f1)"
     done
     printf '  grub        : %s\n' "$(grep -E '^GRUB_(TIMEOUT|TIMEOUT_STYLE)=' /etc/default/grub 2>/dev/null | tr '\n' ' ')"
     printf '  boot screen : %s\n' "$(off BOOT_SCREEN 1 && echo off || echo on)"

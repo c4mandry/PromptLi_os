@@ -13,6 +13,10 @@ case "$1" in prereqs) prereqs; exit 0 ;; esac
 [ "${BOOT:-local}" = local ] && [ "${init:-/sbin/init}" = /sbin/init ] && \
     /usr/bin/zyvon-qr ahead "$rootmnt" </dev/null >/dev/null 2>&1 &
 
+# panic=30 (zyvon-boot-tune) is for a Linux that crashes: the PC restarts. To
+# this initramfs it would mean: no recovery screen, only a restart.
+[ "${panic:-}" = 30 ] && echo 'panic=' >> /conf/param.conf
+
 # An encrypted system asks for its password in here, in text.
 [ -s /cryptroot/crypttab ] && exit 0
 /usr/bin/zyvon-qr early </dev/null >/dev/null 2>&1 &

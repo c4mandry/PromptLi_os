@@ -259,7 +259,8 @@ impl Ui {
         let inner = w - 4;
         let mut lines: Vec<String> = vec![String::new()];
         for i in l.intro {
-            lines.extend(wrap(i, inner));
+            // (an empty line has nothing to wrap)
+            lines.extend(if i.is_empty() { vec![String::new()] } else { wrap(i, inner) });
         }
         if !l.intro.is_empty() {
             lines.push(String::new());

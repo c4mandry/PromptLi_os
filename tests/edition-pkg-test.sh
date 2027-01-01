@@ -323,13 +323,26 @@ cat /tmp/ird.lst /lib/modules/$K/modules.builtin > /tmp/ird2.lst 2>/dev/null
 chk tune-initramfs-disks "grep -q /nvme.ko /tmp/ird2.lst && grep -q /ahci.ko /tmp/ird2.lst && grep -q /virtio_blk.ko /tmp/ird2.lst && grep -q /usb-storage.ko /tmp/ird2.lst && grep -q /xhci-pci.ko /tmp/ird2.lst && grep -q /usbhid.ko /tmp/ird2.lst && grep -q /ext4.ko /tmp/ird2.lst"
 chk tune-initramfs-trim "! grep -qE \"/(amdgpu|i915|nouveau|iwlwifi|cxgb4|qla2xxx)\\.ko\" /tmp/ird.lst && ! grep -q scripts/live /tmp/ird.lst"
 chk tune-boot-screen "grep -qx usr/bin/zyvon-qr /tmp/ird.lst && grep -qx scripts/init-top/00-zyvon-screen /tmp/ird.lst && grep -qx scripts/init-bottom/zyvon-screen /tmp/ird.lst && grep -qx scripts/panic/zyvon-recovery /tmp/ird.lst"
+# An initramfs with something missing or cut short (a full disk) is refused; the
+# one before it stays, and the third start takes it.
+rm -rf /tmp/ird; mkdir /tmp/ird; unmkinitramfs /boot/initrd.img-$K /tmp/ird 2>/dev/null; D=/tmp/ird; [ -d $D/main ] && D=$D/main
+cp -a /etc/zyvon/initramfs-modules /tmp/mods 2>/dev/null; echo ext4 >> /etc/zyvon/initramfs-modules
+CHECK="env DESTDIR=$D version=$K sh /etc/initramfs-tools/hooks/zz-zyvon-check"
+chk initramfs-check "$CHECK"
+truncate -s 100000 $D/usr/bin/zyvon-qr
+chk initramfs-check-cut "! $CHECK && $CHECK 2>&1 | grep -q \"not complete (/usr/local/bin/zyvon-qr)\""
+cp /usr/local/bin/zyvon-qr $D/usr/bin/zyvon-qr; find $D/ -name "ext4.ko*" -delete
+chk initramfs-check-driver "! $CHECK && $CHECK 2>&1 | grep -q \"not complete (.*ext4.ko\""
+rm -rf /tmp/ird; [ -f /tmp/mods ] && mv /tmp/mods /etc/zyvon/initramfs-modules || rm -f /etc/zyvon/initramfs-modules
+chk initramfs-before "[ -x /etc/grub.d/11_zyvon_before ] && sh -n /etc/grub.d/11_zyvon_before && sh -n /usr/local/lib/zyvon/repair"
+chk tune-crash-restarts "grep -q \"^GRUB_CMDLINE_LINUX_DEFAULT=.*panic=30\" /etc/default/grub && grep -q param.conf /etc/initramfs-tools/scripts/init-top/00-zyvon-screen"
 chk tune-live-gone "! dpkg -s live-boot && ! dpkg -s live-tools"
 chk tune-fstab "grep -q x-systemd.automount /etc/fstab && grep -q sw,nofail /etc/fstab"
 chk tune-grub "grep -q \"loglevel=3\" /etc/default/grub && [ -f /var/lib/zyvon/boot-tune/tuned ]"
 chk tune-again-quiet "! zyvon-boot-tune apply --if-needed 2>&1 | grep -q \"small initramfs\""
 chk tune-defer "[ ! -e /etc/systemd/system/multi-user.target.wants/smartmontools.service ] && [ -L /etc/systemd/system/zyvon-later.target.wants/smartmontools.service ] && grep -qx OnBootSec=60s /etc/systemd/system/zyvon-later.timer && [ -L /etc/systemd/system/timers.target.wants/zyvon-later.timer ]"
 chk pcspkr-one-driver "grep -qx \"blacklist snd_pcsp\" /etc/modprobe.d/zyvon-pcspkr.conf"
-chk tune-version "zyvon-boot-tune --version | grep -q \" 1.2\""
+chk tune-version "zyvon-boot-tune --version | grep -q \" 1.3\""
 echo ===MIGRATE-REFS
 # A unit written by the user that calls an old /usr/local/sbin/promptli-* script:
 # migrate renames both, and the unit calls the new name (it failed with 203/EXEC).

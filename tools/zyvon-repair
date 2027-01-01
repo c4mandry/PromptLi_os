@@ -90,13 +90,26 @@ else
     left=$(dpkg --audit 2>/dev/null | sed -n '1,3p')
     if [ -n "$left" ]; then say "still not right:"; printf '%s\n' "$left" | sed 's/^/    /'; else say "all complete"; fi
 
-    # A kernel without its initramfs does not start.
+    # A kernel without its initramfs does not start, nor with one that lacks
+    # the drivers for the system disk.
     title "Linux kernels"
+    initramfs_whole() {
+        [ -s "/boot/initrd.img-$1" ] || return 1
+        list=$(lsinitramfs "/boot/initrd.img-$1" 2>/dev/null) || return 1
+        for f in $(/etc/initramfs-tools/hooks/zz-zyvon-check needed "$1" 2>/dev/null); do
+            printf '%s\n' "$list" | grep -q "lib/modules/$1/$f\$" || return 1
+        done
+    }
+    full=""
+    [ "$(df -Pm /boot | awk 'NR == 2 { print $4 }')" -ge 50 ] || full=1
     for k in /boot/vmlinuz-*; do
         [ -f "$k" ] || continue
         v=${k#/boot/vmlinuz-}
-        if [ -s "/boot/initrd.img-$v" ]; then say "$v: complete"
-        else say "$v: its initramfs was missing, making it"; update-initramfs -c -k "$v" >/dev/null 2>&1 || say "that did not work"; fi
+        if initramfs_whole "$v"; then say "$v: complete"
+        else
+            say "$v: its initramfs was missing or incomplete, making it"
+            update-initramfs -c -k "$v" >/dev/null 2>&1 || say "that did not work${full:+: the disk is full}"
+        fi
     done
     [ -s /boot/grub/grub.cfg ] || { say "the GRUB menu was missing, making it"; update-grub >/dev/null 2>&1; }
 fi

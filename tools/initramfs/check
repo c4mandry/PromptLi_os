@@ -1,0 +1,76 @@
+#!/bin/sh
+# zyvon OS: the last step of a new initramfs: is everything in it? On a full
+# disk mkinitramfs leaves out what it cannot copy and goes on all the same,
+# and the PC does not start any more. This ends it with an error: the old
+# initramfs stays. The one that this PC has started with stays in any case,
+# beside the new one, for GRUB to fall back to (/etc/grub.d/11_zyvon_before).
+#   zz-zyvon-check needed VERSION    the drivers that this PC starts with
+PREREQ="zyvon-screen zz-zyvon-portable"
+prereqs() { echo "$PREREQ"; }
+
+# For the system disk's file system and controller, with what these need
+# themselves. Nothing for what is built into the kernel.
+needed() {
+    { findmnt -no FSTYPE / | head -n 1; sed 's/#.*//' /etc/zyvon/initramfs-modules; } 2>/dev/null |
+        awk 'FNR == NR { gsub("-", "_"); if ($1 != "") want[$1] = 1; next }
+             { name = $1; sub(/:$/, "", name); sub(/.*\//, "", name); sub(/\.ko.*/, "", name); gsub("-", "_", name) }
+             name in want { sub(/:/, ""); for (i = 1; i <= NF; i++) if (!seen[$i]++) print $i }' \
+            - "/lib/modules/$1/modules.dep" 2>/dev/null
+}
+
+case "${1:-}" in
+    prereqs) prereqs; exit 0 ;;
+    needed) needed "$2"; exit 0 ;;
+esac
+
+broken() {
+    echo "E: zyvon: the new initramfs is not complete ($1). Is the disk full? The old one stays." >&2
+    exit 1
+}
+# MB: for root, for everybody else
+free_mb() { stat -f -c "$2 %S" "$1" 2>/dev/null | awk '{ print int($1 * $2 / 1048576) }'; }
+
+modules=/lib/modules/$version
+cd "$DESTDIR" || exit 1
+
+# Cut short? What is in here has to be the same as in the system.
+cut=$(LC_ALL=C diff -rq ".$modules" "$modules" 2>/dev/null |
+    sed -n 's/^Files .* and \(.*\.ko[.a-z0-9]*\) differ$/\1/p' | head -n 1)
+[ -z "$cut" ] || broken "$cut"
+for f in $(find usr/lib/x86_64-linux-gnu usr/bin/busybox usr/bin/kmod usr/bin/udevadm usr/bin/zyvon-qr \
+        -type f 2>/dev/null); do
+    real=/$f
+    case "$f" in
+        usr/bin/busybox) real=${BUSYBOXDIR:-/usr/bin}/busybox ;;
+        usr/bin/zyvon-qr) real=/usr/local/bin/zyvon-qr ;;
+    esac
+    [ ! -f "$real" ] || cmp -s "$f" "$real" || broken "$real"
+done
+
+# Left out? The scripts, a shell, what finds the disk, and its drivers.
+for f in init conf/initramfs.conf scripts/functions scripts/local scripts/init-top/udev \
+         usr/bin/sh usr/bin/udevadm usr/sbin/modprobe; do
+    [ -s "$f" ] || broken "$f"
+done
+# (the live USB has no system in its fstab)
+awk '$1 !~ /^#/ && $2 == "/" && $3 != "overlay" { f = 1 } END { exit !f }' /etc/fstab 2>/dev/null || exit 0
+for f in $(needed "$version"); do
+    [ -s ".$modules/$f" ] || broken "$f"
+done
+# What comes after this needs some room too: the list of the drivers, …
+[ "$(free_mb . %f)" -ge 16 ] || broken "no room left"
+
+# Only one that has started this PC: not the second one since then, and not
+# one that GRUB has just left out because it did not come up. (In a chroot
+# nothing has started at all.)
+old=/boot/initrd.img-$version
+new=/run/zyvon/initramfs-$version
+if [ "$version" = "$(uname -r)" ] &&
+   [ "$(stat -c %d:%i / 2>/dev/null)" = "$(stat -c %d:%i /proc/1/root/. 2>/dev/null)" ]; then
+    if [ ! -e "$new" ] && [ -s "$old" ] && ! grep -qw zyvon.before /proc/cmdline &&
+       [ "$(free_mb /boot %a)" -ge 300 ]; then
+        ln -f "$old" "$old.bak" 2>/dev/null
+    fi
+    { mkdir -p /run/zyvon && : > "$new"; } 2>/dev/null
+fi
+exit 0
