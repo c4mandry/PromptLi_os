@@ -1775,13 +1775,15 @@ fn rebuild_aur(apt_ok: bool) {
 }
 
 fn cmd_clean(_args: &[String]) {
-    println!("Removing unneeded packages and cached archives…");
-    if apt(&["autoremove"]) != 0 {
-        eprintln!("pkx: autoremove failed");
-        exit(1);
-    }
+    println!("Removing cached archives and unneeded packages…");
+    // The archives first: on a full disk dpkg cannot remove anything before
+    // there is some room, and this needs none.
     if apt(&["clean"]) != 0 {
         eprintln!("pkx: apt clean failed");
+        exit(1);
+    }
+    if apt(&["autoremove"]) != 0 {
+        eprintln!("pkx: autoremove failed");
         exit(1);
     }
     println!("[ok] cleaned");

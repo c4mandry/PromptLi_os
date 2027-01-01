@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 /// GRUB's count of starts that never worked, when it takes the older kernel.
-const LAST_CHANCE: u32 = 3;
+pub const LAST_CHANCE: u32 = 3;
 /// `zyvon-recovery` leaves this for the next boot.
 const FLAG: &str = "/var/lib/zyvon/recovery-next";
 const REPAIR: &str = "/usr/local/lib/zyvon/repair";
@@ -120,8 +120,7 @@ pub fn run(mode: Mode, reasons: &[String]) -> i32 {
 /// or the kernel's buffer where there is no such file.
 fn this_boot(why: &[String], mode: Mode) -> Record {
     let id = sys::boot_id();
-    let saved = fs::read_to_string(record::dir().join(&id)).ok().and_then(|t| Record::parse(&t));
-    let mut r = saved.unwrap_or_else(|| {
+    let mut r = record::of(&id).unwrap_or_else(|| {
         let mut log = Log::default();
         if mode != Mode::Initramfs {
             crate::list::read_journal(&id, f64::MAX, &mut log);
@@ -210,6 +209,8 @@ impl Screen<'_> {
             t.push("The last two starts did not get as far as the login.".to_string());
             if let Some(n) = &self.newest {
                 t.push(format!("They were with Linux {n}. This is Linux {}, the one before it.", sys::kernel()));
+            } else if sys::start_files_before() {
+                t.push("This one uses the start files (initramfs) from before the last update, and from now on they stay.".into());
             }
             if self.why.is_empty() {
                 return t;
@@ -225,6 +226,10 @@ impl Screen<'_> {
             _ => t.push("This start did not work:".into()),
         }
         t.extend(self.why.iter().map(|w| format!("- {w}")));
+        if self.mode == Mode::Initramfs {
+            t.push(String::new());
+            t.push("Was there an update just before? Then restart the PC until it works: the third start in a row takes the files from before it.".into());
+        }
         if self.mode != Mode::Asked && self.why.is_empty() {
             t.push(self.record.log.counts(false));
         }
@@ -241,7 +246,9 @@ impl Screen<'_> {
             Mode::Bad => add(GoOn, "Go on to the login all the same"),
             Mode::Later => add(GoOn, "Try to show the login"),
             Mode::Emergency => add(GoOn, "Try to go on starting"),
-            Mode::Initramfs if system_disk().is_some() => add(Repair, "Check and repair the system disk"),
+            Mode::Initramfs if system_disk().is_some() && !self.why.iter().any(|w| w.contains("(initramfs)")) => {
+                add(Repair, "Check and repair the system disk");
+            }
             Mode::Initramfs => {}
         }
         if self.newest.is_some() {
@@ -276,7 +283,11 @@ impl Screen<'_> {
     fn go(&mut self) -> i32 {
         let intro = self.intro();
         let mut start = 0;
-        let mut countdown = (self.mode == Mode::Asked).then_some(60);
+        // Nobody at the keyboard: start zyvon, or start the PC once more (the
+        // third start in a row takes older start files or an older kernel).
+        // A repair never starts by itself.
+        let again = self.mode == Mode::Initramfs && self.actions()[0].0 == Action::Restart;
+        let mut countdown = (self.mode == Mode::Asked || again).then_some(60);
         self.ui.enter();
         loop {
             let actions = self.actions();
@@ -556,15 +567,31 @@ fn grub_cfg() -> Vec<(String, String)> {
 }
 
 /// "Linux 7.3.8-zyvon", without the recovery variants (this screen is that).
+/// Last of all the newest one with the initramfs from before the last update,
+/// while that is there.
 fn kernels() -> Vec<(String, String)> {
-    kernels_of(&grub_cfg(), &sys::kernel())
+    let all = grub_cfg();
+    let mut v = kernels_of(&all, &sys::kernel());
+    let kept = v.first().and_then(|k| version(&k.0)).is_some_and(|n| Path::new(&format!("/boot/initrd.img-{n}.bak")).exists());
+    if kept && all.iter().any(|(_, i)| i == BEFORE) {
+        v.push(("The start files (initramfs) from before the last update".into(), BEFORE.into()));
+    }
+    v
 }
+
+/// The version in "Linux 7.3.8-zyvon (the one running now)".
+fn version(title: &str) -> Option<&str> {
+    title.strip_prefix("Linux ")?.split(' ').next()
+}
+
+/// GRUB's entry for that (/etc/grub.d/11_zyvon_before).
+const BEFORE: &str = "zyvon-before";
 
 /// The newest kernel here, when another one is running. GRUB's list begins
 /// with it.
 fn newer_kernel() -> Option<String> {
     let first = kernels().into_iter().next()?.0;
-    let v = first.strip_prefix("Linux ")?.split(' ').next()?.to_string();
+    let v = version(&first)?.to_string();
     (v != sys::kernel()).then_some(v)
 }
 
@@ -658,6 +685,11 @@ submenu 'Advanced options for Debian (on /dev/sdb2)' $menuentry_id_option 'ospro
 }
 menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
 }
+if [ -f \"/boot/initrd.img-7.3.8-zyvon.bak\" ]; then
+menuentry 'zyvon OS, start files from before the last update' --class zyvon $menuentry_id_option 'zyvon-before' {
+\tinitrd /boot/initrd.img-7.3.8-zyvon.bak
+}
+fi
 ";
 
     #[test]
@@ -689,7 +721,8 @@ menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
     #[test]
     fn grubs_entries() {
         let e = grub_entries(CFG);
-        assert_eq!(e.len(), 7);
+        assert_eq!(e.len(), 8);
+        assert_eq!(e[7].1, BEFORE);
         assert_eq!(e[1].1, "gnulinux-advanced-UU>gnulinux-7.3.8-zyvon-advanced-UU");
         assert_eq!(e[4], ("Windows 10 (on /dev/sda1)".into(), "osprober-chain-1234".into()));
         let k = kernels_of(&e, "7.3.8-zyvon");
