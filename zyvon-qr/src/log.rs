@@ -1,6 +1,7 @@
 //! The errors and warnings of one boot: collected, merged, and written as
 //! the text of the QR code or as plain text for a terminal.
 
+use crate::notes;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
@@ -8,7 +9,8 @@ use std::hash::{Hash, Hasher};
 pub const WARNING: u8 = 4;
 const ERROR: u8 = 3;
 
-/// Different messages kept per boot. A failing disk writes thousands.
+/// Different messages kept per boot (and as many notes). A failing disk
+/// writes thousands.
 const MAX_LINES: usize = 400;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,10 +42,14 @@ impl Line {
 
 #[derive(Default, Clone)]
 pub struct Log {
+    /// The errors and warnings.
     pub lines: Vec<Line>,
-    /// Messages beyond MAX_LINES.
+    /// What was logged as one and means no harm (see notes.rs).
+    pub notes: Vec<Line>,
+    /// Errors and warnings beyond MAX_LINES.
     pub more: u32,
-    by_key: HashMap<(bool, String), usize>,
+    /// Where a message stands: in the notes?, an error?, its text.
+    by_key: HashMap<(bool, bool, String), usize>,
     seen: HashSet<(u64, u64)>,
 }
 
@@ -176,7 +182,8 @@ pub fn short_id(id: &str) -> &str {
 impl Log {
     /// Add a message. `at_us` is its time in microseconds; the same message
     /// read twice (kernel buffer and journal, or the journal again after it
-    /// moved to the disk) counts once. Returns true when something new came.
+    /// moved to the disk) counts once. Returns true when a new error or
+    /// warning came.
     pub fn add(&mut self, at_us: u64, prio: u8, source: &str, text: &str) -> bool {
         let text = clean(text);
         if text.trim().is_empty() || prio > WARNING {
@@ -185,25 +192,30 @@ impl Log {
         if self.seen.len() < 50_000 && !self.seen.insert((at_us, hash(&text))) {
             return false;
         }
-        let k = (prio <= ERROR, key(source, &text));
+        let note = notes::is(source, prio, &text);
+        let list = if note { &mut self.notes } else { &mut self.lines };
+        let k = (note, prio <= ERROR, key(source, &text));
         if let Some(&i) = self.by_key.get(&k) {
-            let l = &mut self.lines[i];
+            let l = &mut list[i];
             l.count += 1;
             l.prio = l.prio.min(prio);
             l.at = l.at.min(at_us as f64 / 1e6);
-            return true;
+            return !note;
         }
-        if self.lines.len() >= MAX_LINES {
-            self.more += 1;
-            return true;
+        if list.len() >= MAX_LINES {
+            self.more += !note as u32;
+            return !note;
         }
-        self.by_key.insert(k, self.lines.len());
-        self.lines.push(Line { at: at_us as f64 / 1e6, prio, source: source.to_string(), text, count: 1 });
-        true
+        self.by_key.insert(k, list.len());
+        list.push(Line { at: at_us as f64 / 1e6, prio, source: source.to_string(), text, count: 1 });
+        !note
     }
 
+    /// The messages of a record, notes and all. What is a note is decided
+    /// here, so that older boots are shown with what is known today.
     pub fn from_lines(lines: Vec<Line>, more: u32) -> Log {
-        Log { lines, more, ..Log::default() }
+        let (notes, lines) = lines.into_iter().partition(|l| notes::is(&l.source, l.prio, &l.text));
+        Log { lines, notes, more, ..Log::default() }
     }
 
     pub fn errors(&self) -> usize {
@@ -219,6 +231,12 @@ impl Log {
         let mut v: Vec<&Line> = self.lines.iter().filter(|l| l.is_error() == errors).collect();
         // emergency, alert and critical (0-2) before plain errors
         v.sort_by(|a, b| (a.prio == ERROR).cmp(&(b.prio == ERROR)).then(a.at.total_cmp(&b.at)));
+        v
+    }
+
+    fn notes_by_time(&self) -> Vec<&Line> {
+        let mut v: Vec<&Line> = self.notes.iter().collect();
+        v.sort_by(|a, b| a.at.total_cmp(&b.at));
         v
     }
 
@@ -254,9 +272,11 @@ impl Log {
         top.push('\n');
         let top = ascii(&top);
 
+        // Too much for the code: shorter lines, the warnings before the
+        // errors (what went wrong often stands at the end of one).
         let mut best = String::new();
-        for width in [160, 110, 76] {
-            let (text, all) = self.fill(&top, max, width);
+        for widths in [(240, 160), (240, 110), (240, 76), (160, 76), (110, 76), (76, 76)] {
+            let (text, all) = self.fill(&top, max, widths);
             best = text;
             if all {
                 break;
@@ -265,8 +285,9 @@ impl Log {
         best
     }
 
-    /// `top` and as many messages as fit; true when all of them did.
-    fn fill(&self, top: &str, max: usize, width: usize) -> (String, bool) {
+    /// `top` and as many messages as fit, the errors and the warnings cut at
+    /// `widths`; true when all of them did.
+    fn fill(&self, top: &str, max: usize, widths: (usize, usize)) -> (String, bool) {
         let total = self.lines.len() + self.more as usize;
         let tail = |n: usize| format!("+{n} more: zyvon-qr -t -y\n");
         let mut out = cut(top, max);
@@ -274,7 +295,7 @@ impl Log {
         'all: for (errors, title) in [(true, "\nERRORS\n"), (false, "\nWARNINGS\n")] {
             for (i, l) in self.sorted(errors).into_iter().enumerate() {
                 let mut line = if i == 0 { title.to_string() } else { String::new() };
-                line += &format!("- {}", cut(&ascii(&l.labelled()), width));
+                line += &format!("- {}", cut(&ascii(&l.labelled()), if errors { widths.0 } else { widths.1 }));
                 if l.count > 1 {
                     line += &format!(" (x{})", l.count);
                 }
@@ -288,11 +309,13 @@ impl Log {
                 shown += 1;
             }
         }
-        if shown < total {
-            let t = tail(total - shown);
-            if out.len() + t.len() <= max {
-                out += &t;
-            }
+        let end = match self.notes.len() {
+            _ if shown < total => tail(total - shown),
+            0 => String::new(),
+            n => format!("\n({}: zyvon-qr -t -y)\n", plural(n, "harmless note")),
+        };
+        if out.len() + end.len() <= max {
+            out += &end;
         }
         out.truncate(out.trim_end().len());
         (out, shown == total)
@@ -301,8 +324,11 @@ impl Log {
     /// Everything, for a terminal.
     pub fn full_text(&self) -> String {
         let mut out = String::new();
-        for (errors, title) in [(true, "Errors"), (false, "Warnings")] {
-            let lines = self.sorted(errors);
+        for (title, lines) in [
+            ("Errors", self.sorted(true)),
+            ("Warnings", self.sorted(false)),
+            ("Notes (nothing is wrong, though the PC logs them as errors or warnings)", self.notes_by_time()),
+        ] {
             if lines.is_empty() {
                 continue;
             }
@@ -374,7 +400,7 @@ mod tests {
     #[test]
     fn gravest_first() {
         let mut l = Log::default();
-        l.add(1, 4, "kernel", "a warning");
+        l.add(1, 4, "foo.service", "a warning");
         l.add(2, 3, "kernel", "an error");
         l.add(3, 0, "kernel", "panic");
         let t = l.qr_text(&head(), 1273);
@@ -403,9 +429,48 @@ mod tests {
     fn a_flood_keeps_a_bounded_list() {
         let mut l = Log::default();
         for i in 0..2000u64 {
-            l.add(i, 4, "kernel", &format!("message {}{}", (b'a' + (i % 26) as u8) as char, i % 977));
+            l.add(i, 3, "kernel", &format!("message {}{}", (b'a' + (i % 26) as u8) as char, i % 977));
         }
         assert_eq!(l.lines.len(), MAX_LINES);
-        assert!(l.more > 0);
+        let more = l.more;
+        assert!(more > 0);
+        // A flood of notes takes no room from the errors and is not counted
+        for i in 0..2000u64 {
+            l.add(i, 4, "kernel", &format!("remark {}{}", (b'a' + (i % 26) as u8) as char, i % 977));
+        }
+        assert_eq!((l.lines.len(), l.notes.len(), l.more), (MAX_LINES, MAX_LINES, more));
+    }
+
+    #[test]
+    fn notes_are_no_errors() {
+        let mut l = Log::default();
+        assert!(!l.add(1, 4, "kernel", "nvidia: loading out-of-tree module taints kernel."));
+        assert!(!l.add(2, 3, "kernel", "ACPI Error: Aborting method \\_SB.X due to previous error (AE_NOT_FOUND)"));
+        assert!(!l.add(3, 4, "kernel", "nvidia: loading out-of-tree module taints kernel."));
+        assert_eq!((l.lines.len(), l.notes.len(), l.notes[0].count), (0, 2, 2));
+        let t = l.qr_text(&head(), 858);
+        assert!(t.contains("No errors or warnings.") && !t.contains("nvidia"), "{t}");
+        assert!(t.ends_with("(2 harmless notes: zyvon-qr -t -y)"), "{t}");
+        let t = l.full_text();
+        assert!(t.contains("Notes (") && t.contains("nvidia: loading"), "{t}");
+        // A record of an earlier boot is sorted the same way
+        let mut all = l.lines.clone();
+        all.extend(l.notes.clone());
+        all.push(Line { at: 1.0, prio: 3, source: "kernel".into(), text: "I/O error, dev sda, sector 1".into(), count: 1 });
+        let old = Log::from_lines(all, 0);
+        assert_eq!((old.errors(), old.warnings(), old.notes.len()), (1, 0, 2));
+    }
+
+    #[test]
+    fn an_error_is_cut_after_the_warnings() {
+        let mut l = Log::default();
+        let long = format!("[drm:nv_drm_atomic_commit [nvidia_drm]] *ERROR* {} Flip event timeout on head 0", "x".repeat(60));
+        l.add(1, 3, "kernel", &long);
+        for i in 0..6 {
+            l.add(10 + i, 4, "foo.service", &format!("{} {}", (b'a' + i as u8) as char, "y".repeat(150)));
+        }
+        let t = l.qr_text(&head(), 858);
+        assert!(t.contains("Flip event timeout on head 0"), "{t}");
+        assert!(!t.contains("more:"), "{t}");
     }
 }

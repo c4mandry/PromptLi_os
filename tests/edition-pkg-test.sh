@@ -252,11 +252,27 @@ chk refresh-rate-hook "sh -n /etc/X11/Xsession.d/38zyvon-refresh && grep -q \"zy
 chk driver-build-jobs "( . /etc/dkms/framework.conf.d/zyvon.conf; [ \"\$parallel_jobs\" -ge 1 ] && [ \"\$parallel_jobs\" -le \"\$(nproc)\" ] )"
 chk wifi-tool "sh -n /usr/local/bin/zyvon-wifi && zyvon-wifi --help | grep -q \"zyvon-wifi join\""
 chk wifi-networkmanager "grep -q \"^ExecStartPre=-+/usr/local/bin/zyvon-wifi handover\" /etc/systemd/system/NetworkManager.service.d/zyvon-wifi.conf"
+echo ===NETWORK
+# GNOME and KDE bring NetworkManager: it then runs the network alone, and
+# systemd-networkd comes back when it goes. (The apt hook sees to both.)
+NW=/etc/systemd/system/multi-user.target.wants
+chk network-networkd "[ -L $NW/systemd-networkd.service ] && [ ! -e $NW/NetworkManager.service ]"
+apt-get install -y -qq network-manager >/tmp/t.log 2>&1; chk network-one-program "[ -e $NW/NetworkManager.service ] && [ ! -e $NW/systemd-networkd.service ]" || tail -5 /tmp/t.log
+apt-get purge -y -qq network-manager >/tmp/t.log 2>&1; chk network-comes-back "[ -L $NW/systemd-networkd.service ] && [ ! -e /var/lib/zyvon/networkmanager ]" || tail -5 /tmp/t.log
+echo ===DRIVERS-2
 [ "$ED" = 2 ] || chk video-decoding "[ -e /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so ] && [ -e /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so ]"
 # Firmware as new as the hardware, without what no PC needs.
 chk firmware-new "[ -e /lib/firmware/mediatek/WIFI_RAM_CODE_MT7902_1.bin ] && [ -e /lib/firmware/rtl_nic/rtl8127a-1.fw ] && dpkg-query -W firmware-iwlwifi | grep -q bpo13"
+chk firmware-sound "[ -s /lib/firmware/intel/sof-ipc4/ptl/sof-ptl.ri ] && [ -s /lib/firmware/intel/sof-ipc4/mtl/sof-mtl.ri ] && dpkg-query -W libc6 | grep -q 2[.]41- && ! grep -rqs forky /etc/apt"
 chk firmware-lean "! dpkg -s firmware-marvell-prestera >/dev/null 2>&1 && ! dpkg -s firmware-nvidia-tesla-535-gsp >/dev/null 2>&1"
 chk firmware-common "for p in amd-graphics intel-graphics nvidia-graphics iwlwifi realtek atheros mediatek brcm80211 misc-nonfree sof-signed; do dpkg -s firmware-\$p >/dev/null 2>&1 || exit 1; done"
+# NVIDIA's newest cards start with these files only; Debian's kernel does not
+# know them.
+if ls -d /lib/modules/*-zyvon >/dev/null 2>&1; then
+    chk firmware-rtx50 "[ -s /lib/firmware/nvidia/gb203/gsp/gsp-570.144.bin ] && [ -s /lib/firmware/nvidia/tu102/gsp/gsp-570.144.bin ]"
+else
+    chk firmware-nvidia-small "[ ! -e /lib/firmware/nvidia/gb203 ] && [ -s /lib/firmware/nvidia/tu102/gsp/gsp-535.113.01.bin ]"
+fi
 chk backports-quiet "apt-cache policy | grep -A1 trixie-backports | grep -q . || true; ! apt-get -s upgrade 2>/dev/null | grep -q \"^Inst.*bpo\""
 if ls -d /lib/modules/*-zyvon >/dev/null 2>&1; then
     ZK=$(basename "$(ls -d /lib/modules/*-zyvon | tail -1)")
@@ -280,9 +296,14 @@ chk live-boot-screen "lsinitramfs /boot/initrd.img-\$(ls /lib/modules | sort -V 
 chk no-build-paths "! grep -aqE \"/home/[a-z0-9_-]+/[.](cargo|rustup)\" /usr/local/bin/pkx /usr/local/bin/zyvon-install /usr/local/bin/zyvon-qr"
 chk no-boot-chooser "[ ! -e /usr/local/bin/zyvon-bootkey ] && [ ! -e /etc/systemd/system/zyvon-bootkey.service ]"
 chk grub-snippets "sh /etc/grub.d/01_zyvon > /tmp/g1 && grub-script-check /tmp/g1 && ZYVON_GRUB_CHECK=1 sh /etc/grub.d/02_zyvon_bootcheck > /tmp/g2 && grep -q save_env /tmp/g2 && grub-script-check /tmp/g2"
+# A kernel without a signature on a PC with Secure Boot: the screen says so.
+chk secure-boot-text "ZYVON_GRUB_CHECK=refused sh /etc/grub.d/02_zyvon_bootcheck > /tmp/g3 && grep -q \"Secure Boot is switched on\" /tmp/g3 && grep -q fwsetup /tmp/g3 && grub-script-check /tmp/g3 && ! grep -q \"Secure Boot is\" /tmp/g2"
 chk image-keeps-live "dpkg -s live-boot && [ ! -e /etc/initramfs-tools/conf.d/zyvon.conf ]"
 chk gpm-no-sleep "[ -x /usr/local/lib/zyvon/gpm-start ] && sh -n /usr/local/lib/zyvon/gpm-start && grep -qx ExecStart=/usr/local/lib/zyvon/gpm-start /etc/systemd/system/gpm.service.d/zyvon-fast.conf"
 chk timers-later "grep -qx OnBootSec=15min /etc/systemd/system/apt-daily.timer.d/zyvon-later.conf && grep -qx Persistent=false /etc/systemd/system/logrotate.timer.d/zyvon-later.conf"
+# What every start logged as an error although nothing was wrong.
+chk no-boot-errors "grep -qx -- \"-kernel.unprivileged_userns_clone = 1\" /etc/sysctl.d/50-bubblewrap.conf && [ \"\$(readlink /etc/systemd/system-generators/systemd-ssh-generator)\" = /dev/null ] && grep -qx ConfigurationDirectoryMode=0755 /etc/systemd/system/bluetooth.service.d/zyvon.conf && grep -q lib/zyvon/package-fixes /etc/apt/apt.conf.d/99zyvon-os-release"
+chk sound-rule "[ ! -e /usr/lib/udev/rules.d/90-alsa-restore.rules ] || udevadm verify /usr/lib/udev/rules.d/90-alsa-restore.rules"
 chk trim-on "[ \"\$(readlink /etc/systemd/system/fstrim.timer)\" != /dev/null ]"
 chk on-demand "[ ! -e /etc/systemd/system/multi-user.target.wants/polkit.service ] && [ ! -e /etc/systemd/user/default.target.wants/mpris-proxy.service ] && [ ! -e /etc/systemd/system/multi-user.target.wants/networking.service ]"
 chk migrate-quick "grep -q boot-stamp /usr/local/sbin/zyvon-migrate && sh -n /usr/local/sbin/zyvon-migrate"

@@ -190,20 +190,32 @@ lb config noauto \
 # ── Firmware: as new as the hardware ────────────────────
 # Debian 13's own is from April 2025: Wi-Fi, network and graphics chips
 # from after that did not start (MediaTek MT7902/MT7927, Realtek RTL8127,
-# Intel Panther Lake, …). backports has Debian's current files. Not for the
-# nouveau files: twice the size, and kernels fall back to the older ones.
+# Intel Panther Lake, …). backports has Debian's current files.
 mkdir -p config/archives
 echo "deb http://deb.debian.org/debian trixie-backports main contrib non-free non-free-firmware" \
     > config/archives/zyvon-backports.list.chroot
 cat > config/archives/zyvon-backports.pref.chroot << 'X'
-Package: firmware-nvidia-*
-Pin: release n=trixie-backports
-Pin-Priority: 50
-
 Package: firmware-*
 Pin: release n=trixie-backports
 Pin-Priority: 990
 X
+# The files for NVIDIA cards (nouveau) are 65 MB more there. zyvon's kernel
+# needs them: an RTX 50 card has no others, and its driver gave up at every
+# start. Debian's kernel knows neither these cards nor the new files.
+[ -n "${ZYVON_KERNEL_DEB:-}" ] || cat >> config/archives/zyvon-backports.pref.chroot << 'X'
+
+Package: firmware-nvidia-*
+Pin: release n=trixie-backports
+Pin-Priority: 50
+X
+
+# Intel's sound firmware is from January 2025 in both: a laptop with a later
+# processor had no sound and logged errors at every start, and many of 2024 and
+# 2025 missed the description of their speakers. This one package comes from
+# Debian's next release, and nothing else does.
+echo "deb http://deb.debian.org/debian forky non-free-firmware" > config/archives/zyvon-sound.list.chroot
+sed 's/Pin-Priority: 100$/Pin-Priority: 990/' "$SCRIPT_DIR_REPO/tools/drivers/zyvon-sound.pref" \
+    > config/archives/zyvon-sound.pref.chroot
 
 # ── Bootloader: no menu, zyvon branding ───────────────
 # Override the live-build templates so the ISO boots straight into
@@ -239,14 +251,41 @@ label live-failsafe
 	append @APPEND_LIVE_FAILSAFE@
 X
 
+# Where Secure Boot is on, GRUB refuses a kernel without a signature (zyvon's
+# own, in editions 1 and 4): then the screen says so and what to do, instead
+# of a menu in which nothing works.
 cat > config/bootloaders/grub-pc/grub.cfg << X
 set default=0
 set timeout=0
 
 menuentry "zyvon OS ${VERSION}" {
 	clear
-	linux	@KERNEL_LIVE@ @APPEND_LIVE@
-	initrd	@INITRD_LIVE@
+	if linux @KERNEL_LIVE@ @APPEND_LIVE@; then
+		initrd @INITRD_LIVE@
+	else
+		echo
+		clear
+		echo
+		if [ "\${lockdown}" = "y" ]; then
+			echo "  zyvon OS does not start: Secure Boot is switched on in this PC."
+			echo
+			echo "  Secure Boot only lets Linux start that has Microsoft's signature, and"
+			echo "  the kernel of zyvon's ${EDITION_NAME} edition has none. Switch Secure Boot off in"
+			echo "  the PC's settings (often under Boot or Security), save, and start from"
+			echo "  this stick again. The Server and Stable editions start with it on."
+			echo
+			echo "  Press Esc: the PC's settings open."
+			sleep --interruptible 86400
+			fwsetup
+		else
+			echo "  This stick cannot be read to the end. Write the image to it again, or"
+			echo "  to another one."
+			echo
+			echo "  Press Esc: the PC starts again."
+			sleep --interruptible 86400
+		fi
+		reboot
+	fi
 }
 X
 
@@ -744,6 +783,7 @@ fi
 install -D -m 755 "$QR_SRC" "$INCLUDES/usr/local/bin/zyvon-qr"
 install -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-recovery" "$INCLUDES/usr/local/bin/zyvon-recovery"
 install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-repair" "$INCLUDES/usr/local/lib/zyvon/repair"
+install -D -m 755 "$SCRIPT_DIR_REPO/tools/zyvon-package-fixes" "$INCLUDES/usr/local/lib/zyvon/package-fixes"
 # zyvon-boot-tune puts these into the initramfs of an installed system.
 for f in hook init-top init-bottom panic; do
     install -D -m 755 "$SCRIPT_DIR_REPO/tools/initramfs/$f" "$INCLUDES/usr/local/lib/zyvon/initramfs/$f"
@@ -908,7 +948,7 @@ fi
 X
 chmod +x "$INCLUDES/usr/local/bin/zyvon-os-release-restore"
 cat > "$INCLUDES/etc/apt/apt.conf.d/99zyvon-os-release" << 'X'
-DPkg::Post-Invoke {"/usr/local/bin/zyvon-os-release-restore || true";};
+DPkg::Post-Invoke {"/usr/local/bin/zyvon-os-release-restore || true"; "/usr/local/lib/zyvon/package-fixes || true";};
 X
 cat > "$INCLUDES/usr/lib/systemd/system/zyvon-os-release.service" << 'X'
 [Unit]
@@ -1095,6 +1135,27 @@ vm.page-cluster = 0
 #  the login prompt and of command output; they stay in dmesg/journal)
 kernel.printk = 3 4 1 3
 X
+
+# ── No errors at boot where nothing is wrong ──
+# bubblewrap (Flatpak, GNOME and KDE bring it) sets a switch that only
+# Debian's kernels have; with zyvon's kernel that was an error at every boot.
+# This file has the name of the package's own and so takes its place.
+cat > "$INCLUDES/etc/sysctl.d/50-bubblewrap.conf" << 'X'
+# zyvon OS: instead of bubblewrap's own file. Debian's kernels have this
+# switch, zyvon's does without it: the "-" says that both are fine.
+-kernel.unprivileged_userns_clone = 1
+X
+# bluez's unit asks for another mode of /etc/bluetooth than its package gives.
+mkdir -p "$INCLUDES/etc/systemd/system/bluetooth.service.d"
+cat > "$INCLUDES/etc/systemd/system/bluetooth.service.d/zyvon.conf" << 'X'
+[Service]
+# zyvon: the mode that /etc/bluetooth has (systemd warned about another one)
+ConfigurationDirectoryMode=0755
+X
+# systemd offers SSH to the host of a virtual machine and to containers, even
+# where SSH is off, and reports an error in every machine without that line.
+mkdir -p "$INCLUDES/etc/systemd/system-generators"
+ln -sfn /dev/null "$INCLUDES/etc/systemd/system-generators/systemd-ssh-generator"
 
 # ── Memory: compressed swap in RAM, and no freezes when it runs out ──
 # zram: memory that programs hold but do not touch shrinks to about a third
@@ -1459,6 +1520,9 @@ esac
 
 # ── 8. Identity: os-release, dpkg vendor ──────────────────────
 [ -x /usr/local/bin/zyvon-os-release-restore ] && /usr/local/bin/zyvon-os-release-restore
+
+# Mistakes in the files of Debian packages; apt sees to it from now on.
+[ -x /usr/local/lib/zyvon/package-fixes ] && /usr/local/lib/zyvon/package-fixes
 
 # ── 9. tmpfiles: the installer wrote real line breaks ─────────
 # Installs made before 1.41.1/2.5.1/3.5.1/4.6.1 have "FONT=..." on its own line in
@@ -2924,6 +2988,11 @@ esac
 if [ ! -e "$HOME/.config/zyvon/tips-off" ] && [ ! -e /etc/zyvon/tips-off ] \
    && [ ! -e "$HOME/.hushlogin" ]; then
     cat /etc/zyvon/tips 2>/dev/null
+    # On the USB stick
+    if [ -d /run/live/medium ] && [ -d /sys/firmware/efi ]; then
+        printf '%s\n' "  zyvon is on this PC's disk, but the PC does not start it any more (after a" \
+            "  BIOS update, say):  sudo zyvon-boot-tune efi --repair" ""
+    fi
 fi
 X
 chmod +x "$INCLUDES/etc/zyvon/autostart.d/20-tips.sh"
@@ -3557,6 +3626,9 @@ FB
     /usr/local/bin/zyvon-boot setup || echo "[!] zyvon-boot setup failed"
 fi
 
+# Mistakes in the files of Debian packages (apt runs this later on).
+/usr/local/lib/zyvon/package-fixes
+
 # Boot-speed defaults that suit every machine and the live USB too: gpm
 # without its 1 s sleep, daily/weekly jobs 15 min after boot (never during
 # it), polkit on demand, no ifupdown with nothing to bring up, no per-login
@@ -3686,7 +3758,8 @@ UPDATE_SIZE=0
 UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/system/ssh.service.d \
   etc/sysctl.d/90-zyvon.conf etc/systemd/network/05-zyvon-virtual.network \
   etc/systemd/zram-generator.conf etc/systemd/system/earlyoom.service.d etc/tmpfiles.d/zyvon-memory.conf \
-  etc/modprobe.d/zyvon-pcspkr.conf \
+  etc/modprobe.d/zyvon-pcspkr.conf etc/sysctl.d/50-bubblewrap.conf \
+  etc/systemd/system/bluetooth.service.d/zyvon.conf etc/systemd/system-generators/systemd-ssh-generator \
   etc/sudoers.d/zyvon-tty etc/profile.d/zyvon-ssh-agent.sh etc/ssh/ssh_config.d/zyvon.conf \
   etc/systemd/system/serial-getty@.service.d/zyvon-present.conf \
   usr/share/consolefonts/zyvon16.psf.gz \
@@ -3712,6 +3785,7 @@ UPDATE_PATHS="opt/zyvon etc/zyvon/autostart.d etc/zyvon/bashrc etc/systemd/syste
   etc/systemd/system/zyvon-boot-tune.timer etc/systemd/system/timers.target.wants/zyvon-boot-tune.timer \
   etc/systemd/system.conf.d/zyvon-boot.conf \
   usr/local/bin/zyvon-qr usr/local/bin/zyvon-recovery usr/local/lib/zyvon/repair usr/local/lib/zyvon/initramfs \
+  usr/local/lib/zyvon/package-fixes \
   etc/systemd/system/zyvon-bootscreen.service etc/systemd/system/zyvon-bootscreen-end.service \
   etc/systemd/system/zyvon-recovery.service \
   etc/systemd/system/sysinit.target.wants/zyvon-bootscreen.service \

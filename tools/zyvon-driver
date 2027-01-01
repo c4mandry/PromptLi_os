@@ -31,7 +31,7 @@ set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=1.0.0
+VERSION=1.1.0
 
 # NVIDIA's own repositories (Debian's 550 driver is from April 2025 and does
 # not build for new kernels). The ids are NVIDIA's list of supported chips
@@ -367,9 +367,11 @@ find_machine() {
 }
 
 # Firmware the kernel asked for and did not get, when Debian has it (in the
-# release or in backports). Optional files nobody ships are not a problem.
+# release, in backports, or the one package below). Optional files nobody ships
+# are not a problem. Intel's sound driver lists its files in lines of its own.
 find_firmware() {
-    klog 2>/dev/null | sed -nE 's/.*(Direct firmware load for|firmware: failed to load) ([^ ]+).*/\2/p' | sort -u > "$T/fw"
+    klog 2>/dev/null | sed -nE -e 's/.*(Direct firmware load for|firmware: failed to load) ([^ ]+).*/\2/p' \
+        -e 's/.*: +(Firmware|Topology) file: +([^ ]+)$/\2/p' | sort -u > "$T/fw"
     [ -s "$T/fw" ] || return 0
     _pk=$(firmware_packages < "$T/fw" | sort -u | paste -sd' ' -)
     [ -n "$_pk" ] || return 0
@@ -380,7 +382,7 @@ find_firmware() {
 firmware_packages() {
     : > "$T/fwhit"
     _cd=/var/cache/zyvon; root && mkdir -p "$_cd" 2>/dev/null || _cd=$T
-    for _s in trixie-backports trixie; do
+    for _s in forky trixie-backports trixie; do
         _c="$_cd/firmware-$_s.gz"
         [ -s "$_c" ] && [ -z "$(find "$_c" -mtime +7 2>/dev/null)" ] && continue
         curl -sf --max-time 20 -o "$_c.new" "http://deb.debian.org/debian/dists/$_s/non-free-firmware/Contents-all.gz" 2>/dev/null \
@@ -389,12 +391,13 @@ firmware_packages() {
     done
     while IFS= read -r _f; do
         [ -e "/lib/firmware/$_f" ] || [ -e "/lib/firmware/$_f.xz" ] || [ -e "/lib/firmware/$_f.zst" ] && continue
-        for _s in trixie trixie-backports; do
+        for _s in trixie trixie-backports forky; do
             _p=$(zcat "$_cd/firmware-$_s.gz" 2>/dev/null | awk -v f="$_f" '
                 { n = $1; sub(/^(usr\/)?lib\/firmware\//, "", n) } n == f || n == f ".xz" || n == f ".zst" { p = $NF; sub(/.*\//, "", p); print p; exit }')
             [ -n "$_p" ] || continue
+            [ "$_s" != forky ] || [ "$_p" = firmware-sof-signed ] || continue
             echo "$_f" >> "$T/fwhit"
-            [ "$_s" = trixie-backports ] && _p="$_p/trixie-backports"
+            [ "$_s" = trixie ] || _p="$_p/$_s"
             printf '%s\n' "$_p"; break
         done
     done
@@ -471,6 +474,14 @@ lists_fresh() { [ -n "$(find /var/lib/apt/lists -maxdepth 1 -name '*_InRelease' 
 backports() {
     grep -rqsE '^[^#]*trixie-backports' /etc/apt/sources.list /etc/apt/sources.list.d && return 0
     install -m 644 "$SHARE/zyvon-backports.sources" /etc/apt/sources.list.d/zyvon-backports.sources || return 1
+    apt_do "package lists" update
+}
+# Intel's sound firmware of Debian 13 is from January 2025, and backports has
+# none: laptops that came after it get it from Debian's next release. Nothing
+# else comes from there (zyvon-sound.pref).
+next_release() {
+    install -m 644 "$SHARE/zyvon-sound.pref" /etc/apt/preferences.d/zyvon-sound.pref \
+        && install -m 644 "$SHARE/zyvon-sound.sources" /etc/apt/sources.list.d/zyvon-sound.sources || return 1
     apt_do "package lists" update
 }
 remember() { mkdir -p "$STATE"; for _p in "$@"; do grep -qxs -- "$_p" "$STATE/packages" || printf '%s\n' "$_p" >> "$STATE/packages"; done; }
@@ -701,6 +712,7 @@ install_plain() {
     [ -n "$_pk" ] || return 0
     _la=$(awk -F'|' -v i="$1" '$2 == i { print $3; exit }' "$T/list")
     case "$_pk" in *trixie-backports*) backports || return 1 ;; esac
+    case "$_pk" in */forky*) next_release || return 1 ;; esac
     case "$_pk" in *-dkms*) ensure_headers || return 1 ;; esac
     _rec=--no-install-recommends; [ "$1" = printer ] && _rec=""
     # shellcheck disable=SC2086

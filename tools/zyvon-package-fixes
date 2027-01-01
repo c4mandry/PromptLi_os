@@ -1,0 +1,140 @@
+#!/bin/sh
+# package-fixes — put right what Debian's packages bring along: mistakes in
+# their files, and a second program that runs the network. apt runs this
+# whenever it has changed something (/etc/apt/apt.conf.d/99zyvon-os-release),
+# zyvon-migrate after every update and half a minute after every boot.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# ── Files that Debian has corrected only in a later version ───────────
+# In place: the package's next version brings its own file again.
+files() {
+    # alsa-utils 1.2.14: two lines jump to "alsa_restore_std", and the line
+    # they mean is called "alsa_restore_go", like another one before it. udev
+    # complained four times at every boot, and a second sound card (a USB
+    # headset, a monitor) got the volume of the first one.
+    f=/usr/lib/udev/rules.d/90-alsa-restore.rules
+    if grep -qs '^GOTO="alsa_restore_std"' "$f" && ! grep -q '^LABEL="alsa_restore_std"' "$f"; then
+        sed -i '0,/^LABEL="alsa_restore_go"$/! s/^LABEL="alsa_restore_go"$/LABEL="alsa_restore_std"/' "$f"
+    fi
+}
+
+# ── One program runs the network, not two ─────────────────────────────
+# zyvon has systemd-networkd. GNOME and KDE bring NetworkManager, and Debian
+# switches it on beside it: both set up the same cable and undo each other's
+# settings (hundreds of messages at every boot), and programs that ask
+# NetworkManager hear that there is no internet. So networkd is off while
+# NetworkManager is on, and comes back when that is gone or switched off.
+# From the next start on: the connection in use (an SSH login) stays.
+W=/etc/systemd/system
+N=/etc/systemd/network
+CABLES=$N/10-wired.network.d/zyvon-networkmanager.conf
+PROFILE=/etc/NetworkManager/system-connections/zyvon-wired.nmconnection
+MARK=/var/lib/zyvon/networkmanager    # what was changed here for it
+
+manager_on() {
+    [ -x /usr/sbin/NetworkManager ] && [ -e $W/multi-user.target.wants/NetworkManager.service ] &&
+        [ ! -L $W/NetworkManager.service ]      # (a link here: masked)
+}
+# May NetworkManager have the cables (or did you tell it to keep off them)?
+manager_may() {
+    [ ! -d ${CABLES%/*} ] && ! grep -rhsE '^[[:space:]]*unmanaged-devices' /etc/NetworkManager |
+        grep -qE 'type:ethernet|interface-name:=?~?e|[=,;][[:space:]]*\*'
+}
+# 10-wired.network as zyvon made it (every cable gets its address from the
+# router) is what NetworkManager does by itself.
+cable_as_made() {
+    [ "$(sed 's/[[:space:]]*$//; /^$/d; /^[#;]/d' $N/10-wired.network 2>/dev/null | tr '\n' ' ')" = \
+        "[Match] Type=ether [Network] DHCP=yes [DHCP] RouteMetric=10 " ]
+}
+# With settings of your own in it (a fixed address, name servers) they go
+# along, as a profile. Where one is not known here, all stays as it is.
+cable_along() {
+    [ -s $N/10-wired.network ] || return 1
+    # (from last time, and maybe changed by you since)
+    [ -z "$(find $PROFILE -newer $N/10-wired.network 2>/dev/null)" ] || return 0
+    _p=$(awk '
+        function no() { bad = 1; exit }
+        function v4(a) { return a ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ }
+        function v6(a) { return a ~ /:.*:/ && a ~ /^[0-9a-fA-F:]+$/ }
+        function yes(a) { return a ~ /^(yes|true|on|1)$/ }
+        { sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "") }
+        /^$/ || /^[#;]/ { next }
+        /^\[/ { part = $0; next }
+        !/=/ { no() }
+        { k = $0; sub(/[ \t]*=.*/, "", k); v = $0; sub(/^[^=]*=[ \t]*/, "", v); k = part k }
+        k == "[Match]Type" && v == "ether" { next }
+        k == "[Match]Name" && v ~ /^[A-Za-z0-9._-]+$/ { card = v; next }
+        k == "[Match]MACAddress" && v ~ /^[0-9a-fA-F:]+$/ { mac = v; next }
+        k == "[Network]Description" || k ~ /^\[(DHCP|DHCPv4|IPv6AcceptRA|Route)\](RouteMetric|Metric)$/ { next }
+        k == "[Network]DHCP" { if (yes(v) || v == "ipv4") dhcp = 1; else if (v !~ /^(no|false|off|0)$/) no(); next }
+        k == "[Network]IPv6AcceptRA" { ra = yes(v) ? 1 : 2; next }
+        k ~ /^\[(DHCP|DHCPv4)\]UseDNS$/ { if (!yes(v)) o4 = "ignore-auto-dns=true\n"; next }
+        k ~ /^\[(DHCPv6|IPv6AcceptRA)\]UseDNS$/ { if (!yes(v)) o6 = "ignore-auto-dns=true\n"; next }
+        k == "[Network]Address" || k == "[Address]Address" {
+            a = v; if (sub(/\/[0-9]+$/, "", a) != 1) no()
+            if (v4(a)) a4 = a4 "address" ++n4 "=" v "\n"; else if (v6(a)) a6 = a6 "address" ++n6 "=" v "\n"; else no()
+            next }
+        k == "[Network]Gateway" || k == "[Route]Gateway" {
+            if (v4(v) && !g4) g4 = "gateway=" v "\n"; else if (v6(v) && !g6) g6 = "gateway=" v "\n"; else no()
+            next }
+        k == "[Network]DNS" {
+            m = split(v, d, /[ \t]+/)
+            for (i = 1; i <= m; i++) if (v4(d[i])) d4 = d4 d[i] ";"; else if (v6(d[i])) d6 = d6 d[i] ";"; else no()
+            next }
+        k == "[Network]Domains" {
+            m = split(v, d, /[ \t]+/)
+            for (i = 1; i <= m; i++) if (d[i] ~ /^[A-Za-z0-9._-]+$/) search = search d[i] ";"; else no()
+            next }
+        { no() }
+        END {
+            if (bad || !(dhcp || n4) || (g4 && !n4) || (g6 && !n6)) exit 1
+            printf "[connection]\nid=Wired\nuuid=%s\ntype=ethernet\nautoconnect-priority=10\n", uuid
+            if (card) printf "interface-name=%s\n", card; else if (!n4 && !n6) print "multi-connect=3"
+            printf "\n[ethernet]\n"; if (mac) printf "mac-address=%s\n", mac
+            printf "\n[ipv4]\nmethod=%s\n%s%s", (dhcp ? "auto" : "manual"), a4, g4
+            if (d4) printf "dns=%s\n", d4; if (search) printf "dns-search=%s\n", search; printf "%s", o4
+            printf "\n[ipv6]\nmethod=%s\n%s%s", (ra != 2 ? "auto" : n6 ? "manual" : "link-local"), a6, g6
+            if (d6) printf "dns=%s\n", d6; printf "%s", o6
+        }' uuid="$(cat /proc/sys/kernel/random/uuid)" $N/10-wired.network) || return 1
+    mkdir -p ${PROFILE%/*}
+    ( umask 077; { echo "# From /etc/systemd/network/10-wired.network (zyvon)"; printf '%s\n' "$_p"; } > $PROFILE.new ) &&
+        mv -f $PROFILE.new $PROFILE
+}
+# Does networkd run something else here: a bridge, a VPN, containers?
+networkd_has_more() {
+    for f in $N/*.network $N/*.netdev /run/systemd/network/*.network /run/systemd/network/*.netdev \
+             /etc/netplan/* /etc/systemd/nspawn/* /var/lib/machines/*; do
+        case "$f" in */05-zyvon-virtual.network|*/10-wired.network) continue ;; esac
+        [ ! -e "$f" ] || return 0
+    done
+    return 1
+}
+network() {
+    if manager_on; then
+        # Once: what you change afterwards is up to you.
+        [ ! -e $MARK ] && [ -L $W/multi-user.target.wants/systemd-networkd.service ] && manager_may || return 0
+        cable_as_made || cable_along || return 0
+        mkdir -p ${MARK%/*}
+        if networkd_has_more; then
+            mkdir -p ${CABLES%/*}
+            printf '%s\n' '# zyvon: NetworkManager has the cables, networkd the rest of what is set up here.' \
+                '[Link]' 'Unmanaged=yes' > $CABLES && echo cables > $MARK
+        else
+            systemctl --quiet disable systemd-networkd.service systemd-networkd.socket 2>/dev/null &&
+                echo networkd > $MARK
+        fi && echo "zyvon: from the next start on NetworkManager runs the wired network (until now: systemd-networkd)"
+    elif [ -e $MARK ]; then
+        rm -f $CABLES; rmdir ${CABLES%/*} 2>/dev/null
+        [ "$(cat $MARK)" = cables ] ||
+            systemctl --quiet enable systemd-networkd.service systemd-networkd.socket 2>/dev/null || return 0
+        rm -f $MARK
+        # Gone already? Then the cable needs an address now.
+        systemctl --quiet is-active NetworkManager.service 2>/dev/null ||
+            systemctl --quiet --no-block restart systemd-networkd.service 2>/dev/null
+        echo "zyvon: systemd-networkd runs the wired network again (NetworkManager is off)"
+    fi
+}
+
+files
+network
+exit 0

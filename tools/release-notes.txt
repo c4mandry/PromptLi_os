@@ -1,10 +1,8 @@
-Boot screen: black, with the zyvon logo and a QR code in the middle instead of the log. The code holds the errors and warnings of the start as plain text: a phone reads it without internet. Nothing waits for it, it goes when the login comes
-`zyvon-qr -t` shows the code of the latest start again, `zyvon-qr -t -y` the errors and warnings as text, `zyvon-qr -t -Y` writes all logs of the start to files and tells you the directory
-`zyvon-qr -l` lists the starts with their date and boot ID (`-l 5`: the newest five), `zyvon-qr -o <boot ID>` shows any of them, with `-y` and `-Y` as well
-The PC starts zyvon at once, without a boot chooser. The only one left is the PC's own (F8, F9, F12 or whatever key it has)
-`zyvon-recovery` asks for your password and restarts into the recovery screen: check and repair, start another kernel or another system, a text login, the firmware settings, a command line
-A start that goes so wrong that you could not use zyvon opens the recovery screen by itself, with the QR code in the top right corner. After two starts that did not get to the login, the kernel before the newest one is taken
-Faster start on several processor cores, without waiting for devices that the start does not need. On a hard disk the files of the start are read ahead in one go: 5 s instead of 12 s to the login on a slow laptop disk, 1.5 s instead of 2.3 s on an SSD (measured on test machines, from Linux on)
-duxdm 0.3.0: the login is a box in the middle of the screen. Your default desktop starts right after the password, Ctrl+Y shows the list, and if there is only one desktop, that one starts. The default is in ~/.config/duxdm/config; D in the list sets it
-GNOME starts from duxdm now. After a logout the login is back at once, also with LeftWM's Mod+Shift+X, and only asks for the password
-While duxdm is switched on, another login manager that is installed too (GDM, SDDM, ...) stays off. `sudo systemctl disable duxdm` hands the login back to it
+Clean starts: on a PC where nothing is wrong, the QR code says "No errors or warnings." What Linux and its drivers log as errors on healthy PCs too (quirks of the firmware, greetings of drivers) no longer counts; `zyvon-qr -t -y` lists it at the end, as notes
+Fixed where they came from, errors that every start logged: udev's complaints about the sound rule, a setting that the zyvon kernel does not have, systemd's SSH helper in virtual machines, the mode of Bluetooth's directory
+GNOME and KDE: two programs ran the same network cable, and apps could believe that there is no internet. From the next start on only NetworkManager does it. A fixed address of yours goes along, and zyvon's own network service comes back when NetworkManager is removed
+Secure Boot: Fun and Fast cannot start while it is on. The screen says so now and what to do, and Esc opens the PC's settings; before, there was a menu in which nothing worked. Server and Stable start with it on
+A PC that forgets its boot entries, after a BIOS update for example, still finds zyvon. Where the PC's boot menu would list zyvon twice because of that (ASUS, MSI, Gigabyte, ASRock), the USB stick brings it back: `sudo zyvon-boot-tune efi --repair`
+New images bring firmware that was missing: sound for laptops with Intel's newest processors and for many more from 2024 and 2025, and the open driver starts NVIDIA's RTX 50 cards (Fun and Fast). On an installed system: `sudo zyvon-driver install`
+A second sound card (a USB headset, a monitor) no longer gets the volume of the first one
+duxdm 0.3.1: frees the graphics card before X starts, where NVIDIA's driver waited three seconds and logged "Flip event timeout". If i3 is the only desktop, it starts right after the password
