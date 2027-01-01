@@ -61,6 +61,12 @@ pub fn cmdline() -> String {
     fs::read_to_string("/proc/cmdline").unwrap_or_default().trim().to_string()
 }
 
+/// GRUB took the initramfs from before the last update, because the new one
+/// had not come up twice in a row (/etc/grub.d/11_zyvon_before).
+pub fn start_files_before() -> bool {
+    cmdline().split_whitespace().any(|w| w == "zyvon.before")
+}
+
 pub fn kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string()
 }
@@ -267,10 +273,29 @@ pub fn systemd_lines(on: bool) {
 pub fn write_atomic(path: &std::path::Path, text: &str, mode: u32) -> std::io::Result<()> {
     let tmp = path.with_extension("new");
     let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    drop(f);
-    fs::rename(&tmp, path)
+    let write = || {
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        drop(f);
+        fs::rename(&tmp, path)
+    };
+    // (a full disk takes the name, and then not the text)
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// What the file system of `path` still takes from programs that do not run
+/// as root: MB, and new files.
+pub fn free(path: &str) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    // btrfs does not count files.
+    let files = if s.f_files == 0 { u64::MAX } else { s.f_favail };
+    Some((s.f_bavail.saturating_mul(s.f_frsize) >> 20, files))
 }
 
 /// The numeric ID of a group (static binary: no NSS, zyvon's groups are in
