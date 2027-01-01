@@ -242,6 +242,9 @@ const SERVICES: &[(&str, &str)] = &[
     // In a virtual machine: its line to the host is not there
     ("systemd-ssh-generator", "*AF_VSOCK*"),
     ("*", "/usr/lib/systemd/system-generators/systemd-ssh-generator failed with exit status 1."),
+    // and this one goes while the PC is on, when zyvon's update switches it off
+    ("systemd", "sshd-unix-local.socket: Socket unit configuration has changed *"),
+    ("systemd", "sshd-vsock.socket: Socket unit configuration has changed *"),
     // A sound card that has no saved volume yet
     ("systemd-udevd", "*: Process '/usr/sbin/alsactl * restore *' failed with exit code 99."),
     // The PC was switched off without being shut down; the log begins anew
@@ -440,6 +443,7 @@ mod tests {
             ("dbus-broker-launch", "Activation request for 'org.bluez' failed."),
             ("systemd-ssh-generator", "Failed to query local AF_VSOCK CID: Cannot assign requested address"),
             ("(sd-exec-", "/usr/lib/systemd/system-generators/systemd-ssh-generator failed with exit status 1."),
+            ("systemd", "sshd-unix-local.socket: Socket unit configuration has changed while unit has been running, no open socket file descriptor left. The socket unit is not functional until restarted."),
             ("udisks2.service", "Error probing device: Error sending ATA command IDENTIFY PACKET DEVICE to '/dev/sr0': Unexpected sense data returned:\n0000: f0 00"),
             ("systemd-udevd.service", "controlC0: Process '/usr/sbin/alsactl -E HOME=/run/alsa -E XDG_RUNTIME_DIR=/run/alsa/runtime restore 0' failed with exit code 99."),
         ] {
@@ -448,6 +452,7 @@ mod tests {
         for (source, text) in [
             ("systemd", "Failed to start cups.service - CUPS Scheduler."),
             ("systemd", "foo.service: Failed with result 'exit-code'."),
+            ("systemd", "docker.socket: Socket unit configuration has changed while unit has been running, no open socket file descriptor left. The socket unit is not functional until restarted."),
             ("systemd", "Timed out waiting for device dev-disk-by\\x2duuid-1.device - /dev/disk/by-uuid/1."),
             ("systemd-sysctl", "Couldn't write '1' to 'vm/x', ignoring: Permission denied"),
             ("systemd-udevd.service", "sda: Process '/usr/bin/x' failed with exit code 1."),

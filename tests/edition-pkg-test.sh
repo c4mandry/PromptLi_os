@@ -263,10 +263,12 @@ echo ===DRIVERS-2
 [ "$ED" = 2 ] || chk video-decoding "[ -e /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so ] && [ -e /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so ]"
 # Firmware as new as the hardware, without what no PC needs.
 chk firmware-new "[ -e /lib/firmware/mediatek/WIFI_RAM_CODE_MT7902_1.bin ] && [ -e /lib/firmware/rtl_nic/rtl8127a-1.fw ] && dpkg-query -W firmware-iwlwifi | grep -q bpo13"
+# The firmware reads this from the stick: nothing large that only comes into use later
+chk live-initramfs "lsinitramfs /boot/initrd.img-* > /tmp/li && grep -q usr/bin/zyvon-qr /tmp/li && grep -q /nvme /tmp/li && ! grep -qE \"firmware/nvidia|nouveau\" /tmp/li && test \$(stat -c %s /boot/initrd.img-*) -lt 80000000"
 chk firmware-sound "[ -s /lib/firmware/intel/sof-ipc4/ptl/sof-ptl.ri ] && [ -s /lib/firmware/intel/sof-ipc4/mtl/sof-mtl.ri ] && dpkg-query -W libc6 | grep -q 2[.]41- && ! grep -rqs forky /etc/apt"
 chk firmware-lean "! dpkg -s firmware-marvell-prestera >/dev/null 2>&1 && ! dpkg -s firmware-nvidia-tesla-535-gsp >/dev/null 2>&1"
 chk firmware-common "for p in amd-graphics intel-graphics nvidia-graphics iwlwifi realtek atheros mediatek brcm80211 misc-nonfree sof-signed; do dpkg -s firmware-\$p >/dev/null 2>&1 || exit 1; done"
-# NVIDIA's newest cards start with these files only; Debian's kernel does not
+# The newest NVIDIA cards start with these files only; the Debian kernel does not
 # know them.
 if ls -d /lib/modules/*-zyvon >/dev/null 2>&1; then
     chk firmware-rtx50 "[ -s /lib/firmware/nvidia/gb203/gsp/gsp-570.144.bin ] && [ -s /lib/firmware/nvidia/tu102/gsp/gsp-570.144.bin ]"
