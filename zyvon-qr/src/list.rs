@@ -99,7 +99,7 @@ pub fn import() -> i32 {
             log,
             ..Record::default()
         };
-        if let Err(e) = r.save() {
+        if let Err(e) = r.save_in(&record::dir()) {
             eprintln!("zyvon-qr: cannot write {}: {e}", record::dir().display());
             return 1;
         }

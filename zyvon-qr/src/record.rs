@@ -7,11 +7,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const DIR: &str = "/var/lib/zyvon/qr";
+/// While the disk takes nothing (it is full, or read-only): in memory.
+const SPARE: &str = "/run/zyvon/qr";
 const KEEP: usize = 100;
 
 /// Where the records are (the tests have their own place).
 pub fn dir() -> PathBuf {
     std::env::var_os("ZYVON_QR_DIR").map_or_else(|| DIR.into(), PathBuf::from)
+}
+
+fn spare() -> Option<PathBuf> {
+    std::env::var_os("ZYVON_QR_DIR").is_none().then(|| SPARE.into())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -146,10 +152,22 @@ impl Record {
         }
     }
 
-    /// Write it (root, once / is writable). Readable for administrators:
-    /// group sudo, like everything else they may see.
+    /// Write it (root), onto the disk or else into memory. Readable for
+    /// administrators: group sudo, like everything else they may see.
     pub fn save(&self) -> std::io::Result<()> {
-        self.save_in(&dir())
+        self.save_to(&dir(), spare().as_deref())
+    }
+
+    fn save_to(&self, disk: &Path, spare: Option<&Path>) -> std::io::Result<()> {
+        let saved = self.save_in(disk);
+        let Some(spare) = spare else { return saved };
+        match saved {
+            Ok(()) => {
+                let _ = fs::remove_file(spare.join(&self.id));
+                Ok(())
+            }
+            Err(e) => self.save_in(spare).map_err(|_| e),
+        }
     }
 
     pub fn save_in(&self, dir: &Path) -> std::io::Result<()> {
@@ -186,16 +204,31 @@ fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+fn read(path: &Path) -> Option<Record> {
+    Record::parse(&String::from_utf8_lossy(&fs::read(path).ok()?))
+}
+
+/// The record of this boot, if there is one yet.
+pub fn of(id: &str) -> Option<Record> {
+    spare().and_then(|d| read(&d.join(id))).or_else(|| read(&dir().join(id)))
+}
+
 /// All boots, newest first.
-pub fn all_in(dir: &Path) -> std::io::Result<Vec<Record>> {
-    let mut v: Vec<Record> =
-        files(dir)?.iter().filter_map(|p| Record::parse(&String::from_utf8_lossy(&fs::read(p).ok()?))).collect();
+fn all_in(disk: &Path, spare: Option<&Path>) -> std::io::Result<Vec<Record>> {
+    let load = |dir: &Path| Ok(files(dir)?.iter().filter_map(|p| read(p)).collect::<Vec<_>>());
+    let mut v = spare.and_then(|d| load(d).ok()).unwrap_or_default();
+    match load(disk) {
+        // What is in memory is newer than what the disk has of that boot.
+        Ok(old) => v = old.into_iter().filter(|r| v.iter().all(|s| s.id != r.id)).chain(v.iter().cloned()).collect(),
+        Err(e) if v.is_empty() => return Err(e),
+        Err(_) => {}
+    }
     v.sort_by(|a, b| b.started.cmp(&a.started).then(a.id.cmp(&b.id)));
     Ok(v)
 }
 
 pub fn all() -> std::io::Result<Vec<Record>> {
-    all_in(&dir())
+    all_in(&dir(), spare().as_deref())
 }
 
 /// Forget the oldest boots beyond `KEEP`.
@@ -257,8 +290,35 @@ mod tests {
             sample(c, t).save_in(&dir).unwrap();
         }
         fs::write(dir.join("notes"), "x").unwrap();
-        let ids: Vec<char> = all_in(&dir).unwrap().iter().map(|r| r.id.chars().next().unwrap()).collect();
-        assert_eq!(ids, ['b', 'c', 'a']);
+        let ids = |v: Vec<Record>| -> String { v.iter().filter_map(|r| r.id.chars().next()).collect() };
+        assert_eq!(ids(all_in(&dir, None).unwrap()), "bca");
         fs::remove_dir_all(&dir).unwrap();
+        assert!(all_in(&dir, None).is_err());
+    }
+
+    #[test]
+    fn a_disk_that_takes_nothing() {
+        let top = std::env::temp_dir().join(format!("zyvon-qr-test-spare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let (disk, mem) = (top.join("disk"), top.join("mem"));
+        sample('a', 10).save_to(&disk, Some(&mem)).unwrap();
+        // From here on the disk refuses: a directory is in the file's place.
+        let r = sample('b', 20);
+        fs::create_dir_all(disk.join(&r.id).join("x")).unwrap();
+        r.save_to(&disk, Some(&mem)).unwrap();
+        assert!(mem.join(&r.id).is_file() && !disk.join(&r.id).with_extension("new").exists());
+        assert!(r.save_to(&disk, None).is_err());
+        let started = |v: Vec<Record>| v.iter().map(|r| r.started).collect::<Vec<_>>();
+        assert_eq!(started(all_in(&disk, Some(&mem)).unwrap()), [20, 10]);
+        assert_eq!(started(all_in(&top.join("none"), Some(&mem)).unwrap()), [20]);
+        // And now it takes it: only once, and the newer one.
+        fs::remove_dir_all(disk.join(&r.id)).unwrap();
+        r.save_in(&disk).unwrap();
+        sample('b', 30).save_in(&mem).unwrap();
+        assert_eq!(started(all_in(&disk, Some(&mem)).unwrap()), [30, 10]);
+        sample('b', 40).save_to(&disk, Some(&mem)).unwrap();
+        assert!(!mem.join(&r.id).exists());
+        assert_eq!(started(all_in(&disk, Some(&mem)).unwrap()), [40, 10]);
+        fs::remove_dir_all(&top).unwrap();
     }
 }

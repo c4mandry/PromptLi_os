@@ -127,7 +127,7 @@ const KERNEL: &[&str] = &[
     // Disks that do not know a question, and card readers newer than the driver
     "ata*: Read log * page * failed, Emask *", "ata*: failed to enable AA *", "ses *: *",
     "mmc*: Unknown controller version *", "sdhci*: Invalid iomem size*",
-    "nvme nvme*: failed to set APST feature *",
+    "nvme nvme*: failed to set APST feature *", "ufshcd *: Undefined ref clk gating wait time, use default *",
     // Parts that come later, that the firmware does not describe, or that
     // are not in this PC (sensors of laptops that turn their picture)
     "*: Failed to translate GPIO pin * to IRQ, err -517", "proc_thermal* *: error: proc_thermal_add, will continue",
@@ -369,6 +369,7 @@ mod tests {
             (3, "acpi MSFT0101:00: platform device creation failed: -16"),
             (3, "ccp 0000:07:00.2: tee: ring init command failed (0x00000010)"),
             (3, "nvme nvme0: failed to set APST feature (2)"),
+            (3, "ufshcd 0000:00:12.5: Undefined ref clk gating wait time, use default 255us"),
             (3, "pcieport 0000:00:07.0: DPC: RP PIO log size 0 is invalid"),
             (3, "spi-nor spi0.0: unrecognized JEDEC id bytes: ff ff ff ff ff ff"),
             (3, "intel-lpss 0000:00:19.2: probe with driver intel-lpss failed with error -16"),
