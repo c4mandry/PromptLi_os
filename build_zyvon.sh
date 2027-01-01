@@ -173,7 +173,10 @@ cd "$BUILD_DIR"
 echo "[*] Configuring live-build..."
 
 # Configure
+# (Error-Mode: without it a build goes on when a package list cannot be
+# fetched, and makes an image without Debian's security updates.)
 lb config noauto \
+    --apt-options "--yes -o Acquire::Retries=5 -o APT::Update::Error-Mode=any" \
     --architecture amd64 \
     --distribution trixie \
     --archive-areas "main contrib non-free non-free-firmware" \
